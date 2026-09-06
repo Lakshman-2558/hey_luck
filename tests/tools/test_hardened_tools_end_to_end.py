@@ -141,7 +141,9 @@ class TestHardenedToolsEndToEnd(unittest.TestCase):
         with patch("webbrowser.open") as mock_open, patch("pygetwindow.getAllWindows", return_value=[mock_win]):
             res = open_google_maps_directions_handler(destination="Vijayawada", origin="Current Location")
             self.assertTrue(res.success)
-            self.assertTrue(res.verified)
+            self.assertFalse(res.verified)
+            self.assertFalse(res.metadata.get("route_verified", True))
+            self.assertTrue(res.metadata.get("maps_window_active"))
             mock_open.assert_called_once()
             called_url = mock_open.call_args[0][0]
             self.assertIn("google.com/maps/dir/Current+Location/Vijayawada", called_url)
@@ -185,15 +187,21 @@ class TestHardenedToolsEndToEnd(unittest.TestCase):
             self.assertEqual(res.metadata.get("status"), "close_blocked_or_unsaved")
 
     def test_level_1_open_file_or_document(self) -> None:
-        """open_file_or_document must locate existing file and launch with default system handler."""
+        """open_file_or_document must locate existing file and verify window_found."""
         dummy_doc = self.workspace_dir / "report.docx"
         dummy_doc.write_text("dummy word content", encoding="utf-8")
         try:
-            with patch("os.startfile") as mock_startfile:
+            with patch("os.startfile") as mock_startfile, patch("backend.tools.tools.system_tools.wait_for_window_active", return_value=True):
                 res = open_file_or_document_handler(str(dummy_doc))
                 self.assertTrue(res.success)
                 self.assertTrue(res.verified)
                 mock_startfile.assert_called_once_with(str(dummy_doc.resolve()))
+
+            with patch("os.startfile"), patch("backend.tools.tools.system_tools.wait_for_window_active", return_value=False):
+                res_unverified = open_file_or_document_handler(str(dummy_doc))
+                self.assertTrue(res_unverified.success)
+                self.assertFalse(res_unverified.verified)
+                self.assertEqual(res_unverified.metadata.get("status"), "executed but not verified")
         finally:
             if dummy_doc.exists():
                 dummy_doc.unlink(missing_ok=True)
@@ -217,10 +225,10 @@ class TestHardenedToolsEndToEnd(unittest.TestCase):
             self.assertEqual(res_media.metadata.get("status"), "executed but not verified")
 
     # -------------------------------------------------------------
-    # SPECIFIC TESTS A THROUGH G
+    # LEVEL 3: Planner Intent & Parameter Tests
     # -------------------------------------------------------------
-    def test_goal_a_open_notepad_and_type(self) -> None:
-        """Test A: 'Open Notepad and type Hello Luck' -> open, focus, and type steps planned."""
+    def test_goal_a_open_notepad_and_write(self) -> None:
+        """Test A: 'Open Notepad and type Hello Luck' -> open notepad, focus notepad, type text."""
         from backend.agent.planner import Planner
         planner = Planner(tool_registry=self.registry)
         goal = Goal(description="Open Notepad and type Hello Luck")
@@ -283,10 +291,10 @@ class TestHardenedToolsEndToEnd(unittest.TestCase):
         self.assertTrue(plan2.steps[0].arguments.get("start_navigation", False))
 
     def test_goal_f_open_word_and_edit(self) -> None:
-        """Test F: 'Open this Word document and perform a simple edit' -> open docx, focus Word, type edit."""
+        """Test F: 'Open report.docx and type summary text' -> open docx, focus Word, type edit."""
         from backend.agent.planner import Planner
         planner = Planner(tool_registry=self.registry)
-        goal = Goal(description="Open this Word document and perform a simple edit")
+        goal = Goal(description="Open report.docx and type summary text")
         plan = planner.create_plan(goal)
 
         self.assertEqual(len(plan.steps), 3)
@@ -295,11 +303,19 @@ class TestHardenedToolsEndToEnd(unittest.TestCase):
         self.assertEqual(plan.steps[1].arguments.get("window_title"), "Word")
         self.assertEqual(plan.steps[2].tool_name, "type_text")
 
+    def test_goal_f_unspecified_edit_requires_clarification(self) -> None:
+        """When document edit is requested but edit content is unspecified, planner raises PlannerError requiring clarification."""
+        from backend.agent.planner import Planner, PlannerError
+        planner = Planner(tool_registry=self.registry)
+        goal = Goal(description="Open report.docx and edit")
+        with self.assertRaises(PlannerError):
+            planner.create_plan(goal)
+
     def test_goal_g_open_powerpoint_and_edit(self) -> None:
-        """Test G: 'Open this PowerPoint and perform a simple edit' -> open pptx, focus PowerPoint, type edit."""
+        """Test G: 'Open presentation.pptx and type notes' -> open pptx, focus PowerPoint, type edit."""
         from backend.agent.planner import Planner
         planner = Planner(tool_registry=self.registry)
-        goal = Goal(description="Open this PowerPoint and perform a simple edit")
+        goal = Goal(description="Open presentation.pptx and type notes")
         plan = planner.create_plan(goal)
 
         self.assertEqual(len(plan.steps), 3)

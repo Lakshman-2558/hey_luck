@@ -234,7 +234,12 @@ class Planner:
             cleaned_desc = re.sub(r"(?i)\b(open\s+google\s+maps\s+and\s+navigate\s+to|open\s+maps\s+and\s+navigate\s+to|open\s+maps\s+to|open\s+google\s+maps\s+to|navigate\s+to|directions\s+to|take\s+me\s+to|route\s+to)\b", "", goal.description).strip()
             cleaned_desc = re.sub(r"(?i)\s+and\s+(start|begin)\s+navigation.*$", "", cleaned_desc).strip()
             cleaned_desc = re.sub(r"(?i)\s+(start|begin)\s+navigation.*$", "", cleaned_desc).strip()
-            dest_query = cleaned_desc or "Vijayawada"
+            if not cleaned_desc:
+                return GeneratedPlanPayload(
+                    reasoning="Missing destination for Google Maps navigation; clarification required",
+                    steps=[],
+                )
+            dest_query = cleaned_desc
             start_nav = any(k in desc for k in ("start navigation", "begin navigation", "start driving", "start navigating"))
             return GeneratedPlanPayload(
                 reasoning="Rule fallback: open_google_maps_directions",
@@ -256,7 +261,10 @@ class Planner:
             import re
             gadget_query = re.sub(r"(?i)\b(search amazon for|amazon search for|search on amazon for|amazon for|amazon search|search amazon|amazon)\b", "", goal.description).strip()
             if not gadget_query:
-                gadget_query = "wireless mouse"
+                return GeneratedPlanPayload(
+                    reasoning="Missing product query for Amazon search; clarification required",
+                    steps=[],
+                )
             return GeneratedPlanPayload(
                 reasoning="Rule fallback: search_amazon",
                 steps=[
@@ -274,13 +282,12 @@ class Planner:
                 import re
                 is_ppt = any(k in desc for k in ("powerpoint", "ppt", ".pptx", "presentation", "slides"))
                 doc_matches = re.findall(r"[\w-]+\.(?:docx|pptx|pdf|txt|doc|ppt)", goal.description)
-                if doc_matches:
-                    doc_target = doc_matches[0]
-                elif is_ppt:
-                    doc_target = "presentation.pptx"
-                else:
-                    doc_target = "document.docx"
-
+                if not doc_matches:
+                    return GeneratedPlanPayload(
+                        reasoning="Missing specific document file path; clarification required",
+                        steps=[],
+                    )
+                doc_target = doc_matches[0]
                 app_title = "PowerPoint" if is_ppt else "Word"
                 steps = [
                     GeneratedStepPayload(
@@ -290,12 +297,21 @@ class Planner:
                     )
                 ]
 
-                if any(k in desc for k in ("edit", "type", "write", "modify", "update", "simple edit")):
-                    edit_text = "Hello Luck document edit."
+                if any(k in desc for k in ("edit", "type", "write", "modify", "update")):
+                    edit_text = ""
                     if "type " in desc:
                         edit_text = goal.description.split("type")[-1].strip(" :\"'")
                     elif "write " in desc:
                         edit_text = goal.description.split("write")[-1].strip(" :\"'")
+                    elif "edit " in desc:
+                        edit_text = goal.description.split("edit")[-1].strip(" :\"'")
+
+                    # If a document edit is requested but the actual edit is unspecified, require clarification
+                    if not edit_text or edit_text.lower() in ("a document", "document", "it", "something", "a simple edit", "simple edit"):
+                        return GeneratedPlanPayload(
+                            reasoning="Document edit requested but modification text is unspecified; clarification required",
+                            steps=[],
+                        )
 
                     steps.append(
                         GeneratedStepPayload(

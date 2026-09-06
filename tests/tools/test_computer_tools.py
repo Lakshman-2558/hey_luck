@@ -71,14 +71,15 @@ class TestComputerTools(unittest.TestCase):
     @patch("pygetwindow.getActiveWindow")
     @patch("pyautogui.hotkey")
     @patch("pyperclip.copy")
-    def test_type_text_success(self, mock_copy, mock_hotkey, mock_active):
+    def test_type_text_unverified_content(self, mock_copy, mock_hotkey, mock_active):
         mock_win = MagicMock()
         mock_win.title = "Untitled - Notepad"
         mock_active.return_value = mock_win
         res = type_text_handler("Hello World Lakshman")
         self.assertTrue(res.success)
-        self.assertTrue(res.verified)
-        self.assertIn("Typed 20 characters", res.result)
+        self.assertFalse(res.verified)
+        self.assertIn("Dispatched 20 characters", res.result)
+        self.assertEqual(res.metadata.get("status"), "executed but not verified")
         mock_copy.assert_called_once_with("Hello World Lakshman")
         mock_hotkey.assert_called_once_with("ctrl", "v")
 
@@ -86,6 +87,8 @@ class TestComputerTools(unittest.TestCase):
     def test_press_key_success(self, mock_press):
         res = press_key_handler("enter")
         self.assertTrue(res.success)
+        self.assertFalse(res.verified)
+        self.assertEqual(res.metadata.get("status"), "executed but not verified")
         mock_press.assert_called_once_with("enter")
 
     def test_press_key_unapproved(self):
@@ -97,6 +100,8 @@ class TestComputerTools(unittest.TestCase):
     def test_press_hotkey_success(self, mock_hotkey):
         res = press_hotkey_handler(["ctrl", "s"])
         self.assertTrue(res.success)
+        self.assertFalse(res.verified)
+        self.assertEqual(res.metadata.get("status"), "executed but not verified")
         mock_hotkey.assert_called_once_with("ctrl", "s")
 
     @patch("pyautogui.size", return_value=(1920, 1080))
@@ -104,7 +109,8 @@ class TestComputerTools(unittest.TestCase):
     def test_mouse_click_success(self, mock_click, mock_size):
         res = mouse_click_handler(x=100, y=200, clicks=1, button="left")
         self.assertTrue(res.success)
-        self.assertTrue(res.verified)
+        self.assertFalse(res.verified)
+        self.assertEqual(res.metadata.get("status"), "executed but not verified")
         mock_click.assert_called_once_with(x=100, y=200, clicks=1, button="left")
 
     @patch("pyautogui.size", return_value=(1920, 1080))
@@ -118,6 +124,8 @@ class TestComputerTools(unittest.TestCase):
     def test_scroll_success(self, mock_scroll):
         res = scroll_handler(amount=-300)
         self.assertTrue(res.success)
+        self.assertFalse(res.verified)
+        self.assertEqual(res.metadata.get("status"), "executed but not verified")
         mock_scroll.assert_called_once_with(-300)
 
     @patch("pygetwindow.getAllWindows")
@@ -131,9 +139,9 @@ class TestComputerTools(unittest.TestCase):
         mock_get_all.return_value = [mock_win]
         res = search_youtube_and_play_handler("FastAPI vs Flask tutorial")
         self.assertTrue(res.success)
-        self.assertIn("Playing YouTube video", res.result)
-        self.assertIn("dQw4w9WgXcQ", res.result)
-        self.assertTrue(res.verified)
+        self.assertFalse(res.verified)
+        self.assertFalse(res.metadata.get("playback_verified", True))
+        self.assertEqual(res.metadata.get("status"), "executed but not verified")
         mock_open.assert_called_once()
         self.assertIn("autoplay=1", res.metadata["url"])
 

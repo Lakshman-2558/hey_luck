@@ -330,13 +330,22 @@ def open_file_or_document_handler(file_path: str) -> ToolResult:
             patterns.append("powerpoint")
 
         window_found = wait_for_window_active(patterns, timeout=1.0)
-        return ToolResult(
-            success=True,
-            tool_name="open_file_or_document",
-            result=f"Opened document '{target.name}' successfully in native application.",
-            verified=True,
-            metadata={"file": str(target), "window_verified": window_found},
-        )
+        if window_found:
+            return ToolResult(
+                success=True,
+                tool_name="open_file_or_document",
+                result=f"Opened document '{target.name}' successfully in native application and verified active window.",
+                verified=True,
+                metadata={"file": str(target), "window_verified": True, "status": "verified"},
+            )
+        else:
+            return ToolResult(
+                success=True,
+                tool_name="open_file_or_document",
+                result=f"Dispatched document open for '{target.name}', but native application window could not be confirmed (executed but not verified).",
+                verified=False,
+                metadata={"file": str(target), "window_verified": False, "status": "executed but not verified"},
+            )
     except Exception as exc:
         return ToolResult(
             success=False,

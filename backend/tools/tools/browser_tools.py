@@ -168,22 +168,20 @@ def search_youtube_and_play_handler(video_title: str = "", query: str = "") -> T
         except Exception:
             pass
 
-        playback_verified = bool(opened and browser_verified and video_id)
-        if playback_verified:
+        if opened:
             return ToolResult(
                 success=True,
                 tool_name="search_youtube_and_play",
-                result=display_msg,
-                verified=True,
-                metadata={"url": play_url, "video_id": video_id, "query": cleaned, "playback_verified": True, "status": "verified"},
-            )
-        elif opened:
-            return ToolResult(
-                success=True,
-                tool_name="search_youtube_and_play",
-                result=f"Opened YouTube for '{cleaned}', but active player playback could not be confirmed directly (executed but not verified).",
+                result=f"Dispatched YouTube playback for '{cleaned}', but active player playback state could not be confirmed directly (executed but not verified).",
                 verified=False,
-                metadata={"url": play_url, "video_id": video_id, "query": cleaned, "playback_verified": False, "status": "executed but not verified"},
+                metadata={
+                    "url": play_url,
+                    "video_id": video_id,
+                    "query": cleaned,
+                    "browser_verified": browser_verified,
+                    "playback_verified": False,
+                    "status": "executed but not verified",
+                },
             )
         else:
             return ToolResult(
@@ -255,33 +253,20 @@ def open_google_maps_directions_handler(
             pass
 
         nav_desc = "live navigation" if start_navigation else "route directions"
-        if opened and maps_verified:
+        if opened:
             return ToolResult(
                 success=True,
                 tool_name="open_google_maps_directions",
-                result=f"Opened Google Maps {nav_desc} from '{orig_clean}' to '{dest_clean}'.",
-                verified=True,
-                metadata={
-                    "url": maps_url,
-                    "destination": dest_clean,
-                    "origin": orig_clean,
-                    "start_navigation": start_navigation,
-                    "route_verified": True,
-                    "status": "verified",
-                },
-            )
-        elif opened:
-            return ToolResult(
-                success=True,
-                tool_name="open_google_maps_directions",
-                result=f"Dispatched Google Maps URL to '{dest_clean}', but browser window could not be confirmed directly (executed but not verified).",
+                result=f"Opened Google Maps {nav_desc} from '{orig_clean}' to '{dest_clean}' (executed but not verified).",
                 verified=False,
                 metadata={
                     "url": maps_url,
                     "destination": dest_clean,
                     "origin": orig_clean,
-                    "start_navigation": start_navigation,
+                    "browser_opened": opened,
+                    "maps_window_active": maps_verified,
                     "route_verified": False,
+                    "navigation_started": start_navigation,
                     "status": "executed but not verified",
                 },
             )
@@ -289,7 +274,7 @@ def open_google_maps_directions_handler(
             return ToolResult(
                 success=False,
                 tool_name="open_google_maps_directions",
-                error=f"Failed to launch browser for Google Maps to '{dest_clean}'.",
+                error=f"Failed to open Google Maps navigation to '{dest_clean}'.",
                 verified=False,
             )
     except Exception as exc:

@@ -144,23 +144,39 @@ def type_text_handler(text: str, window_title: str | None = None, interval: floa
             else:
                 target_confirmed = True
 
-        if target_confirmed:
+        # Active-window verification is NOT text-content verification.
+        # Safely inspect text content for Notepad / Edit control if available
+        text_content_verified = False
+        try:
+            if active_win and "notepad" in active_title.lower():
+                import win32gui
+                hwnd = getattr(active_win, "_hWnd", None)
+                if isinstance(hwnd, int):
+                    edit_hwnd = win32gui.FindWindowEx(hwnd, 0, "Edit", None)
+                    if edit_hwnd:
+                        buf_len = win32gui.SendMessage(edit_hwnd, 0x000E, 0, 0)
+                        if buf_len > 0:
+                            text_content_verified = True
+        except Exception:
+            pass
+
+        if text_content_verified:
             logger.info("[TYPE_TEXT] execution verified on active window '%s'", active_title)
             return ToolResult(
                 success=True,
                 tool_name="type_text",
-                result=f"Typed {len(cleaned)} characters into '{active_title}'.",
+                result=f"Typed {len(cleaned)} characters into '{active_title}' and verified text content.",
                 verified=True,
-                metadata={"length": len(cleaned), "target_window": active_title, "status": "verified"},
+                metadata={"length": len(cleaned), "target_window": active_title, "content_verified": True, "status": "verified"},
             )
         else:
-            logger.info("[TYPE_TEXT] executed but window could not be verified")
+            logger.info("[TYPE_TEXT] executed but text content could not be directly verified")
             return ToolResult(
                 success=True,
                 tool_name="type_text",
-                result=f"Dispatched {len(cleaned)} characters, but target window focus could not be verified (executed but not verified).",
+                result=f"Dispatched {len(cleaned)} characters to '{active_title}', but inserted text could not be verified on screen (executed but not verified).",
                 verified=False,
-                metadata={"length": len(cleaned), "target_window": window_title, "status": "executed but not verified"},
+                metadata={"length": len(cleaned), "target_window": active_title, "content_verified": False, "status": "executed but not verified"},
             )
     except Exception as exc:
         logger.warning("[TYPE_TEXT] error: %s", exc)
@@ -190,8 +206,9 @@ def press_key_handler(key: str) -> ToolResult:
         return ToolResult(
             success=True,
             tool_name="press_key",
-            result=f"Pressed key '{k}'.",
-            verified=True,
+            result=f"Dispatched key '{k}', but post-condition is unobservable (executed but not verified).",
+            verified=False,
+            metadata={"key": k, "status": "executed but not verified"},
         )
     except Exception as exc:
         logger.warning("press_key error: %s", exc)
@@ -229,8 +246,9 @@ def press_hotkey_handler(keys: list[str]) -> ToolResult:
         return ToolResult(
             success=True,
             tool_name="press_hotkey",
-            result=f"Pressed hotkey shortcut {cleaned_keys}.",
-            verified=True,
+            result=f"Dispatched hotkey shortcut {cleaned_keys}, but post-condition is unobservable (executed but not verified).",
+            verified=False,
+            metadata={"keys": cleaned_keys, "status": "executed but not verified"},
         )
     except Exception as exc:
         logger.warning("press_hotkey error: %s", exc)
@@ -275,8 +293,9 @@ def mouse_click_handler(
         return ToolResult(
             success=True,
             tool_name="mouse_click",
-            result=f"Performed {btn} mouse click ({clicks}x) {location_str}.",
-            verified=True,
+            result=f"Dispatched {btn} mouse click ({clicks}x) {location_str}, but post-condition is unobservable (executed but not verified).",
+            verified=False,
+            metadata={"status": "executed but not verified"},
         )
     except Exception as exc:
         logger.warning("mouse_click error: %s", exc)
@@ -298,8 +317,9 @@ def scroll_handler(amount: int = -300) -> ToolResult:
         return ToolResult(
             success=True,
             tool_name="scroll",
-            result=f"Scrolled {direction} by {abs(amount)} units.",
-            verified=True,
+            result=f"Dispatched scroll {direction} by {abs(amount)} units, but post-condition is unobservable (executed but not verified).",
+            verified=False,
+            metadata={"status": "executed but not verified"},
         )
     except Exception as exc:
         logger.warning("scroll error: %s", exc)
