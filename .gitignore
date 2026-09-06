@@ -1,0 +1,54 @@
+# Environment & secrets
+.env
+.venv/
+venv/
+env/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Testing / coverage
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Logs
+*.log
+logs/
+
+# Local databases (may contain personal memory)
+data/*.db
+data/*.db-*
+*.db
+
+# Audio recordings & test audio
+*.mp3
+*.wav
+*.flac
+*.ogg
+
+# Local workspace scratch
+data/workspace/*
+!data/workspace/.gitkeep
+
+# OS
+desktop.ini
+

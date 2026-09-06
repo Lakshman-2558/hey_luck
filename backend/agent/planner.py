@@ -1,0 +1,297 @@
+"""Planner for converting high-level Goals into structured Plan graphs."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from backend.agent.goal_model import Goal, GoalStatus
+from backend.agent.plan_model import Plan, PlanStep
+from backend.core.logging import get_logger
+from backend.services.gemini_service import GeminiService, GeminiServiceError
+from backend.tools.tool_registry import ToolRegistry
+
+logger = get_logger(__name__)
+
+
+class PlannerError(Exception):
+    """Raised when plan generation fails or attempts to use unregistered tools."""
+
+    pass
+
+
+class GeneratedStepPayload(BaseModel):
+    """Pydantic model for LLM structured output parsing of individual steps."""
+
+    description: str = Field(..., description="Human description of step action")
+    tool_name: str = Field(..., description="Target tool name to invoke")
+    arguments: dict[str, Any] = Field(
+        default_factory=dict, description="Key-value parameters for the tool"
+    )
+    arguments_json: str = Field(
+        default="{}",
+        description="JSON string of key-value parameters for the tool (e.g. '{\"application\": \"notepad\"}' or '{\"text\": \"Hello World\", \"window_title\": \"Notepad\"}')",
+    )
+    dependencies: list[str] = Field(
+        default_factory=list, description="IDs of steps that must complete before this step"
+    )
+
+
+class GeneratedPlanPayload(BaseModel):
+    """Pydantic model for LLM structured output parsing of full plan."""
+
+    reasoning: str = Field(default="", description="High-level plan reasoning")
+    steps: list[GeneratedStepPayload] = Field(
+        default_factory=list, description="Ordered steps forming the plan"
+    )
+
+
+class Planner:
+    """Translates a Goal into an ordered sequence of PlanStep objects using registered tools.
+
+    Does NOT execute tools. Only generates plan structures.
+    """
+
+    def __init__(
+        self,
+        gemini_service: GeminiService | None = None,
+        tool_registry: ToolRegistry | None = None,
+    ) -> None:
+        self._gemini = gemini_service or GeminiService()
+        from backend.tools.tools import register_default_tools
+        self._registry = tool_registry or register_default_tools(ToolRegistry())
+
+    def create_plan(self, goal: Goal) -> Plan:
+        """Decomposes a Goal into a structured Plan."""
+        goal.mark_planning()
+
+        # 1. Format available tool declarations for LLM prompt context
+        schemas = self._registry.list_schemas()
+        if not schemas:
+            raise PlannerError("Cannot create plan: ToolRegistry has no registered tools.")
+
+        tool_descriptions = []
+        for s in schemas:
+            params_str = ", ".join(f"{p.name}: {p.type}" for p in s.parameters)
+            tool_descriptions.append(f"- {s.name}({params_str}): {s.description}")
+
+        prompt = (
+            f"Goal: '{goal.description}'\n\n"
+            "Decompose this goal into a structured plan using ONLY the following registered tools:\n"
+            + "\n".join(tool_descriptions)
+            + "\n\nRule: Every step must use an existing tool_name from the list above. "
+            "Pass arguments_json as a JSON string of parameters (e.g. '{\"text\": \"Hello World\"}'). "
+            "Dependencies must reference valid preceding step IDs (e.g., 'step_1')."
+        )
+
+        try:
+            raw_json = self._gemini.generate_structured(prompt, GeneratedPlanPayload)
+            parsed_payload = GeneratedPlanPayload.model_validate_json(raw_json)
+        except Exception as exc:
+            logger.warning("Gemini structured plan generation failed/timed out, attempting rule fallback: %s", exc)
+            parsed_payload = self._fallback_rule_planner(goal)
+
+        if not parsed_payload.steps:
+            raise PlannerError(f"Planner failed to generate executable steps for goal: '{goal.description}'")
+
+        # 2. Build PlanStep models and validate tool existence
+        plan_steps: list[PlanStep] = []
+        for idx, step_payload in enumerate(parsed_payload.steps, start=1):
+            step_id = f"step_{idx}"
+            tool_name = step_payload.tool_name.strip()
+
+            # Ensure requested tool is registered in ToolRegistry
+            if not self._registry.has_tool(tool_name):
+                raise PlannerError(
+                    f"Planner generated unknown or unregistered tool '{tool_name}' for step '{step_payload.description}'."
+                )
+
+            # Parse arguments_json
+            args_dict: dict[str, Any] = {}
+            if hasattr(step_payload, "arguments") and isinstance(step_payload.arguments, dict) and step_payload.arguments:
+                args_dict = step_payload.arguments
+            elif step_payload.arguments_json:
+                try:
+                    args_dict = json.loads(step_payload.arguments_json)
+                except Exception:
+                    args_dict = {}
+
+            # Map generated dependencies to valid step IDs if needed
+            mapped_deps = []
+            for dep in step_payload.dependencies:
+                dep_str = str(dep).strip()
+                if dep_str and dep_str != step_id:
+                    mapped_deps.append(dep_str)
+
+            plan_step = PlanStep(
+                id=step_id,
+                description=step_payload.description,
+                tool_name=tool_name,
+                arguments=args_dict,
+                dependencies=mapped_deps,
+            )
+            plan_steps.append(plan_step)
+
+        return Plan(goal_id=goal.id, steps=plan_steps)
+
+    def _fallback_rule_planner(self, goal: Goal) -> GeneratedPlanPayload:
+        """Rule-based heuristic fallback for simple single/dual tool requests."""
+        desc = goal.description.lower()
+
+        # Check time/date
+        if "time" in desc:
+            return GeneratedPlanPayload(
+                reasoning="Rule fallback: get_time",
+                steps=[GeneratedStepPayload(description="Get current time", tool_name="get_time", arguments_json="{}")],
+            )
+        if "date" in desc:
+            return GeneratedPlanPayload(
+                reasoning="Rule fallback: get_date",
+                steps=[GeneratedStepPayload(description="Get current date", tool_name="get_date", arguments_json="{}")],
+            )
+        if "system info" in desc or "system status" in desc:
+            return GeneratedPlanPayload(
+                reasoning="Rule fallback: get_system_info",
+                steps=[GeneratedStepPayload(description="Get system info", tool_name="get_system_info", arguments_json="{}")],
+            )
+
+        # Check YouTube playback
+        if ("play " in desc and "youtube" in desc) or desc.startswith("youtube ") or "play video" in desc:
+            import re
+            cleaned_query = re.sub(r"(?i)\b(play|on youtube|in youtube|youtube|video)\b", "", goal.description).strip()
+            video_query = cleaned_query or "trending music"
+            return GeneratedPlanPayload(
+                reasoning="Rule fallback: search_youtube_and_play",
+                steps=[
+                    GeneratedStepPayload(
+                        description=f"Play YouTube video for '{video_query}'",
+                        tool_name="search_youtube_and_play",
+                        arguments_json=json.dumps({"query": video_query, "autoplay": True}),
+                    )
+                ],
+            )
+
+        # Check Reminders
+        if "remind me" in desc or "create reminder" in desc or "set a reminder" in desc or "set reminder" in desc:
+            import re
+            cleaned_rem = re.sub(r"(?i)\b(create reminder|set a reminder|set reminder|remind me to|remind me)\b", "", goal.description).strip()
+            msg = cleaned_rem
+            trigger_t = "in 10 minutes"
+            if " in " in cleaned_rem.lower():
+                parts = re.split(r"(?i)\s+in\s+", cleaned_rem, maxsplit=1)
+                msg = parts[0].strip()
+                trigger_t = f"in {parts[1].strip()}"
+            elif " at " in cleaned_rem.lower():
+                parts = re.split(r"(?i)\s+at\s+", cleaned_rem, maxsplit=1)
+                msg = parts[0].strip()
+                trigger_t = f"at {parts[1].strip()}"
+
+            return GeneratedPlanPayload(
+                reasoning="Rule fallback: create_reminder",
+                steps=[
+                    GeneratedStepPayload(
+                        description=f"Create reminder for '{msg}' at '{trigger_t}'",
+                        tool_name="create_reminder",
+                        arguments_json=json.dumps({"message": msg or "Reminder", "trigger_time": trigger_t}),
+                    )
+                ],
+            )
+
+        if "list reminder" in desc or "show reminder" in desc or "check reminder" in desc or "my reminders" in desc:
+            return GeneratedPlanPayload(
+                reasoning="Rule fallback: list_reminders",
+                steps=[
+                    GeneratedStepPayload(
+                        description="List active reminders",
+                        tool_name="list_reminders",
+                        arguments_json=json.dumps({"status": "PENDING"}),
+                    )
+                ],
+            )
+
+        if "cancel reminder" in desc or "delete reminder" in desc:
+            query_part = desc.replace("cancel reminder", "").replace("delete reminder", "").strip()
+            return GeneratedPlanPayload(
+                reasoning="Rule fallback: cancel_reminder",
+                steps=[
+                    GeneratedStepPayload(
+                        description=f"Cancel reminder matching '{query_part}'",
+                        tool_name="cancel_reminder",
+                        arguments_json=json.dumps({"query": query_part or None}),
+                    )
+                ],
+            )
+
+        # App opening and optional typing across all supported apps
+        supported_apps = [
+            "chrome", "edge", "word", "powerpoint", "excel", "vscode",
+            "notepad", "calculator", "explorer", "cmd", "terminal"
+        ]
+        for app in supported_apps:
+            if f"open {app}" in desc or f"launch {app}" in desc:
+                steps = [
+                    GeneratedStepPayload(
+                        description=f"Open {app}",
+                        tool_name="open_application",
+                        arguments_json=json.dumps({"application": app}),
+                    )
+                ]
+                # Check for compound typing action (e.g. "open notepad and write something about me")
+                if "type" in desc or "write" in desc:
+                    text_to_type = ""
+                    if "type" in desc:
+                        text_to_type = goal.description.split("type")[-1].strip(" :\"'")
+                    elif "write" in desc:
+                        text_to_type = goal.description.split("write")[-1].strip(" :\"'")
+
+                    if text_to_type.lower() in ("something about me", "about me", "me"):
+                        text_to_type = "Hey Luck AI Assistant: Dedicated user with great goals and aspirations."
+
+                    if text_to_type:
+                        app_title = "Untitled - Notepad" if app == "notepad" else app.capitalize()
+                        steps.append(
+                            GeneratedStepPayload(
+                                description=f"Focus {app} window",
+                                tool_name="focus_window",
+                                arguments_json=json.dumps({"window_title": app_title}),
+                                dependencies=["step_1"],
+                            )
+                        )
+                        steps.append(
+                            GeneratedStepPayload(
+                                description=f"Type text into {app}",
+                                tool_name="type_text",
+                                arguments_json=json.dumps({"text": text_to_type, "window_title": app_title}),
+                                dependencies=["step_2"],
+                            )
+                        )
+                return GeneratedPlanPayload(reasoning=f"Rule fallback: {app}", steps=steps)
+
+        # Standalone typing request
+        if "type " in desc or "write " in desc:
+            text_to_type = goal.description.split("type")[-1].strip(" :\"'") if "type " in desc else goal.description.split("write")[-1].strip(" :\"'")
+            if text_to_type.lower() in ("something about me", "about me", "me"):
+                text_to_type = "Hey Luck AI Assistant: Dedicated user with great goals and aspirations."
+            if text_to_type:
+                return GeneratedPlanPayload(
+                    reasoning="Rule fallback: type_text",
+                    steps=[
+                        GeneratedStepPayload(
+                            description="Type text into active window",
+                            tool_name="type_text",
+                            arguments_json=json.dumps({"text": text_to_type}),
+                        )
+                    ],
+                )
+
+        # Web search
+        if "search for" in desc or "search web for" in desc:
+            query = desc.split("search")[-1].replace("for", "").replace("web", "").strip()
+            return GeneratedPlanPayload(
+                reasoning="Rule fallback: search_web",
+                steps=[GeneratedStepPayload(description=f"Search web for {query}", tool_name="search_web", arguments_json=json.dumps({"query": query}))],
+            )
+
+        return GeneratedPlanPayload(steps=[])

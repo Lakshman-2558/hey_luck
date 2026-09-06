@@ -1,0 +1,267 @@
+"""Text-to-speech with automatic voice selection from reply script."""
+
+from __future__ import annotations
+
+import asyncio
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from backend.core.config import get_settings
+from backend.core.logging import get_logger
+from frontend.services.language import EDGE_VOICE_BY_LANG, detect_lang_from_text, edge_voice_for_text
+
+logger = get_logger(__name__)
+
+
+class TTSServiceError(Exception):
+    """Raised when speech synthesis fails."""
+
+
+class TTSService:
+    """Speak text; edge-tts picks Telugu/Hindi/English voice from the text itself."""
+
+    def __init__(self, *, rate: int = 195, volume: float = 1.0) -> None:
+        settings = get_settings()
+        self._rate = rate
+        self._volume = volume
+        self._engine_name = (settings.tts_engine or "edge").strip().lower()
+        self._default_voice = (settings.tts_voice or "").strip() or EDGE_VOICE_BY_LANG["en"]
+        self._elevenlabs_api_key = (settings.elevenlabs_api_key or "").strip()
+        self._elevenlabs_voice_id = (settings.elevenlabs_voice_id or "").strip() or "21m00Tcm4TlvDq8ikWAM"
+        self._elevenlabs_model_id = (settings.elevenlabs_model_id or "").strip() or "eleven_multilingual_v2"
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+
+    @property
+    def is_playing(self) -> bool:
+        """Return True if TTS audio is actively playing."""
+        try:
+            import pygame
+            return bool(pygame.mixer.get_init() and pygame.mixer.music.get_busy())
+        except Exception:
+            return False
+
+    def stop(self) -> None:
+        """Immediately halt active audio playback."""
+        self._stop_event.set()
+        try:
+            import pygame
+            if pygame.mixer.get_init():
+                pygame.mixer.music.stop()
+                pygame.mixer.music.unload()
+        except Exception as exc:
+            logger.debug("Failed to stop pygame mixer: %s", exc)
+
+    def speak(self, text: str) -> None:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        with self._lock:
+            self._stop_event.clear()
+            if self._engine_name == "pyttsx3":
+                self._speak_pyttsx3(cleaned)
+            elif self._engine_name == "elevenlabs":
+                self._speak_elevenlabs(cleaned)
+            else:
+                self._speak_edge(cleaned)
+
+    def speak_stream(
+        self,
+        text_generator: Iterator[str],
+        audio_queue: Any | None = None,
+        output_sink: Any | None = None,
+    ) -> float | None:
+        """Stream ElevenLabs synthesized audio chunks from text generator with fault tolerance."""
+        from backend.voice.streaming_tts import ElevenLabsStreamingTTS, ElevenLabsStreamingTTSError
+        import time
+
+        streaming_tts = ElevenLabsStreamingTTS()
+        t0 = time.perf_counter()
+        ttfa: float | None = None
+        chunks_sent = 0
+
+        try:
+            for text_chunk in text_generator:
+                cleaned = (text_chunk or "").strip()
+                if not cleaned:
+                    continue
+                for audio_chunk in streaming_tts.stream_text(cleaned):
+                    if audio_chunk:
+                        if ttfa is None:
+                            ttfa = time.perf_counter() - t0
+                            logger.info("Time to first ElevenLabs audio chunk (TTFA): %.4fs", ttfa)
+                        chunks_sent += 1
+                        if audio_queue:
+                            audio_queue.enqueue_chunk(audio_chunk)
+                        elif output_sink:
+                            output_sink(audio_chunk)
+            if audio_queue:
+                audio_queue.finish_stream()
+            return ttfa
+        except ElevenLabsStreamingTTSError as exc:
+            logger.warning("ElevenLabs streaming TTS failed: %s. Halting audio and preserving text response.", exc)
+            if audio_queue:
+                audio_queue.interrupt()
+            return ttfa
+        except Exception as exc:
+            logger.exception("Unexpected error during streaming TTS: %s", exc)
+            if audio_queue:
+                audio_queue.interrupt()
+            return ttfa
+
+    def _speak_edge(self, text: str) -> None:
+        try:
+            import edge_tts
+            import pygame
+        except ImportError as exc:
+            raise TTSServiceError(
+                "edge-tts/pygame missing. Run: pip install edge-tts pygame"
+            ) from exc
+
+        voice = edge_voice_for_text(text, fallback_voice=self._default_voice)
+        lang = detect_lang_from_text(text)
+        tmp_path = Path(tempfile.gettempdir()) / f"hey_luck_tts_{uuid.uuid4().hex}.mp3"
+        logger.info("TTS edge lang=%s voice=%s chars=%s", lang, voice, len(text))
+
+        async def _synthesize() -> None:
+            communicate = edge_tts.Communicate(text, voice)
+            await asyncio.wait_for(communicate.save(str(tmp_path)), timeout=10.0)
+
+        try:
+            asyncio.run(_synthesize())
+            if self._stop_event.is_set():
+                logger.info("[TTS] cancel before playback started")
+                return
+
+            if not pygame.mixer.get_init():
+                pygame.mixer.init()
+            pygame.mixer.music.load(str(tmp_path))
+            pygame.mixer.music.set_volume(self._volume)
+            pygame.mixer.music.play()
+
+            start_play = time.perf_counter()
+            max_play_time = max(5.0, len(text) * 0.18 + 4.0)
+            while pygame.mixer.music.get_busy():
+                if self._stop_event.is_set():
+                    pygame.mixer.music.stop()
+                    logger.info("[TTS] cancel (stopped mid-playback)")
+                    break
+                if time.perf_counter() - start_play > max_play_time:
+                    logger.warning("[TTS] Playback exceeded watchdog limit (%.1fs). Forcing stop.", max_play_time)
+                    pygame.mixer.music.stop()
+                    break
+                time.sleep(0.04)
+        except Exception as exc:  # noqa: BLE001
+            raise TTSServiceError(f"Failed to speak with edge-tts: {exc}") from exc
+        finally:
+            try:
+                if pygame.mixer.get_init():
+                    pygame.mixer.music.stop()
+                    pygame.mixer.music.unload()
+            except Exception:
+                pass
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _speak_pyttsx3(self, text: str) -> None:
+        import pyttsx3
+
+        engine = None
+        try:
+            logger.info("TTS pyttsx3 chars=%s", len(text))
+            engine = pyttsx3.init()
+            engine.setProperty("rate", self._rate)
+            engine.setProperty("volume", self._volume)
+            engine.say(text)
+            engine.runAndWait()
+        except Exception as exc:  # noqa: BLE001
+            raise TTSServiceError(f"Failed to speak: {exc}") from exc
+        finally:
+            if engine is not None:
+                try:
+                    engine.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _speak_elevenlabs(self, text: str) -> None:
+        try:
+            import httpx
+            import pygame
+        except ImportError as exc:
+            raise TTSServiceError(
+                "httpx/pygame missing. Run: pip install httpx pygame"
+            ) from exc
+
+        if not self._elevenlabs_api_key or self._elevenlabs_api_key == "your_elevenlabs_api_key_here":
+            raise TTSServiceError(
+                "ELEVENLABS_API_KEY is not set or is a placeholder. Please configure it in your .env file."
+            )
+
+        url = f"https://api.elevenlabs.io/v1/text-to-speech/{self._elevenlabs_voice_id}"
+        headers = {
+            "Accept": "audio/mpeg",
+            "Content-Type": "application/json",
+            "xi-api-key": self._elevenlabs_api_key,
+        }
+        data = {
+            "text": text,
+            "model_id": self._elevenlabs_model_id,
+            "voice_settings": {
+                "stability": 0.5,
+                "similarity_boost": 0.75,
+            }
+        }
+        tmp_path = Path(tempfile.gettempdir()) / f"hey_luck_tts_eleven_{uuid.uuid4().hex}.mp3"
+        logger.info("TTS ElevenLabs voice=%s model=%s chars=%s", self._elevenlabs_voice_id, self._elevenlabs_model_id, len(text))
+
+        try:
+            with httpx.Client() as client:
+                response = client.post(url, json=data, headers=headers, timeout=30.0)
+                if response.status_code != 200:
+                    try:
+                        err_msg = response.json().get("detail", {}).get("message", response.text)
+                    except Exception:
+                        err_msg = response.text
+                    raise TTSServiceError(f"ElevenLabs API error (HTTP {response.status_code}): {err_msg}")
+                
+                with open(tmp_path, "wb") as f:
+                    f.write(response.content)
+
+            if not pygame.mixer.get_init():
+                pygame.mixer.init()
+            pygame.mixer.music.load(str(tmp_path))
+            pygame.mixer.music.set_volume(self._volume)
+            pygame.mixer.music.play()
+
+            start_play = time.perf_counter()
+            max_play_time = max(5.0, len(text) * 0.18 + 4.0)
+            while pygame.mixer.music.get_busy():
+                if self._stop_event.is_set():
+                    pygame.mixer.music.stop()
+                    logger.info("[TTS] cancel (stopped mid-playback)")
+                    break
+                if time.perf_counter() - start_play > max_play_time:
+                    logger.warning("[TTS] Playback exceeded watchdog limit (%.1fs). Forcing stop.", max_play_time)
+                    pygame.mixer.music.stop()
+                    break
+                time.sleep(0.04)
+        except Exception as exc:
+            if isinstance(exc, TTSServiceError):
+                raise
+            raise TTSServiceError(f"Failed to speak with ElevenLabs: {exc}") from exc
+        finally:
+            try:
+                if pygame.mixer.get_init():
+                    pygame.mixer.music.stop()
+                    pygame.mixer.music.unload()
+            except Exception:
+                pass
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
