@@ -18,6 +18,7 @@ import customtkinter as ctk
 
 from backend.core.config import get_settings
 from backend.core.logging import get_logger
+from backend.voice.latency_tracker import LatencyTracker
 from backend.voice.voice_engine import RealTimeVoiceEngine
 from backend.voice.voice_state import VoiceState
 from frontend.services.api_client import APIClient, APIClientError
@@ -248,12 +249,16 @@ class MainWindow(ctk.CTk):
                 continue
 
             try:
+                turn_tracker = LatencyTracker()
+                turn_tracker.start_turn()
+
                 # Consume barge-in flag if triggered during previous playback
                 is_barge = False
                 if hasattr(self._voice_engine, "consume_barge_in_flag"):
                     is_barge = self._voice_engine.consume_barge_in_flag()
 
                 # Capture speech with full-duplex continuous AudioInput stream
+                t_stt_start = time.perf_counter()
                 user_text = self._stt.listen_once(
                     audio_input=getattr(self._voice_engine, "_audio_input", None),
                     vad=getattr(self._voice_engine, "_vad", None),
@@ -262,16 +267,22 @@ class MainWindow(ctk.CTk):
                 if not user_text or not user_text.strip():
                     continue
 
+                turn_tracker.record_stt(time.perf_counter() - t_stt_start)
+
                 # If assistant was speaking, trigger barge-in interruption immediately
                 if self._voice_engine.state == VoiceState.SPEAKING:
+                    t_barge_start = time.perf_counter()
                     self._voice_engine.interrupt_playback()
+                    turn_tracker.record_bargein(time.perf_counter() - t_barge_start)
 
                 self._ui(lambda text=user_text: self._conversation_panel.add_turn("You", text, is_user=True))
                 self._voice_engine.set_state(VoiceState.PROCESSING, "Thinking & Orchestrating…")
 
                 # Delegate turn processing to ChatOrchestrator / RealTimeVoiceEngine
                 history_snapshot = list(self._history)
+                t_llm_start = time.perf_counter()
                 reply, tools_used = self._api.chat_detailed(user_text, history=history_snapshot)
+                turn_tracker.record_llm(time.perf_counter() - t_llm_start)
 
                 if tools_used:
                     self._voice_engine.set_state(VoiceState.PERFORMING_TASK, f"Executed: {', '.join(tools_used)}")
@@ -282,7 +293,11 @@ class MainWindow(ctk.CTk):
                 self._ui(lambda text=reply: self._conversation_panel.add_turn(self._assistant_name, text, is_user=False))
 
                 # Speak output audio via authoritative voice engine (enables full-duplex barge-in)
+                t_tts_start = time.perf_counter()
                 self._voice_engine.speak(reply, bg=False)
+                turn_tracker.record_first_audio(time.perf_counter() - t_tts_start)
+
+                turn_tracker.build_report()
 
             except STTServiceError:
                 time.sleep(0.2)

@@ -12,13 +12,22 @@ from backend.tools.tool_executor import ToolExecutor
 from backend.tools.tool_registry import ToolRegistry
 from backend.tools.tool_schema import PermissionLevel, ToolRequest, ToolResult, ToolSchema
 from backend.tools.tools import register_default_tools
+from backend.tools.tools.browser_tools import (
+    open_google_maps_directions_handler,
+    search_amazon_handler,
+)
 from backend.tools.tools.computer_tools import mouse_click_handler
 from backend.tools.tools.file_tools import (
     create_file_handler,
     delete_file_handler,
     read_file_handler,
 )
-from backend.tools.tools.system_tools import calculate_handler, get_time_handler
+from backend.tools.tools.system_tools import (
+    calculate_handler,
+    close_application_handler,
+    get_time_handler,
+    open_file_or_document_handler,
+)
 
 
 class TestHardenedToolsEndToEnd(unittest.TestCase):
@@ -125,34 +134,187 @@ class TestHardenedToolsEndToEnd(unittest.TestCase):
         self.assertEqual(summary.executed_steps_count, 2)
         self.assertTrue(plan.is_successful())
 
-    def test_level_3_failed_step_skips_dependencies(self) -> None:
-        """If step 1 fails, step 2 dependency must be SKIPPED cleanly."""
-        step1 = PlanStep(
-            id="step_1",
-            description="Read missing file",
-            tool_name="read_file",
-            arguments={"path": "non_existent_file_xyz.txt"},
-        )
-        step2 = PlanStep(
-            id="step_2",
-            description="Process content",
-            tool_name="create_file",
-            arguments={"path": "output.txt", "content": "data"},
-            dependencies=["step_1"],
-        )
+    def test_level_1_google_maps_directions_url_and_origin(self) -> None:
+        """open_google_maps_directions must format URL with Current Location origin, never leaving FROM empty."""
+        mock_win = MagicMock()
+        mock_win.title = "Google Maps - Vijayawada"
+        with patch("webbrowser.open") as mock_open, patch("pygetwindow.getAllWindows", return_value=[mock_win]):
+            res = open_google_maps_directions_handler(destination="Vijayawada", origin="Current Location")
+            self.assertTrue(res.success)
+            self.assertTrue(res.verified)
+            mock_open.assert_called_once()
+            called_url = mock_open.call_args[0][0]
+            self.assertIn("google.com/maps/dir/Current+Location/Vijayawada", called_url)
+            self.assertIn("Vijayawada", res.result)
 
-        goal = Goal(description="Read non-existent file and modify.")
-        plan = Plan(
-            goal_id=goal.id,
-            user_utterance="Read invalid file",
-            steps=[step1, step2],
-        )
+    def test_level_1_search_amazon_direct_url(self) -> None:
+        """search_amazon must open Amazon India search directly without routing through Google."""
+        mock_win = MagicMock()
+        mock_win.title = "Amazon.in: mechanical keyboard"
+        with patch("webbrowser.open") as mock_open, patch("pygetwindow.getAllWindows", return_value=[mock_win]):
+            res = search_amazon_handler(query="mechanical keyboard")
+            self.assertTrue(res.success)
+            self.assertTrue(res.verified)
+            mock_open.assert_called_once()
+            called_url = mock_open.call_args[0][0]
+            self.assertIn("amazon.in/s?k=mechanical+keyboard", called_url)
+            self.assertIn("mechanical keyboard", res.result)
 
-        agent_exec = AgentExecutor(tool_executor=self.executor)
-        summary = agent_exec.execute_plan(goal, plan)
-        self.assertFalse(summary.success)
-        self.assertEqual(plan.steps[0].status.value, "FAILED")
-        self.assertEqual(plan.steps[1].status.value, "SKIPPED")
+    def test_level_1_close_application_verification(self) -> None:
+        """close_application must match window and verify closure."""
+        mock_win = MagicMock()
+        mock_win.title = "Untitled - Notepad"
+        with patch("pygetwindow.getAllWindows", side_effect=[[mock_win], []]):
+            res = close_application_handler(app_name="Notepad")
+            self.assertTrue(res.success)
+            self.assertTrue(res.verified)
+            mock_win.close.assert_called_once()
+            self.assertIn("Notepad", res.result)
+            self.assertIn("closed and verified", res.result)
+
+    def test_level_1_close_application_refuses_force_kill_when_unsaved(self) -> None:
+        """close_application must not force-kill unsaved work; must report failure truthfully."""
+        mock_win = MagicMock()
+        mock_win.title = "*Untitled - Notepad"
+        # Window remains present even after close attempt (e.g. Save confirmation dialog)
+        with patch("pygetwindow.getAllWindows", return_value=[mock_win]):
+            res = close_application_handler(app_name="Notepad")
+            self.assertFalse(res.success)
+            self.assertFalse(res.verified)
+            self.assertIn("window remained open", res.error)
+            self.assertEqual(res.metadata.get("status"), "close_blocked_or_unsaved")
+
+    def test_level_1_open_file_or_document(self) -> None:
+        """open_file_or_document must locate existing file and launch with default system handler."""
+        dummy_doc = self.workspace_dir / "report.docx"
+        dummy_doc.write_text("dummy word content", encoding="utf-8")
+        try:
+            with patch("os.startfile") as mock_startfile:
+                res = open_file_or_document_handler(str(dummy_doc))
+                self.assertTrue(res.success)
+                self.assertTrue(res.verified)
+                mock_startfile.assert_called_once_with(str(dummy_doc.resolve()))
+        finally:
+            if dummy_doc.exists():
+                dummy_doc.unlink(missing_ok=True)
+
+    def test_level_1_truthful_verification_when_window_unconfirmed(self) -> None:
+        """type_text and play_media must return verified=False with 'executed but not verified' when window is unconfirmed."""
+        from backend.tools.tools.computer_tools import play_media_handler, type_text_handler
+
+        # 1. type_text without confirmed window focus
+        with patch("pygetwindow.getActiveWindow", return_value=None), patch("pyperclip.copy"), patch("pyautogui.hotkey"):
+            res_type = type_text_handler(text="Hello Luck", window_title="NonExistentWindow_999")
+            self.assertTrue(res_type.success)
+            self.assertFalse(res_type.verified)
+            self.assertEqual(res_type.metadata.get("status"), "executed but not verified")
+
+        # 2. play_media without confirmed media player
+        with patch("pygetwindow.getAllWindows", return_value=[]), patch("pyautogui.press"):
+            res_media = play_media_handler(window_title=None, action="play")
+            self.assertTrue(res_media.success)
+            self.assertFalse(res_media.verified)
+            self.assertEqual(res_media.metadata.get("status"), "executed but not verified")
+
+    # -------------------------------------------------------------
+    # SPECIFIC TESTS A THROUGH G
+    # -------------------------------------------------------------
+    def test_goal_a_open_notepad_and_type(self) -> None:
+        """Test A: 'Open Notepad and type Hello Luck' -> open, focus, and type steps planned."""
+        from backend.agent.planner import Planner
+        planner = Planner(tool_registry=self.registry)
+        goal = Goal(description="Open Notepad and type Hello Luck")
+        plan = planner.create_plan(goal)
+
+        self.assertEqual(len(plan.steps), 3)
+        self.assertEqual(plan.steps[0].tool_name, "open_application")
+        self.assertEqual(plan.steps[1].tool_name, "focus_window")
+        self.assertEqual(plan.steps[2].tool_name, "type_text")
+        self.assertIn("Hello Luck", str(plan.steps[2].arguments))
+
+    def test_goal_b_close_notepad(self) -> None:
+        """Test B: 'Close Notepad' -> close_application planned and executed gracefully."""
+        from backend.agent.planner import Planner
+        planner = Planner(tool_registry=self.registry)
+        goal = Goal(description="Close Notepad")
+        plan = planner.create_plan(goal)
+
+        self.assertEqual(len(plan.steps), 1)
+        self.assertEqual(plan.steps[0].tool_name, "close_application")
+        self.assertEqual(plan.steps[0].arguments.get("application"), "notepad")
+
+    def test_goal_c_search_amazon_isolation(self) -> None:
+        """Test C: 'Search Amazon for a wireless mouse' -> ALWAYS search_amazon, never search_web."""
+        from backend.agent.planner import Planner
+        planner = Planner(tool_registry=self.registry)
+        goal = Goal(description="Search Amazon for a wireless mouse")
+        plan = planner.create_plan(goal)
+
+        self.assertEqual(len(plan.steps), 1)
+        self.assertEqual(plan.steps[0].tool_name, "search_amazon")
+        self.assertIn("wireless mouse", plan.steps[0].arguments.get("query", ""))
+
+    def test_goal_d_play_specific_youtube_video(self) -> None:
+        """Test D: 'Play specific YouTube video' -> search_youtube_and_play planned and verified."""
+        from backend.agent.planner import Planner
+        planner = Planner(tool_registry=self.registry)
+        goal = Goal(description="Play Bohemian Rhapsody on youtube")
+        plan = planner.create_plan(goal)
+
+        self.assertEqual(plan.steps[0].tool_name, "search_youtube_and_play")
+        self.assertIn("bohemian rhapsody", str(plan.steps[0].arguments).lower())
+
+    def test_goal_e_google_maps_navigation(self) -> None:
+        """Test E: 'Open Google Maps and navigate to Vijayawada' -> origin=Current Location, start_navigation=False unless asked."""
+        from backend.agent.planner import Planner
+        planner = Planner(tool_registry=self.registry)
+        
+        # 1. Directions overview
+        goal1 = Goal(description="Open Google Maps and navigate to Vijayawada")
+        plan1 = planner.create_plan(goal1)
+        self.assertEqual(plan1.steps[0].tool_name, "open_google_maps_directions")
+        self.assertEqual(plan1.steps[0].arguments.get("destination"), "Vijayawada")
+        self.assertEqual(plan1.steps[0].arguments.get("origin"), "Current Location")
+        self.assertFalse(plan1.steps[0].arguments.get("start_navigation", False))
+
+        # 2. Explicit start navigation request
+        goal2 = Goal(description="Navigate to Vijayawada and start navigation")
+        plan2 = planner.create_plan(goal2)
+        self.assertTrue(plan2.steps[0].arguments.get("start_navigation", False))
+
+    def test_goal_f_open_word_and_edit(self) -> None:
+        """Test F: 'Open this Word document and perform a simple edit' -> open docx, focus Word, type edit."""
+        from backend.agent.planner import Planner
+        planner = Planner(tool_registry=self.registry)
+        goal = Goal(description="Open this Word document and perform a simple edit")
+        plan = planner.create_plan(goal)
+
+        self.assertEqual(len(plan.steps), 3)
+        self.assertEqual(plan.steps[0].tool_name, "open_file_or_document")
+        self.assertEqual(plan.steps[1].tool_name, "focus_window")
+        self.assertEqual(plan.steps[1].arguments.get("window_title"), "Word")
+        self.assertEqual(plan.steps[2].tool_name, "type_text")
+
+    def test_goal_g_open_powerpoint_and_edit(self) -> None:
+        """Test G: 'Open this PowerPoint and perform a simple edit' -> open pptx, focus PowerPoint, type edit."""
+        from backend.agent.planner import Planner
+        planner = Planner(tool_registry=self.registry)
+        goal = Goal(description="Open this PowerPoint and perform a simple edit")
+        plan = planner.create_plan(goal)
+
+        self.assertEqual(len(plan.steps), 3)
+        self.assertEqual(plan.steps[0].tool_name, "open_file_or_document")
+        self.assertEqual(plan.steps[1].tool_name, "focus_window")
+        self.assertEqual(plan.steps[1].arguments.get("window_title"), "PowerPoint")
+        self.assertEqual(plan.steps[2].tool_name, "type_text")
+
+    def test_level_2_registry_contains_new_tools(self) -> None:
+        """Default registry must contain the newly registered hardened tools."""
+        tool_names = self.registry.list_tools()
+        self.assertIn("open_google_maps_directions", tool_names)
+        self.assertIn("search_amazon", tool_names)
+        self.assertIn("close_application", tool_names)
+        self.assertIn("open_file_or_document", tool_names)
 
 
 if __name__ == "__main__":

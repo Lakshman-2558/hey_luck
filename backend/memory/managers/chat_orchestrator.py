@@ -144,17 +144,36 @@ class ChatOrchestrator:
 
         # --- 4. Gemini Service Generation with Tool Declarations ---
         tool_declarations = self._tool_registry.get_gemini_declarations()
-        gemini_res = self._gemini.generate_reply(
-            cleaned,
-            history=recent_history,
-            memory_brief=memory_brief,
-            tools=tool_declarations if tool_declarations else None,
-        )
+        response_text: str | None = None
+        function_calls: list[dict[str, Any]] = []
 
-        if isinstance(gemini_res, tuple):
-            response_text, function_calls = gemini_res
-        else:
-            response_text, function_calls = gemini_res, []
+        try:
+            gemini_res = self._gemini.generate_reply(
+                cleaned,
+                history=recent_history,
+                memory_brief=memory_brief,
+                tools=tool_declarations if tool_declarations else None,
+            )
+            if isinstance(gemini_res, tuple):
+                response_text, function_calls = gemini_res
+            else:
+                response_text, function_calls = gemini_res, []
+        except GeminiServiceError as exc:
+            logger.warning("Gemini reply generation failed, attempting rule-based agent orchestrator: %s", exc)
+
+        # Fallback to AgentOrchestrator if Gemini failed or produced nothing
+        if not function_calls and not response_text:
+            try:
+                voice_reply, goal, plan = self._agent_orchestrator.process_goal_request(
+                    cleaned, confirmed=confirmed, context_brief=memory_brief
+                )
+                if plan and plan.steps:
+                    self._last_tools_executed = [s.tool_name for s in plan.steps]
+                    self._session_mgr.add_message("assistant", voice_reply, session_id=session_id)
+                    return voice_reply
+            except Exception as plan_exc:
+                logger.debug("Agent orchestrator fallback plan failed: %s", plan_exc)
+            raise GeminiServiceError("Could not generate a reply or execute a fallback plan.")
 
         # --- 5. Iterative Multi-Step Tool Execution Loop (up to 5 iterations) ---
         max_tool_iterations = 5

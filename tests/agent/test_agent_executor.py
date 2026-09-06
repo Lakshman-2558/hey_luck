@@ -92,6 +92,34 @@ class TestAgentExecutor(unittest.TestCase):
         self.assertTrue(summary_confirmed.success)
         self.assertEqual(goal_conf.status, GoalStatus.COMPLETED)
 
+    def test_unverified_step_marks_failed_and_does_not_complete(self):
+        """A step with success=True, verified=False must NOT be marked completed, and goal fails."""
+        from unittest.mock import patch
+        from backend.tools.tool_schema import ToolResult
+
+        # Mock tool returning success=True, verified=False
+        unverified_res = ToolResult(
+            success=True,
+            tool_name="type_text",
+            result="Dispatched 10 characters",
+            verified=False,
+            metadata={"status": "executed but not verified"},
+        )
+        with patch.object(self.tool_executor, "execute", return_value=unverified_res):
+            goal = Goal(description="Type text unverified")
+            step1 = PlanStep(id="step_1", description="Type text", tool_name="type_text", arguments={"text": "Lakshman"})
+            step2 = PlanStep(id="step_2", description="Subsequent step", tool_name="get_time", dependencies=["step_1"])
+            plan = Plan(goal_id=goal.id, steps=[step1, step2])
+
+            summary = self.agent_executor.execute_plan(goal, plan)
+
+            self.assertFalse(summary.success)
+            self.assertEqual(step1.status, StepStatus.FAILED)
+            self.assertIn("Executed but not verified", step1.error_message or "")
+            self.assertEqual(step2.status, StepStatus.SKIPPED)
+            self.assertEqual(goal.status, GoalStatus.FAILED)
+            self.assertIn("not verified", summary.summary_text.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -68,11 +68,16 @@ class TestComputerTools(unittest.TestCase):
         self.assertFalse(res.success)
         self.assertIn("exceeds safety limit", res.error)
 
+    @patch("pygetwindow.getActiveWindow")
     @patch("pyautogui.hotkey")
     @patch("pyperclip.copy")
-    def test_type_text_success(self, mock_copy, mock_hotkey):
+    def test_type_text_success(self, mock_copy, mock_hotkey, mock_active):
+        mock_win = MagicMock()
+        mock_win.title = "Untitled - Notepad"
+        mock_active.return_value = mock_win
         res = type_text_handler("Hello World Lakshman")
         self.assertTrue(res.success)
+        self.assertTrue(res.verified)
         self.assertIn("Typed 20 characters", res.result)
         mock_copy.assert_called_once_with("Hello World Lakshman")
         mock_hotkey.assert_called_once_with("ctrl", "v")
@@ -115,11 +120,15 @@ class TestComputerTools(unittest.TestCase):
         self.assertTrue(res.success)
         mock_scroll.assert_called_once_with(-300)
 
+    @patch("pygetwindow.getAllWindows")
     @patch("backend.tools.tools.browser_tools.resolve_youtube_video_id")
     @patch("webbrowser.open")
-    def test_search_youtube_and_play(self, mock_open, mock_resolve):
+    def test_search_youtube_and_play(self, mock_open, mock_resolve, mock_get_all):
         mock_open.return_value = True
         mock_resolve.return_value = "dQw4w9WgXcQ"
+        mock_win = MagicMock()
+        mock_win.title = "YouTube - FastAPI vs Flask - Google Chrome"
+        mock_get_all.return_value = [mock_win]
         res = search_youtube_and_play_handler("FastAPI vs Flask tutorial")
         self.assertTrue(res.success)
         self.assertIn("Playing YouTube video", res.result)
@@ -128,9 +137,13 @@ class TestComputerTools(unittest.TestCase):
         mock_open.assert_called_once()
         self.assertIn("autoplay=1", res.metadata["url"])
 
+    @patch("pygetwindow.getAllWindows")
     @patch("pyautogui.press")
-    def test_play_media_handler(self, mock_press):
+    def test_play_media_handler(self, mock_press, mock_get_all):
         from backend.tools.tools.computer_tools import PLAY_MEDIA_SCHEMA, play_media_handler
+        mock_win = MagicMock()
+        mock_win.title = "YouTube - Google Chrome"
+        mock_get_all.return_value = [mock_win]
         res = play_media_handler("play")
         self.assertTrue(res.success)
         self.assertIn("play", res.result.lower())

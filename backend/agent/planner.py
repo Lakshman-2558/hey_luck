@@ -161,14 +161,18 @@ class Planner:
         if ("play " in desc and "youtube" in desc) or desc.startswith("youtube ") or "play video" in desc:
             import re
             cleaned_query = re.sub(r"(?i)\b(play|on youtube|in youtube|youtube|video)\b", "", goal.description).strip()
-            video_query = cleaned_query or "trending music"
+            if not cleaned_query:
+                return GeneratedPlanPayload(
+                    reasoning="Missing video query for YouTube playback; clarification required",
+                    steps=[],
+                )
             return GeneratedPlanPayload(
                 reasoning="Rule fallback: search_youtube_and_play",
                 steps=[
                     GeneratedStepPayload(
-                        description=f"Play YouTube video for '{video_query}'",
+                        description=f"Play YouTube video for '{cleaned_query}'",
                         tool_name="search_youtube_and_play",
-                        arguments_json=json.dumps({"query": video_query, "autoplay": True}),
+                        arguments_json=json.dumps({"query": cleaned_query, "autoplay": True}),
                     )
                 ],
             )
@@ -224,11 +228,117 @@ class Planner:
                 ],
             )
 
+        # Check Google Maps navigation
+        if ("navigate to" in desc or "directions to" in desc or "take me to" in desc or "route to" in desc or "maps" in desc) and "youtube" not in desc:
+            import re
+            cleaned_desc = re.sub(r"(?i)\b(open\s+google\s+maps\s+and\s+navigate\s+to|open\s+maps\s+and\s+navigate\s+to|open\s+maps\s+to|open\s+google\s+maps\s+to|navigate\s+to|directions\s+to|take\s+me\s+to|route\s+to)\b", "", goal.description).strip()
+            cleaned_desc = re.sub(r"(?i)\s+and\s+(start|begin)\s+navigation.*$", "", cleaned_desc).strip()
+            cleaned_desc = re.sub(r"(?i)\s+(start|begin)\s+navigation.*$", "", cleaned_desc).strip()
+            dest_query = cleaned_desc or "Vijayawada"
+            start_nav = any(k in desc for k in ("start navigation", "begin navigation", "start driving", "start navigating"))
+            return GeneratedPlanPayload(
+                reasoning="Rule fallback: open_google_maps_directions",
+                steps=[
+                    GeneratedStepPayload(
+                        description=f"Get Google Maps directions to '{dest_query}' from Current Location",
+                        tool_name="open_google_maps_directions",
+                        arguments_json=json.dumps({
+                            "destination": dest_query,
+                            "origin": "Current Location",
+                            "start_navigation": start_nav,
+                        }),
+                    )
+                ],
+            )
+
+        # Check Amazon search - ALWAYS use search_amazon, never generic search_web
+        if "amazon" in desc:
+            import re
+            gadget_query = re.sub(r"(?i)\b(search amazon for|amazon search for|search on amazon for|amazon for|amazon search|search amazon|amazon)\b", "", goal.description).strip()
+            if not gadget_query:
+                gadget_query = "wireless mouse"
+            return GeneratedPlanPayload(
+                reasoning="Rule fallback: search_amazon",
+                steps=[
+                    GeneratedStepPayload(
+                        description=f"Search Amazon for '{gadget_query}'",
+                        tool_name="search_amazon",
+                        arguments_json=json.dumps({"query": gadget_query}),
+                    )
+                ],
+            )
+
+        # Check document opening & editing (.docx, .pptx, Word, PowerPoint)
+        if any(k in desc for k in ("document", "word", "powerpoint", "presentation", ".docx", ".pptx")):
+            if "open" in desc or "edit" in desc or "write" in desc:
+                import re
+                is_ppt = any(k in desc for k in ("powerpoint", "ppt", ".pptx", "presentation", "slides"))
+                doc_matches = re.findall(r"[\w-]+\.(?:docx|pptx|pdf|txt|doc|ppt)", goal.description)
+                if doc_matches:
+                    doc_target = doc_matches[0]
+                elif is_ppt:
+                    doc_target = "presentation.pptx"
+                else:
+                    doc_target = "document.docx"
+
+                app_title = "PowerPoint" if is_ppt else "Word"
+                steps = [
+                    GeneratedStepPayload(
+                        description=f"Open document '{doc_target}'",
+                        tool_name="open_file_or_document",
+                        arguments_json=json.dumps({"file_path": doc_target}),
+                    )
+                ]
+
+                if any(k in desc for k in ("edit", "type", "write", "modify", "update", "simple edit")):
+                    edit_text = "Hello Luck document edit."
+                    if "type " in desc:
+                        edit_text = goal.description.split("type")[-1].strip(" :\"'")
+                    elif "write " in desc:
+                        edit_text = goal.description.split("write")[-1].strip(" :\"'")
+
+                    steps.append(
+                        GeneratedStepPayload(
+                            description=f"Focus {app_title} window",
+                            tool_name="focus_window",
+                            arguments_json=json.dumps({"window_title": app_title}),
+                            dependencies=["step_1"],
+                        )
+                    )
+                    steps.append(
+                        GeneratedStepPayload(
+                            description=f"Type edit into {app_title}",
+                            tool_name="type_text",
+                            arguments_json=json.dumps({"text": edit_text, "window_title": app_title}),
+                            dependencies=["step_2"],
+                        )
+                    )
+
+                return GeneratedPlanPayload(
+                    reasoning=f"Rule fallback: open and edit {app_title}",
+                    steps=steps,
+                )
+
         # App opening and optional typing across all supported apps
         supported_apps = [
             "chrome", "edge", "word", "powerpoint", "excel", "vscode",
             "notepad", "calculator", "explorer", "cmd", "terminal"
         ]
+
+        # Check Close Application
+        for app in supported_apps:
+            if f"close {app}" in desc or f"exit {app}" in desc or f"quit {app}" in desc:
+                return GeneratedPlanPayload(
+                    reasoning=f"Rule fallback: close {app}",
+                    steps=[
+                        GeneratedStepPayload(
+                            description=f"Close {app} window",
+                            tool_name="close_application",
+                            arguments_json=json.dumps({"application": app}),
+                        )
+                    ],
+                )
+
         for app in supported_apps:
             if f"open {app}" in desc or f"launch {app}" in desc:
                 steps = [
@@ -238,11 +348,15 @@ class Planner:
                         arguments_json=json.dumps({"application": app}),
                     )
                 ]
-                # Check for compound typing action (e.g. "open notepad and write something about me")
+                # Check for compound typing action (e.g. "open notepad and write something about me" or "open notepad and type Hello Luck")
                 if "type" in desc or "write" in desc:
                     text_to_type = ""
-                    if "type" in desc:
+                    if "type " in desc:
                         text_to_type = goal.description.split("type")[-1].strip(" :\"'")
+                    elif "type" in desc:
+                        text_to_type = goal.description.split("type")[-1].strip(" :\"'")
+                    elif "write " in desc:
+                        text_to_type = goal.description.split("write")[-1].strip(" :\"'")
                     elif "write" in desc:
                         text_to_type = goal.description.split("write")[-1].strip(" :\"'")
 

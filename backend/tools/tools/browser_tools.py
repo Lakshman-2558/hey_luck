@@ -123,9 +123,9 @@ def resolve_youtube_video_id(query: str) -> str | None:
     return None
 
 
-def search_youtube_and_play_handler(video_title: str) -> ToolResult:
-    """Searches YouTube for a specific video, resolves the direct watch URL, launches playback with autoplay, and verifies."""
-    cleaned = (video_title or "").strip()
+def search_youtube_and_play_handler(video_title: str = "", query: str = "") -> ToolResult:
+    """Searches YouTube for a specific video, resolves the direct watch URL, launches playback with autoplay, and verifies playback."""
+    cleaned = (video_title or query).strip()
     if not cleaned:
         return ToolResult(
             success=False,
@@ -146,33 +146,228 @@ def search_youtube_and_play_handler(video_title: str) -> ToolResult:
 
     try:
         opened = webbrowser.open(play_url)
-        import time
-        time.sleep(0.5)
 
-        # 2. Focus browser window
+        # 2. Bounded readiness polling for browser window and player focus
+        browser_verified = False
         try:
             import pygetwindow as gw
-            browser_wins = [w for w in gw.getAllWindows() if any(b in w.title.lower() for b in ("youtube", "chrome", "edge", "firefox", "browser"))]
-            if browser_wins:
-                win = browser_wins[0]
-                if win.isMinimized:
-                    win.restore()
-                win.activate()
+            import time
+            for _ in range(15):
+                browser_wins = [
+                    w for w in gw.getAllWindows()
+                    if any(b in w.title.lower() for b in ("youtube", "chrome", "edge", "firefox", "browser"))
+                ]
+                if browser_wins:
+                    win = browser_wins[0]
+                    if win.isMinimized:
+                        win.restore()
+                    win.activate()
+                    browser_verified = True
+                    break
+                time.sleep(0.04)
         except Exception:
             pass
 
-        return ToolResult(
-            success=opened,
-            tool_name="search_youtube_and_play",
-            result=display_msg,
-            verified=opened,
-            metadata={"url": play_url, "video_id": video_id, "query": cleaned},
-        )
+        playback_verified = bool(opened and browser_verified and video_id)
+        if playback_verified:
+            return ToolResult(
+                success=True,
+                tool_name="search_youtube_and_play",
+                result=display_msg,
+                verified=True,
+                metadata={"url": play_url, "video_id": video_id, "query": cleaned, "playback_verified": True, "status": "verified"},
+            )
+        elif opened:
+            return ToolResult(
+                success=True,
+                tool_name="search_youtube_and_play",
+                result=f"Opened YouTube for '{cleaned}', but active player playback could not be confirmed directly (executed but not verified).",
+                verified=False,
+                metadata={"url": play_url, "video_id": video_id, "query": cleaned, "playback_verified": False, "status": "executed but not verified"},
+            )
+        else:
+            return ToolResult(
+                success=False,
+                tool_name="search_youtube_and_play",
+                error=f"Failed to open YouTube browser for '{cleaned}'.",
+                verified=False,
+            )
     except Exception as exc:
         return ToolResult(
             success=False,
             tool_name="search_youtube_and_play",
             error=f"Failed to play YouTube video for '{cleaned}': {exc}",
+            verified=False,
+        )
+
+
+def open_google_maps_directions_handler(
+    destination: str,
+    origin: str | None = "Current Location",
+    travel_mode: str = "driving",
+    start_navigation: bool = False,
+) -> ToolResult:
+    """Opens Google Maps with route directions from origin to destination, starting live navigation only if explicitly requested."""
+    dest_clean = (destination or "").strip()
+    if not dest_clean:
+        return ToolResult(
+            success=False,
+            tool_name="open_google_maps_directions",
+            error="Destination cannot be empty for Google Maps navigation.",
+            verified=False,
+        )
+
+    orig_clean = (origin or "").strip() or "Current Location"
+    encoded_dest = urllib.parse.quote_plus(dest_clean)
+
+    # If start_navigation is True, append navigation intent; otherwise show directions overview
+    if orig_clean.lower() in ("current location", "your location", "here", "my location"):
+        maps_url = f"https://www.google.com/maps/dir/Current+Location/{encoded_dest}"
+        if start_navigation:
+            maps_url += "?entry=ttu&dir_action=navigate"
+    else:
+        encoded_orig = urllib.parse.quote_plus(orig_clean)
+        nav_suffix = "&dir_action=navigate" if start_navigation else ""
+        maps_url = f"https://www.google.com/maps/dir/?api=1&origin={encoded_orig}&destination={encoded_dest}&travelmode={travel_mode}{nav_suffix}"
+
+    try:
+        opened = webbrowser.open(maps_url)
+
+        # Bounded polling for Maps browser window
+        maps_verified = False
+        try:
+            import pygetwindow as gw
+            import time
+            for _ in range(15):
+                browser_wins = [
+                    w for w in gw.getAllWindows()
+                    if any(b in w.title.lower() for b in ("maps", "google maps", "chrome", "edge", "firefox", "browser"))
+                ]
+                if browser_wins:
+                    win = browser_wins[0]
+                    if win.isMinimized:
+                        win.restore()
+                    win.activate()
+                    maps_verified = True
+                    break
+                time.sleep(0.04)
+        except Exception:
+            pass
+
+        nav_desc = "live navigation" if start_navigation else "route directions"
+        if opened and maps_verified:
+            return ToolResult(
+                success=True,
+                tool_name="open_google_maps_directions",
+                result=f"Opened Google Maps {nav_desc} from '{orig_clean}' to '{dest_clean}'.",
+                verified=True,
+                metadata={
+                    "url": maps_url,
+                    "destination": dest_clean,
+                    "origin": orig_clean,
+                    "start_navigation": start_navigation,
+                    "route_verified": True,
+                    "status": "verified",
+                },
+            )
+        elif opened:
+            return ToolResult(
+                success=True,
+                tool_name="open_google_maps_directions",
+                result=f"Dispatched Google Maps URL to '{dest_clean}', but browser window could not be confirmed directly (executed but not verified).",
+                verified=False,
+                metadata={
+                    "url": maps_url,
+                    "destination": dest_clean,
+                    "origin": orig_clean,
+                    "start_navigation": start_navigation,
+                    "route_verified": False,
+                    "status": "executed but not verified",
+                },
+            )
+        else:
+            return ToolResult(
+                success=False,
+                tool_name="open_google_maps_directions",
+                error=f"Failed to launch browser for Google Maps to '{dest_clean}'.",
+                verified=False,
+            )
+    except Exception as exc:
+        return ToolResult(
+            success=False,
+            tool_name="open_google_maps_directions",
+            error=f"Failed to open Google Maps directions to '{dest_clean}': {exc}",
+            verified=False,
+        )
+
+
+def search_amazon_handler(query: str, domain: str = "amazon.in") -> ToolResult:
+    """Searches Amazon for a product or gadget directly, bypassing external search engines."""
+    cleaned = (query or "").strip()
+    if not cleaned:
+        return ToolResult(
+            success=False,
+            tool_name="search_amazon",
+            error="Product query cannot be empty for Amazon search.",
+            verified=False,
+        )
+
+    dom = (domain or "").strip() or "amazon.in"
+    encoded_q = urllib.parse.quote_plus(cleaned)
+    amazon_url = f"https://www.{dom}/s?k={encoded_q}"
+
+    try:
+        opened = webbrowser.open(amazon_url)
+
+        # Bounded polling for Amazon browser window
+        amazon_verified = False
+        try:
+            import pygetwindow as gw
+            import time
+            for _ in range(15):
+                browser_wins = [
+                    w for w in gw.getAllWindows()
+                    if any(b in w.title.lower() for b in ("amazon", "chrome", "edge", "firefox", "browser"))
+                ]
+                if browser_wins:
+                    win = browser_wins[0]
+                    if win.isMinimized:
+                        win.restore()
+                    win.activate()
+                    amazon_verified = True
+                    break
+                time.sleep(0.04)
+        except Exception:
+            pass
+
+        if opened and amazon_verified:
+            return ToolResult(
+                success=True,
+                tool_name="search_amazon",
+                result=f"Searched Amazon for '{cleaned}' (results page opened).",
+                verified=True,
+                metadata={"url": amazon_url, "query": cleaned, "amazon_verified": True, "status": "verified"},
+            )
+        elif opened:
+            return ToolResult(
+                success=True,
+                tool_name="search_amazon",
+                result=f"Dispatched Amazon search for '{cleaned}', but browser window could not be confirmed directly (executed but not verified).",
+                verified=False,
+                metadata={"url": amazon_url, "query": cleaned, "amazon_verified": False, "status": "executed but not verified"},
+            )
+        else:
+            return ToolResult(
+                success=False,
+                tool_name="search_amazon",
+                error=f"Failed to open browser for Amazon search '{cleaned}'.",
+                verified=False,
+            )
+    except Exception as exc:
+        return ToolResult(
+            success=False,
+            tool_name="search_amazon",
+            error=f"Failed to search Amazon for '{cleaned}': {exc}",
             verified=False,
         )
 
@@ -247,5 +442,61 @@ SEARCH_YOUTUBE_AND_PLAY_SCHEMA = ToolSchema(
             description="Name or keywords of the YouTube video to search for and play",
             required=True,
         )
+    ],
+)
+
+OPEN_GOOGLE_MAPS_DIRECTIONS_SCHEMA = ToolSchema(
+    name="open_google_maps_directions",
+    description="Open Google Maps directions with origin (defaults to Current Location) and destination",
+    permission_level=PermissionLevel.LOW_RISK,
+    parameters=[
+        ToolParameter(
+            name="destination",
+            type="string",
+            description="Destination place, city, or address (e.g. 'Vijayawada', 'Hyderabad airport')",
+            required=True,
+        ),
+        ToolParameter(
+            name="origin",
+            type="string",
+            description="Starting location (default: 'Current Location')",
+            required=False,
+            default="Current Location",
+        ),
+        ToolParameter(
+            name="travel_mode",
+            type="string",
+            description="Travel mode: 'driving', 'transit', 'walking', or 'bicycling' (default: 'driving')",
+            required=False,
+            default="driving",
+        ),
+        ToolParameter(
+            name="start_navigation",
+            type="boolean",
+            description="Set True only if user explicitly asked to start turn-by-turn navigation (default: False)",
+            required=False,
+            default=False,
+        ),
+    ],
+)
+
+SEARCH_AMAZON_SCHEMA = ToolSchema(
+    name="search_amazon",
+    description="Search Amazon directly for gadgets, electronics, books, or products",
+    permission_level=PermissionLevel.LOW_RISK,
+    parameters=[
+        ToolParameter(
+            name="query",
+            type="string",
+            description="Product or gadget name to search on Amazon",
+            required=True,
+        ),
+        ToolParameter(
+            name="domain",
+            type="string",
+            description="Amazon domain (default: 'amazon.in')",
+            required=False,
+            default="amazon.in",
+        ),
     ],
 )

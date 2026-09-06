@@ -63,7 +63,11 @@ def focus_window_handler(title: str) -> ToolResult:
         except Exception as win_err:
             if "Error code from Windows: 0" not in str(win_err):
                 logger.debug("Win activate warning: %s", win_err)
-        time.sleep(0.2)
+        # Readiness check (poll up to 0.2s in 0.02s steps)
+        for _ in range(10):
+            if getattr(win, "isActive", False):
+                break
+            time.sleep(0.02)
 
         # Verification check
         is_active = getattr(win, "isActive", True)
@@ -112,27 +116,52 @@ def type_text_handler(text: str, window_title: str | None = None, interval: floa
         focus_res = focus_window_handler(window_title.strip())
         if not focus_res.success:
             logger.debug("Automatic focus_window in type_text notice: %s", focus_res.error)
-        time.sleep(0.3)
 
     try:
         import pyautogui
         import pyperclip
+        import pygetwindow as gw
 
         pyautogui.FAILSAFE = False
         logger.info("[TYPE_TEXT] sending keyboard input (%d chars)", len(cleaned))
         pyperclip.copy(cleaned)
-        time.sleep(0.2)
+        time.sleep(0.03)
         pyautogui.hotkey("ctrl", "v")
-        time.sleep(0.1)
+        time.sleep(0.02)
 
-        logger.info("[TYPE_TEXT] execution completed successfully")
-        return ToolResult(
-            success=True,
-            tool_name="type_text",
-            result=f"Typed {len(cleaned)} characters into active window.",
-            verified=True,
-            metadata={"length": len(cleaned), "target_window": window_title},
-        )
+        # Verification check: verify whether the target window is confirmed active
+        active_win = None
+        try:
+            active_win = gw.getActiveWindow()
+        except Exception:
+            pass
+
+        target_confirmed = False
+        active_title = active_win.title if (active_win and hasattr(active_win, "title")) else ""
+        if active_title:
+            if window_title:
+                target_confirmed = window_title.lower() in active_title.lower()
+            else:
+                target_confirmed = True
+
+        if target_confirmed:
+            logger.info("[TYPE_TEXT] execution verified on active window '%s'", active_title)
+            return ToolResult(
+                success=True,
+                tool_name="type_text",
+                result=f"Typed {len(cleaned)} characters into '{active_title}'.",
+                verified=True,
+                metadata={"length": len(cleaned), "target_window": active_title, "status": "verified"},
+            )
+        else:
+            logger.info("[TYPE_TEXT] executed but window could not be verified")
+            return ToolResult(
+                success=True,
+                tool_name="type_text",
+                result=f"Dispatched {len(cleaned)} characters, but target window focus could not be verified (executed but not verified).",
+                verified=False,
+                metadata={"length": len(cleaned), "target_window": window_title, "status": "executed but not verified"},
+            )
     except Exception as exc:
         logger.warning("[TYPE_TEXT] error: %s", exc)
         return ToolResult(
@@ -283,30 +312,71 @@ def scroll_handler(amount: int = -300) -> ToolResult:
 
 
 def play_media_handler(window_title: str | None = None, action: str = "play") -> ToolResult:
-    """Triggers play or pause in the focused media player or browser window."""
+    """Triggers play, pause, or stop in the focused media player or browser window."""
+    if window_title and window_title.strip().lower() in ("play", "pause", "stop", "toggle") and (action == "play" or not action):
+        action = window_title.strip().lower()
+        window_title = None
+
+    action_clean = (action or "play").strip().lower()
+    if action_clean not in ("play", "pause", "stop", "toggle"):
+        action_clean = "play"
+
+    target_win = None
     if window_title and window_title.strip():
-        focus_window_handler(window_title.strip())
-        time.sleep(0.3)
+        focus_res = focus_window_handler(window_title.strip())
+        if focus_res.success:
+            target_win = focus_res.metadata.get("title")
+    else:
+        try:
+            import pygetwindow as gw
+            browser_wins = [
+                w for w in gw.getAllWindows()
+                if any(k in w.title.lower() for k in ("youtube", "media", "spotify", "music", "video", "chrome", "edge"))
+            ]
+            if browser_wins:
+                target_win = browser_wins[0].title
+                try:
+                    browser_wins[0].activate()
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     try:
         import pyautogui
 
-        # Press 'k' or 'space' which is the standard media toggle in YouTube/web players
-        pyautogui.press("k")
-        time.sleep(0.1)
-        return ToolResult(
-            success=True,
-            tool_name="play_media",
-            result=f"Triggered {action} in media player/browser.",
-            verified=True,
-            metadata={"action": action, "window": window_title},
-        )
+        # In YouTube/HTML5 media players:
+        # 'k' toggles play/pause, 'space' toggles, media keys send dedicated hardware signals
+        if action_clean in ("pause", "stop"):
+            pyautogui.press("k")
+        elif action_clean == "play":
+            pyautogui.press("k")
+        else:
+            pyautogui.press("space")
+
+        media_verified = bool(target_win)
+        if media_verified:
+            return ToolResult(
+                success=True,
+                tool_name="play_media",
+                result=f"Triggered media {action_clean} in '{target_win}'.",
+                verified=True,
+                metadata={"action": action_clean, "window": target_win, "status": "verified"},
+            )
+        else:
+            return ToolResult(
+                success=True,
+                tool_name="play_media",
+                result=f"Dispatched media {action_clean} signal, but target media player was not directly confirmed (executed but not verified).",
+                verified=False,
+                metadata={"action": action_clean, "window": window_title, "status": "executed but not verified"},
+            )
     except Exception as exc:
         logger.warning("play_media error: %s", exc)
         return ToolResult(
             success=False,
             tool_name="play_media",
-            error=f"Failed to play media: {exc}",
+            error=f"Failed to execute media {action_clean}: {exc}",
             verified=False,
         )
 
@@ -320,7 +390,6 @@ def click_element_handler(
     """Clicks on an element or screen location, optionally focusing the target window first."""
     if window_title and window_title.strip():
         focus_window_handler(window_title.strip())
-        time.sleep(0.3)
     return mouse_click_handler(x=x, y=y, clicks=1, button=button)
 
 
@@ -500,4 +569,5 @@ CLICK_ELEMENT_SCHEMA = ToolSchema(
         ),
     ],
 )
+
 

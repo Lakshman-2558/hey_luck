@@ -316,35 +316,61 @@ class STTService:
             ) from exc
 
     def _recognize_fast_auto(self, audio: sr.AudioData) -> tuple[str, str]:
-        """Fast single-pass recognition preferring English/default, falling back if needed."""
+        """Multilingual auto recognition accurately identifying Telugu, Hindi, and English without dropping native script."""
+        from frontend.services.language import detect_lang_from_text
+
+        candidates: list[tuple[str, str, float, bool]] = []
+
+        # 1. Check en-IN
+        en_text, en_score = "", -1.0
         try:
-            result = self._recognizer.recognize_google(audio, language="en-IN", show_all=True)
-            text, score = _best_alternative(result)
-            if text and score >= 0.70:
-                return text, "en-IN"
+            res_en = self._recognizer.recognize_google(audio, language="en-IN", show_all=True)
+            en_text, en_score = _best_alternative(res_en)
+            if en_text:
+                candidates.append((en_text, "en-IN", en_score, False))
         except Exception:
             pass
 
-        best_text = ""
-        best_lang = "en-IN"
-        best_score = -1.0
+        # 2. Check te-IN (Telugu)
+        try:
+            res_te = self._recognizer.recognize_google(audio, language="te-IN", show_all=True)
+            te_text, te_score = _best_alternative(res_te)
+            if te_text:
+                has_te = detect_lang_from_text(te_text) == "te"
+                candidates.append((te_text, "te-IN", te_score, has_te))
+        except Exception:
+            pass
 
-        for lang in AUTO_STT_LANGUAGES:
+        # If Telugu script is detected with reasonable score, return Telugu directly!
+        for text, lang, score, has_native in candidates:
+            if has_native and score >= 0.35:
+                return text, lang
+
+        # If clear English was spoken with high confidence, return English
+        if en_text and en_score >= 0.75:
+            return en_text, "en-IN"
+
+        # 3. Check other languages in AUTO_STT_LANGUAGES (hi-IN, ta-IN)
+        for lang in ("hi-IN", "ta-IN"):
             try:
-                result = self._recognizer.recognize_google(audio, language=lang, show_all=True)
-                text, score = _best_alternative(result)
-                if text and score > best_score:
-                    best_text = text
-                    best_score = score
-                    best_lang = lang
+                res = self._recognizer.recognize_google(audio, language=lang, show_all=True)
+                t, s = _best_alternative(res)
+                if t:
+                    has_native = detect_lang_from_text(t) != "en"
+                    candidates.append((t, lang, s, has_native))
             except Exception:
                 continue
 
-        if not best_text:
-            best_text = self._recognizer.recognize_google(audio, language="en-IN")
-            best_lang = "en-IN"
+        # Sort candidates: prioritize native script first, then confidence score
+        if candidates:
+            candidates.sort(key=lambda c: (1 if c[3] else 0, c[2]), reverse=True)
+            return candidates[0][0], candidates[0][1]
 
-        return best_text, best_lang
+        if en_text:
+            return en_text, "en-IN"
+
+        fallback_text = self._recognizer.recognize_google(audio, language="en-IN")
+        return fallback_text, "en-IN"
 
 
 def _best_alternative(result: object) -> tuple[str, float]:

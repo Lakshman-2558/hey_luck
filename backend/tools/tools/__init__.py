@@ -4,12 +4,16 @@ from backend.tools.tool_registry import ToolRegistry
 from backend.tools.tools.browser_tools import (
     NAVIGATE_BROWSER_SCHEMA,
     OPEN_BROWSER_SCHEMA,
+    OPEN_GOOGLE_MAPS_DIRECTIONS_SCHEMA,
     OPEN_WEBSITE_SCHEMA,
+    SEARCH_AMAZON_SCHEMA,
     SEARCH_WEB_SCHEMA,
     SEARCH_YOUTUBE_AND_PLAY_SCHEMA,
     navigate_browser_handler,
     open_browser_handler,
+    open_google_maps_directions_handler,
     open_website_handler,
+    search_amazon_handler,
     search_web_handler,
     search_youtube_and_play_handler,
 )
@@ -51,15 +55,19 @@ from backend.tools.tools.reminder_tools import (
 )
 from backend.tools.tools.system_tools import (
     CALCULATE_SCHEMA,
+    CLOSE_APPLICATION_SCHEMA,
     GET_DATE_SCHEMA,
     GET_SYSTEM_INFO_SCHEMA,
     GET_TIME_SCHEMA,
     OPEN_APPLICATION_SCHEMA,
+    OPEN_FILE_OR_DOCUMENT_SCHEMA,
     calculate_handler,
+    close_application_handler,
     get_date_handler,
     get_system_info_handler,
     get_time_handler,
     open_application_handler,
+    open_file_or_document_handler,
 )
 
 
@@ -71,6 +79,8 @@ def register_default_tools(registry: ToolRegistry) -> ToolRegistry:
     registry.register(CALCULATE_SCHEMA, calculate_handler, allow_override=True)
     registry.register(GET_SYSTEM_INFO_SCHEMA, get_system_info_handler, allow_override=True)
     registry.register(OPEN_APPLICATION_SCHEMA, open_application_handler, allow_override=True)
+    registry.register(CLOSE_APPLICATION_SCHEMA, close_application_handler, allow_override=True)
+    registry.register(OPEN_FILE_OR_DOCUMENT_SCHEMA, open_file_or_document_handler, allow_override=True)
     registry.register(FOCUS_WINDOW_SCHEMA, focus_window_handler, allow_override=True)
     registry.register(TYPE_TEXT_SCHEMA, type_text_handler, allow_override=True)
     registry.register(PRESS_KEY_SCHEMA, press_key_handler, allow_override=True)
@@ -86,6 +96,8 @@ def register_default_tools(registry: ToolRegistry) -> ToolRegistry:
     registry.register(OPEN_BROWSER_SCHEMA, open_browser_handler, allow_override=True)
     registry.register(NAVIGATE_BROWSER_SCHEMA, navigate_browser_handler, allow_override=True)
     registry.register(SEARCH_YOUTUBE_AND_PLAY_SCHEMA, search_youtube_and_play_handler, allow_override=True)
+    registry.register(OPEN_GOOGLE_MAPS_DIRECTIONS_SCHEMA, open_google_maps_directions_handler, allow_override=True)
+    registry.register(SEARCH_AMAZON_SCHEMA, search_amazon_handler, allow_override=True)
 
     # File Tools
     registry.register(LIST_FILES_SCHEMA, list_files_handler, allow_override=True)

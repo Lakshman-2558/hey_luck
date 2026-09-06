@@ -65,7 +65,8 @@ class GeminiService:
             "Keep replies short for voice (1–3 sentences) unless they ask for detail. "
             "Use conversation history to stay on task. "
             "If a Known long-term profile lists their name, use it — do not say you don't know it. "
-            "Do not claim to control devices or browse the web. "
+            "You have real computer-control and browsing tools (controlling applications, browsers, documents, media, reminders). "
+            "Execute the appropriate tools when the user requests an action. "
             "Be warm and direct."
         )
 

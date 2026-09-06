@@ -72,26 +72,74 @@ class AgentOrchestrator:
             prompt_text = summary.confirmation_prompt or "This action requires your confirmation. Do you want to proceed?"
             return prompt_text, goal, plan
 
-        # 4. Replanning Evaluation (If Execution Failed)
-        if not summary.success and plan.has_failures():
+        # 4. Replanning Evaluation (Bounded Loop up to max_replans=2)
+        replan_count = 0
+        max_replans = 2
+        while not summary.success and plan.has_failures() and replan_count < max_replans:
             failed_step = next((s for s in plan.steps if s.status == StepStatus.FAILED), None)
-            if failed_step:
-                replan_res = self._replanner.evaluate_and_replan(
-                    goal=goal,
-                    failed_plan=plan,
-                    failed_step=failed_step,
-                    current_replan_count=0,
-                )
-                if replan_res.should_replan and replan_res.new_plan:
-                    logger.info("Executing alternative recovery plan for goal '%s'...", goal.id)
-                    summary = self._executor.execute_plan(goal, replan_res.new_plan, confirmed=confirmed)
-                    plan = replan_res.new_plan
+            if not failed_step:
+                break
 
-        # 5. Synthesize Natural Voice Response using Gemini
-        followup_prompt = (
-            f"User goal: '{user_request}'. Execution outcome:\n{summary.summary_text}\n"
-            "Synthesize a clear, warm, concise 1-2 sentence voice reply summarizing what happened."
-        )
+            logger.info("Evaluating replan for goal '%s' (Attempt %d/%d)...", goal.id, replan_count + 1, max_replans)
+            replan_res = self._replanner.evaluate_and_replan(
+                goal=goal,
+                failed_plan=plan,
+                failed_step=failed_step,
+                current_replan_count=replan_count,
+            )
+            replan_count += 1
+
+            if not replan_res.should_replan or not replan_res.new_plan:
+                logger.info("Replanner declined or could not generate recovery plan: %s", replan_res.reason)
+                break
+
+            # Revalidate every new plan before execution
+            new_val = self._validator.validate_plan(replan_res.new_plan)
+            if not new_val.valid:
+                logger.warning("Recovery plan failed validation: %s", new_val.error)
+                goal.mark_failed(f"Recovery plan validation failed: {new_val.error}")
+                break
+
+            logger.info("Executing alternative recovery plan for goal '%s'...", goal.id)
+            recovery_summary = self._executor.execute_plan(goal, replan_res.new_plan, confirmed=confirmed)
+            # Use the final plan and summary only
+            plan = replan_res.new_plan
+            summary = recovery_summary
+
+            if summary.needs_confirmation:
+                prompt_text = summary.confirmation_prompt or "This action requires your confirmation. Do you want to proceed?"
+                return prompt_text, goal, plan
+
+        # 5. Synthesize Natural Voice Response
+        is_truly_successful = summary.success and (plan is not None and plan.is_successful())
+
+        has_unverified = False
+        if plan:
+            has_unverified = any(
+                s.result is not None and s.result.success and not s.result.verified
+                for s in plan.steps
+            )
+
+        if not is_truly_successful:
+            if has_unverified:
+                followup_prompt = (
+                    f"User goal: '{user_request}'. Outcome: The action was dispatched, but its final state could not be verified on screen.\n"
+                    f"Details: {summary.summary_text}\n"
+                    "Synthesize a warm, concise 1-2 sentence voice reply informing the user that the action was sent "
+                    "but could not be directly verified. Do NOT falsely claim the task succeeded or was verified."
+                )
+            else:
+                followup_prompt = (
+                    f"User goal: '{user_request}'. Outcome: Execution failed.\n"
+                    f"Details: {summary.summary_text}\n"
+                    "Synthesize a warm, concise 1-2 sentence voice reply explaining what failed."
+                )
+        else:
+            followup_prompt = (
+                f"User goal: '{user_request}'. Execution outcome: Completed and verified.\n"
+                f"{summary.summary_text}\n"
+                "Synthesize a clear, warm, concise 1-2 sentence voice reply confirming completion."
+            )
 
         try:
             gemini_res = self._gemini.generate_reply(
@@ -103,6 +151,11 @@ class AgentOrchestrator:
             final_voice_text = summary.summary_text
 
         if not final_voice_text:
-            final_voice_text = "Goal processing complete."
+            if is_truly_successful:
+                final_voice_text = "Goal completed and verified successfully."
+            elif has_unverified:
+                final_voice_text = "The action was executed, but could not be directly verified."
+            else:
+                final_voice_text = "I encountered an issue executing that goal."
 
         return final_voice_text, goal, plan

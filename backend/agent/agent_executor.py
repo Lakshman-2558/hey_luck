@@ -119,9 +119,28 @@ class AgentExecutor:
                 )
 
             # Observation & Step Verification
-            if tool_res.success:
+            if tool_res.success and tool_res.verified:
                 next_step.mark_completed(tool_res)
                 step_summaries.append(f"Step '{next_step.description}' SUCCESS: {tool_res.result}")
+            elif tool_res.success and not tool_res.verified:
+                logger.info(
+                    "Step '%s' executed but not verified: %s",
+                    next_step.description,
+                    tool_res.result,
+                )
+                reverified = False
+                if self._is_safe_to_reobserve(next_step.tool_name):
+                    retry_res = self._tool_executor.execute(req, confirmed=confirmed)
+                    if retry_res.success and retry_res.verified:
+                        tool_res = retry_res
+                        reverified = True
+                        next_step.mark_completed(tool_res)
+                        step_summaries.append(f"Step '{next_step.description}' SUCCESS (re-observed): {tool_res.result}")
+
+                if not reverified:
+                    msg = f"Executed but not verified: {tool_res.result or 'Action verification unconfirmed'}"
+                    next_step.mark_failed(msg, result=tool_res)
+                    step_summaries.append(f"Step '{next_step.description}' UNVERIFIED: {tool_res.result}")
             else:
                 next_step.mark_failed(tool_res.error or "Tool execution error", result=tool_res)
                 step_summaries.append(f"Step '{next_step.description}' FAILED: {tool_res.error}")
@@ -132,9 +151,18 @@ class AgentExecutor:
             overall_success = True
             final_summary = "Goal completed successfully.\n" + "\n".join(f"- {s}" for s in step_summaries)
         else:
-            goal.mark_failed("One or more steps failed during execution.")
-            overall_success = False
-            final_summary = "Goal execution incomplete or failed.\n" + "\n".join(f"- {s}" for s in step_summaries)
+            has_unverified = any(
+                s.result and s.result.success and not s.result.verified
+                for s in plan.steps
+            )
+            if has_unverified:
+                goal.mark_failed("Goal executed but one or more steps could not be verified.")
+                overall_success = False
+                final_summary = "Goal executed but not verified.\n" + "\n".join(f"- {s}" for s in step_summaries)
+            else:
+                goal.mark_failed("One or more steps failed during execution.")
+                overall_success = False
+                final_summary = "Goal execution incomplete or failed.\n" + "\n".join(f"- {s}" for s in step_summaries)
 
         elapsed_ms = (time.perf_counter() - start_time) * 1000
         return AgentExecutionSummary(
@@ -145,3 +173,16 @@ class AgentExecutor:
             summary_text=final_summary,
             execution_time_ms=elapsed_ms,
         )
+
+    def _is_safe_to_reobserve(self, tool_name: str) -> bool:
+        """Determines if a tool is safe for bounded re-observation (read-only with no side-effects)."""
+        registry = getattr(self._tool_executor, "registry", None)
+        if registry and hasattr(registry, "has_tool") and registry.has_tool(tool_name):
+            try:
+                registered = registry.get(tool_name)
+                schema = registered.schema
+                from backend.tools.tool_schema import PermissionLevel
+                return schema.permission_level == PermissionLevel.READ_ONLY
+            except Exception:
+                pass
+        return False
