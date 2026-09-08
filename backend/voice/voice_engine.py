@@ -172,7 +172,7 @@ class RealTimeVoiceEngine:
             logger.info("[BARGE] triggered ([VAD] speech=True during SPEAKING rms=%.1f)", rms)
             self.interrupt_playback()
 
-    def speak(self, text: str, *, bg: bool = True) -> None:
+    def speak(self, text: str, *, bg: bool = True, language: str | None = None) -> None:
         """Authoritative text-to-speech output: Speaks response while enabling full-duplex barge-in monitoring."""
         cleaned = (text or "").strip()
         if not cleaned:
@@ -182,11 +182,12 @@ class RealTimeVoiceEngine:
 
         if self._tts_service:
             self.set_state(VoiceState.SPEAKING, "Speaking response")
-            logger.info("[TTS] start (chars=%d)", len(cleaned))
+            logger.info("[TTS] start (chars=%d, lang=%s)", len(cleaned), language)
+            tts_kwargs = {"language": language} if language is not None else {}
             if bg:
                 def _bg_speak() -> None:
                     try:
-                        self._tts_service.speak(cleaned)
+                        self._tts_service.speak(cleaned, **tts_kwargs)
                     except Exception as exc:
                         logger.warning("[TTS] error in background speak: %s", exc)
                     finally:
@@ -197,7 +198,7 @@ class RealTimeVoiceEngine:
                 threading.Thread(target=_bg_speak, daemon=True).start()
             else:
                 try:
-                    self._tts_service.speak(cleaned)
+                    self._tts_service.speak(cleaned, **tts_kwargs)
                 except Exception as exc:
                     logger.warning("[TTS] error in synchronous speak: %s", exc)
                 finally:
@@ -264,6 +265,7 @@ class RealTimeVoiceEngine:
         session_id: str | None = None,
         enable_tts: bool = True,
         confirmed: bool = False,
+        language: str | None = None,
     ) -> dict[str, Any]:
         """Process turn: Route request through ChatOrchestrator / AgentOrchestrator and stream audio response."""
         cleaned = (user_utterance or "").strip()
@@ -287,16 +289,20 @@ class RealTimeVoiceEngine:
         chunks_sent = 0
         tts_error = None
 
+        orch_kwargs: dict[str, Any] = {"session_id": session_id}
+        if language is not None:
+            orch_kwargs["language"] = language
+
         if enable_tts:
             try:
                 stream_obj = None
                 if hasattr(self._orchestrator, "handle_stream"):
-                    res_stream = self._orchestrator.handle_stream(cleaned, session_id=session_id)
+                    res_stream = self._orchestrator.handle_stream(cleaned, **orch_kwargs)
                     if res_stream and type(res_stream).__name__ != "MagicMock" and not isinstance(res_stream, str):
                         stream_obj = res_stream
 
                 if stream_obj is None:
-                    single_resp = self._orchestrator.handle(cleaned, session_id=session_id)
+                    single_resp = self._orchestrator.handle(cleaned, **orch_kwargs)
                     stream_obj = [single_resp] if isinstance(single_resp, str) and single_resp else []
 
                 if getattr(self._orchestrator, "last_tools_executed", None):
@@ -327,11 +333,11 @@ class RealTimeVoiceEngine:
                 logger.warning("Streaming TTS error (%s). Falling back to non-streaming.", exc)
                 tts_error = str(exc)
                 if not response_parts:
-                    fallback_text = self._orchestrator.handle(cleaned, session_id=session_id)
+                    fallback_text = self._orchestrator.handle(cleaned, **orch_kwargs)
                     if isinstance(fallback_text, str) and fallback_text.strip():
                         response_parts = [fallback_text]
         else:
-            full_resp = self._orchestrator.handle(cleaned, session_id=session_id)
+            full_resp = self._orchestrator.handle(cleaned, **orch_kwargs)
             response_parts.append(full_resp)
 
         final_response_text = " ".join(response_parts)

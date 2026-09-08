@@ -96,11 +96,18 @@ class ChatOrchestrator:
         *,
         session_id: str | None = None,
         confirmed: bool = False,
+        language: str | None = None,
     ) -> str:
         """Process turn: classify facts, resolve conflicts, record RAM session, retrieve context, execute tools, call Gemini."""
         cleaned = (message or "").strip()
         if not cleaned:
             raise GeminiServiceError("Message cannot be empty.")
+
+        try:
+            from frontend.services.language import normalize_spoken_transcript
+            cleaned = normalize_spoken_transcript(cleaned)
+        except Exception:
+            pass
 
         # --- 1. Memory classification & conflict resolution (Isolated fault tolerance) ---
         try:
@@ -141,6 +148,25 @@ class ChatOrchestrator:
 
         profile = self._profiles.get()
         memory_brief = _format_context_brief(profile, retrieved_memories)
+
+        # Attach per-utterance language guidance
+        if language:
+            lang_norm = language.strip().lower()
+            if lang_norm in ("en", "en-in"):
+                memory_brief += (
+                    "\n\nCURRENT UTTERANCE LANGUAGE: The user spoke English. "
+                    "You MUST reply in clear English. Do NOT use Telugu."
+                )
+            elif lang_norm in ("te", "te-in"):
+                memory_brief += (
+                    "\n\nCURRENT UTTERANCE LANGUAGE: The user spoke Telugu. "
+                    "You MUST reply in natural Telugu script (తెలుగు లిపి). Do NOT translate unless asked."
+                )
+            elif lang_norm in ("mixed", "te-en"):
+                memory_brief += (
+                    "\n\nCURRENT UTTERANCE LANGUAGE: The user spoke mixed Telugu+English. "
+                    "Mirror their mixed Telugu+English naturally without forcing translation."
+                )
 
         # --- 4. Gemini Service Generation with Tool Declarations ---
         tool_declarations = self._tool_registry.get_gemini_declarations()
@@ -211,12 +237,23 @@ class ChatOrchestrator:
 
             # Pass tool results back to Gemini to allow chaining subsequent actions (e.g. open -> focus -> type)
             tool_context = memory_brief + "\n\nExecuted Tool Progress:\n" + "\n".join(cumulative_tool_results)
+            lang_inst = ""
+            if language:
+                ln = language.strip().lower()
+                if ln in ("en", "en-in"):
+                    lang_inst = "- Respond in clear English matching the user's utterance.\n"
+                elif ln in ("te", "te-in"):
+                    lang_inst = "- Respond in Telugu script (తెలుగు లిపి) matching the user's utterance.\n"
+                elif ln in ("mixed", "te-en"):
+                    lang_inst = "- Respond in mixed Telugu+English matching the user's utterance.\n"
+
             followup_prompt = (
                 f"User request: '{cleaned}'.\n"
                 f"Executed tool actions:\n" + "\n".join(cumulative_tool_results) + "\n\n"
                 "Instructions:\n"
                 "- If the user's intent is NOT yet completely fulfilled (for example: you opened an app and need to type text into it, or you need to focus, click, or play), call the next tool now.\n"
-                "- If all required actions have been performed and verified, summarize the outcome in a natural, friendly reply without calling any more tools."
+                "- If all required actions have been performed and verified, summarize the outcome in a natural, friendly reply without calling any more tools.\n"
+                f"{lang_inst}"
             )
 
             # Pass tools only if more iterations remain
@@ -251,6 +288,7 @@ class ChatOrchestrator:
         history: list[dict[str, str]] | None = None,
         *,
         session_id: str | None = None,
+        language: str | None = None,
     ):
         """Process turn and stream Gemini sentence chunks as they generate."""
         cleaned = (message or "").strip()
@@ -290,6 +328,24 @@ class ChatOrchestrator:
 
         profile = self._profiles.get()
         memory_brief = _format_context_brief(profile, retrieved_memories)
+
+        if language:
+            lang_norm = language.strip().lower()
+            if lang_norm in ("en", "en-in"):
+                memory_brief += (
+                    "\n\nCURRENT UTTERANCE LANGUAGE: The user spoke English. "
+                    "You MUST reply in clear English. Do NOT use Telugu."
+                )
+            elif lang_norm in ("te", "te-in"):
+                memory_brief += (
+                    "\n\nCURRENT UTTERANCE LANGUAGE: The user spoke Telugu. "
+                    "You MUST reply in natural Telugu script (తెలుగు లిపి). Do NOT translate unless asked."
+                )
+            elif lang_norm in ("mixed", "te-en"):
+                memory_brief += (
+                    "\n\nCURRENT UTTERANCE LANGUAGE: The user spoke mixed Telugu+English. "
+                    "Mirror their mixed Telugu+English naturally without forcing translation."
+                )
 
         full_reply_parts: list[str] = []
         for text_chunk in self._gemini.generate_reply_stream(cleaned, history=recent_history, memory_brief=memory_brief):

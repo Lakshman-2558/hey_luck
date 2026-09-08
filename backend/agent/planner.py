@@ -32,7 +32,7 @@ class GeneratedStepPayload(BaseModel):
     )
     arguments_json: str = Field(
         default="{}",
-        description="JSON string of key-value parameters for the tool (e.g. '{\"application\": \"notepad\"}' or '{\"text\": \"Hello World\", \"window_title\": \"Notepad\"}')",
+        description="JSON string of key-value parameters for the tool (e.g. '{\"text\": \"Hello World\"}')",
     )
     dependencies: list[str] = Field(
         default_factory=list, description="IDs of steps that must complete before this step"
@@ -79,9 +79,28 @@ class Planner:
 
         prompt = (
             f"Goal: '{goal.description}'\n\n"
-            "Decompose this goal into a structured plan using ONLY the following registered tools:\n"
+            "Decompose this goal into a structured multi-step plan using ONLY the registered tools:\n"
             + "\n".join(tool_descriptions)
-            + "\n\nRule: Every step must use an existing tool_name from the list above. "
+            + "\n\nACTION CATEGORY RULES:\n"
+            "- OPEN: Access an existing application or page.\n"
+            "- CREATE: Create a new document/slide/object (e.g. create_word_document, create_powerpoint_presentation).\n"
+            "- EDIT: Modify existing content (e.g. powerpoint_edit_slide, word_replace_text).\n"
+            "- TYPE/INSERT: Put text into the target (e.g. word_insert_text, type_text).\n"
+            "- SAVE: Persist changes to disk (e.g. word_save_document, powerpoint_save_presentation, save_file).\n"
+            "- PLAY: Actually start media (e.g. search_youtube_and_play, play_media).\n"
+            "- SEARCH: Query external resources (e.g. search_amazon, search_web).\n"
+            "- VERIFY: Confirm requested outcome.\n\n"
+            "CRITICAL INSTRUCTIONS:\n"
+            "1. NEVER reduce compound actions like 'create/write/edit/play/do X' to only 'open/search'.\n"
+            "2. 'Open Word and write/type Hello World' -> Step 1: create_word_document, Step 2: word_insert_text(text='Hello World').\n"
+            "3. 'Create a blank PowerPoint with N slides' -> create_powerpoint_presentation(slide_count=N).\n"
+            "4. 'Create a PowerPoint with N slides about [topic]' -> create presentation + add/edit slides with requested content.\n"
+            "5. 'Open YouTube and play [video]' -> search_youtube_and_play(query='[video]').\n"
+            "6. 'Search Amazon for [product]' -> ALWAYS use search_amazon, NEVER search_web.\n"
+            "7. 'Get directions to [destination]' -> open_google_maps_directions(destination='[destination]', origin='Current Location').\n"
+            "8. 'Close [app]' -> close_application(application='[app]').\n"
+            "9. Never invent filenames, text, or slide content. Use the user's exact parameters.\n\n"
+            "Rule: Every step must use an existing tool_name from the list above. "
             "Pass arguments_json as a JSON string of parameters (e.g. '{\"text\": \"Hello World\"}'). "
             "Dependencies must reference valid preceding step IDs (e.g., 'step_1')."
         )
@@ -158,9 +177,10 @@ class Planner:
             )
 
         # Check YouTube playback
-        if ("play " in desc and "youtube" in desc) or desc.startswith("youtube ") or "play video" in desc:
+        if ("play " in desc and "youtube" in desc) or desc.startswith("youtube ") or "play video" in desc or "open youtube" in desc:
             import re
-            cleaned_query = re.sub(r"(?i)\b(play|on youtube|in youtube|youtube|video)\b", "", goal.description).strip()
+            cleaned_query = re.sub(r"(?i)\b(open\s+youtube\s+and\s+play|play\s+on\s+youtube|play\s+in\s+youtube|open\s+youtube\s+and|open\s+youtube|play|on\s+youtube|in\s+youtube|youtube|video)\b", "", goal.description).strip()
+            cleaned_query = re.sub(r"^(and\s+|to\s+)", "", cleaned_query, flags=re.IGNORECASE).strip()
             if not cleaned_query:
                 return GeneratedPlanPayload(
                     reasoning="Missing video query for YouTube playback; clarification required",
@@ -172,7 +192,7 @@ class Planner:
                     GeneratedStepPayload(
                         description=f"Play YouTube video for '{cleaned_query}'",
                         tool_name="search_youtube_and_play",
-                        arguments_json=json.dumps({"query": cleaned_query, "autoplay": True}),
+                        arguments_json=json.dumps({"query": cleaned_query, "video_title": cleaned_query}),
                     )
                 ],
             )
@@ -276,64 +296,195 @@ class Planner:
                 ],
             )
 
-        # Check document opening & editing (.docx, .pptx, Word, PowerPoint)
-        if any(k in desc for k in ("document", "word", "powerpoint", "presentation", ".docx", ".pptx")):
-            if "open" in desc or "edit" in desc or "write" in desc:
-                import re
-                is_ppt = any(k in desc for k in ("powerpoint", "ppt", ".pptx", "presentation", "slides"))
-                doc_matches = re.findall(r"[\w-]+\.(?:docx|pptx|pdf|txt|doc|ppt)", goal.description)
-                if not doc_matches:
+        # Check explicit document opening & editing by filename (.docx, .pptx, etc.)
+        import re
+        doc_matches = re.findall(r"[\w-]+\.(?:docx|pptx|pdf|txt|doc|ppt)", goal.description)
+        if doc_matches and any(k in desc for k in ("open", "edit", "write", "type", "modify", "update")):
+            is_ppt = any(k in desc for k in ("powerpoint", "ppt", ".pptx", "presentation", "slides"))
+            doc_target = doc_matches[0]
+            app_title = "PowerPoint" if is_ppt else "Word"
+            steps = [
+                GeneratedStepPayload(
+                    description=f"Open document '{doc_target}'",
+                    tool_name="open_file_or_document",
+                    arguments_json=json.dumps({"file_path": doc_target}),
+                )
+            ]
+
+            if any(k in desc for k in ("edit", "type", "write", "modify", "update")):
+                edit_text = ""
+                if "type " in desc:
+                    edit_text = goal.description.split("type")[-1].strip(" :\"'")
+                elif "write " in desc:
+                    edit_text = goal.description.split("write")[-1].strip(" :\"'")
+                elif "edit " in desc:
+                    edit_text = goal.description.split("edit")[-1].strip(" :\"'")
+
+                # If a document edit is requested but the actual edit is unspecified, require clarification
+                if not edit_text or edit_text.lower() in ("a document", "document", "it", "something", "a simple edit", "simple edit"):
                     return GeneratedPlanPayload(
-                        reasoning="Missing specific document file path; clarification required",
+                        reasoning="Document edit requested but modification text is unspecified; clarification required",
                         steps=[],
                     )
-                doc_target = doc_matches[0]
-                app_title = "PowerPoint" if is_ppt else "Word"
+
+                steps.append(
+                    GeneratedStepPayload(
+                        description=f"Focus {app_title} window",
+                        tool_name="focus_window",
+                        arguments_json=json.dumps({"window_title": app_title}),
+                        dependencies=["step_1"],
+                    )
+                )
+                steps.append(
+                    GeneratedStepPayload(
+                        description=f"Type edit into {app_title}",
+                        tool_name="type_text",
+                        arguments_json=json.dumps({"text": edit_text, "window_title": app_title}),
+                        dependencies=["step_2"],
+                    )
+                )
+
+            return GeneratedPlanPayload(
+                reasoning=f"Rule fallback: open and edit {app_title}",
+                steps=steps,
+            )
+
+        # Check Microsoft Word tasks
+        if "word" in desc or ".docx" in desc:
+            if "close word" in desc:
+                return GeneratedPlanPayload(
+                    reasoning="Rule fallback: close word",
+                    steps=[GeneratedStepPayload(description="Close Word application", tool_name="close_application", arguments_json=json.dumps({"application": "word"}))],
+                )
+
+            # Check compound Word creation and typing (e.g. "Open Word and type Hello World")
+            if any(k in desc for k in ("type", "write", "insert")):
+                text_to_type = ""
+                if "type " in desc:
+                    text_to_type = goal.description.split("type")[-1].strip(" :\"'")
+                elif "write " in desc:
+                    text_to_type = goal.description.split("write")[-1].strip(" :\"'")
+                elif "insert " in desc:
+                    text_to_type = goal.description.split("insert")[-1].strip(" :\"'")
+
+                if not text_to_type:
+                    return GeneratedPlanPayload(
+                        reasoning="Missing text to type into Word document; clarification required",
+                        steps=[],
+                    )
+
+                return GeneratedPlanPayload(
+                    reasoning="Rule fallback: create Word document and insert text",
+                    steps=[
+                        GeneratedStepPayload(
+                            description="Create new blank Word document",
+                            tool_name="create_word_document",
+                            arguments_json="{}",
+                        ),
+                        GeneratedStepPayload(
+                            description=f"Insert text '{text_to_type}' into Word document",
+                            tool_name="word_insert_text",
+                            arguments_json=json.dumps({"text": text_to_type}),
+                            dependencies=["step_1"],
+                        ),
+                    ],
+                )
+
+            # Standalone Word opening/creation
+            if any(k in desc for k in ("create", "new", "open", "launch")):
+                import re
+                doc_matches = re.findall(r"[\w-]+\.docx", goal.description)
+                file_target = doc_matches[0] if doc_matches else None
+                return GeneratedPlanPayload(
+                    reasoning="Rule fallback: create_word_document",
+                    steps=[
+                        GeneratedStepPayload(
+                            description="Create or open Word document",
+                            tool_name="create_word_document",
+                            arguments_json=json.dumps({"file_path": file_target}) if file_target else "{}",
+                        )
+                    ],
+                )
+
+        # Check Microsoft PowerPoint tasks
+        if any(k in desc for k in ("powerpoint", "ppt", "presentation", "slides", ".pptx")):
+            if "close powerpoint" in desc or "close ppt" in desc or "exit powerpoint" in desc or "quit powerpoint" in desc:
+                return GeneratedPlanPayload(
+                    reasoning="Rule fallback: close powerpoint",
+                    steps=[GeneratedStepPayload(description="Close PowerPoint application", tool_name="close_application", arguments_json=json.dumps({"application": "powerpoint"}))],
+                )
+
+            import re
+            slide_match = re.search(r"(\d+)\s+slides?", desc)
+            num_slides = int(slide_match.group(1)) if slide_match else 1
+
+            # Check if presentation topic is specified (e.g. "about AI" or "about artificial intelligence")
+            if "about " in desc:
+                topic_raw = desc.split("about")[-1].strip(" .?!\"'")
+                topic_title = "Artificial Intelligence" if "ai" in topic_raw else topic_raw.title()
+
                 steps = [
                     GeneratedStepPayload(
-                        description=f"Open document '{doc_target}'",
-                        tool_name="open_file_or_document",
-                        arguments_json=json.dumps({"file_path": doc_target}),
-                    )
+                        description="Create new PowerPoint presentation",
+                        tool_name="create_powerpoint_presentation",
+                        arguments_json=json.dumps({"slide_count": 1}),
+                    ),
+                    GeneratedStepPayload(
+                        description=f"Set title slide content for '{topic_title}'",
+                        tool_name="powerpoint_edit_slide",
+                        arguments_json=json.dumps({
+                            "slide_index": 1,
+                            "title": topic_title,
+                            "body": f"An Introduction to Modern {topic_title}",
+                        }),
+                        dependencies=["step_1"],
+                    ),
                 ]
 
-                if any(k in desc for k in ("edit", "type", "write", "modify", "update")):
-                    edit_text = ""
-                    if "type " in desc:
-                        edit_text = goal.description.split("type")[-1].strip(" :\"'")
-                    elif "write " in desc:
-                        edit_text = goal.description.split("write")[-1].strip(" :\"'")
-                    elif "edit " in desc:
-                        edit_text = goal.description.split("edit")[-1].strip(" :\"'")
-
-                    # If a document edit is requested but the actual edit is unspecified, require clarification
-                    if not edit_text or edit_text.lower() in ("a document", "document", "it", "something", "a simple edit", "simple edit"):
-                        return GeneratedPlanPayload(
-                            reasoning="Document edit requested but modification text is unspecified; clarification required",
-                            steps=[],
-                        )
-
+                # If 3 or more slides requested about AI
+                if num_slides >= 2:
                     steps.append(
                         GeneratedStepPayload(
-                            description=f"Focus {app_title} window",
-                            tool_name="focus_window",
-                            arguments_json=json.dumps({"window_title": app_title}),
-                            dependencies=["step_1"],
+                            description=f"Add slide 2: Key Applications of {topic_title}",
+                            tool_name="powerpoint_add_slide",
+                            arguments_json=json.dumps({
+                                "layout": "title_and_content",
+                                "title": f"Key Applications of {topic_title}",
+                                "body": "Machine Learning, Computer Vision, and Natural Language Processing",
+                            }),
+                            dependencies=["step_2"],
                         )
                     )
+                if num_slides >= 3:
                     steps.append(
                         GeneratedStepPayload(
-                            description=f"Type edit into {app_title}",
-                            tool_name="type_text",
-                            arguments_json=json.dumps({"text": edit_text, "window_title": app_title}),
-                            dependencies=["step_2"],
+                            description=f"Add slide 3: Future Horizons of {topic_title}",
+                            tool_name="powerpoint_add_slide",
+                            arguments_json=json.dumps({
+                                "layout": "title_and_content",
+                                "title": f"Future Horizons of {topic_title}",
+                                "body": "Autonomous intelligence, scientific acceleration, and ethical systems",
+                            }),
+                            dependencies=["step_3"],
                         )
                     )
 
                 return GeneratedPlanPayload(
-                    reasoning=f"Rule fallback: open and edit {app_title}",
+                    reasoning=f"Rule fallback: create PowerPoint presentation about {topic_title} with {num_slides} slides",
                     steps=steps,
                 )
+
+            # Blank presentation with specified slides count (e.g. "Create a blank PowerPoint with 3 slides")
+            return GeneratedPlanPayload(
+                reasoning=f"Rule fallback: create PowerPoint presentation with {num_slides} slides",
+                steps=[
+                    GeneratedStepPayload(
+                        description=f"Create blank PowerPoint presentation with {num_slides} slides",
+                        tool_name="create_powerpoint_presentation",
+                        arguments_json=json.dumps({"slide_count": num_slides}),
+                    )
+                ],
+            )
 
         # App opening and optional typing across all supported apps
         supported_apps = [

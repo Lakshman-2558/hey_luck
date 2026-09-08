@@ -13,7 +13,7 @@ import speech_recognition as sr
 
 from backend.core.config import get_settings
 from backend.core.logging import get_logger
-from frontend.services.language import AUTO_STT_LANGUAGES
+from frontend.services.language import AUTO_STT_LANGUAGES, normalize_spoken_transcript
 
 logger = get_logger(__name__)
 
@@ -55,6 +55,9 @@ class STTService:
         self._listen_timeout = listen_timeout
         self._language = (language or settings.stt_language or "auto").strip()
 
+        self._last_detected_language: str | None = None
+        self._last_confidence: float = 0.0
+
         self._microphone: sr.Microphone | None = None
         self._calibrated = False
         self._init_lock = threading.Lock()
@@ -62,6 +65,16 @@ class STTService:
 
         if auto_initialize:
             threading.Thread(target=self.initialize_resources, daemon=True).start()
+
+    @property
+    def last_detected_language(self) -> str | None:
+        """Return detected language for the most recent utterance ('en', 'te', 'mixed', or None)."""
+        return self._last_detected_language
+
+    @property
+    def last_confidence(self) -> float:
+        """Return confidence score for the most recent utterance detection."""
+        return self._last_confidence
 
     def initialize_resources(self) -> bool:
         """Pre-initialize PyAudio handles & calibrate ambient noise floor at app startup."""
@@ -117,6 +130,10 @@ class STTService:
                         is_barge_in=is_barge_in,
                     )
                 time.sleep(0.05)
+
+        # Reset per-utterance language state for every new turn
+        self._last_detected_language = None
+        self._last_confidence = 0.0
 
         t_click = time.perf_counter()
 
@@ -179,7 +196,7 @@ class STTService:
             t_rec_end - t_click,
         )
 
-        cleaned = (text or "").strip()
+        cleaned = normalize_spoken_transcript((text or "").strip())
         if not cleaned:
             raise STTServiceError("Recognized empty speech.")
 
@@ -196,6 +213,10 @@ class STTService:
         """Capture speech directly from full-duplex AudioInput PCM stream without PyAudio device locking."""
         from collections import deque
         from backend.voice.vad import VoiceActivityDetector
+
+        # Reset per-utterance language state for every new turn
+        self._last_detected_language = None
+        self._last_confidence = 0.0
 
         t0 = time.perf_counter()
 
@@ -290,7 +311,7 @@ class STTService:
 
         logger.info("[STT] end (text='%s', rec_latency=%.4fs, total=%.4fs)", text, t_rec_end - t_rec_start, t_rec_end - t0)
 
-        cleaned = (text or "").strip()
+        cleaned = normalize_spoken_transcript((text or "").strip())
         if not cleaned:
             raise STTServiceError("Recognized empty speech.")
 
@@ -303,9 +324,14 @@ class STTService:
         try:
             if self._language.lower() == "auto":
                 text, used_lang = self._recognize_fast_auto(audio)
-                logger.info("STT fast picked lang=%s", used_lang)
                 return text
-            return self._recognizer.recognize_google(audio, language=self._language)
+            
+            # Explicit language requested
+            text = self._recognizer.recognize_google(audio, language=self._language)
+            self._last_detected_language = self._language
+            self._last_confidence = 0.90
+            logger.info("[STT] Explicit language picked lang=%s, transcript='%s'", self._language, text)
+            return text
         except sr.UnknownValueError as exc:
             raise STTServiceError(
                 "Could not understand audio. Speak clearly in Telugu, English, or Hindi."
@@ -316,61 +342,147 @@ class STTService:
             ) from exc
 
     def _recognize_fast_auto(self, audio: sr.AudioData) -> tuple[str, str]:
-        """Multilingual auto recognition accurately identifying Telugu, Hindi, and English without dropping native script."""
-        from frontend.services.language import detect_lang_from_text
+        """Multilingual auto recognition accurately identifying English, Telugu, and mixed Telugu+English.
 
-        candidates: list[tuple[str, str, float, bool]] = []
+        Does NOT force Telugu and does NOT hardcode English. Resets per utterance and preserves mixed speech naturally.
+        """
+        from frontend.services.language import (
+            _TELUGU,
+            classify_transcript_language,
+            COMMON_ENGLISH_WORDS,
+            COMMON_TELUGU_SCRIPT_MARKERS,
+            COMMON_TELUGU_ROMAN_MARKERS,
+        )
 
-        # 1. Check en-IN
+        # 1. Query English (en-IN)
         en_text, en_score = "", -1.0
         try:
             res_en = self._recognizer.recognize_google(audio, language="en-IN", show_all=True)
             en_text, en_score = _best_alternative(res_en)
-            if en_text:
-                candidates.append((en_text, "en-IN", en_score, False))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("[STT] en-IN recognition error: %s", exc)
 
-        # 2. Check te-IN (Telugu)
+        # 2. Query Telugu (te-IN)
+        te_text, te_score = "", -1.0
         try:
             res_te = self._recognizer.recognize_google(audio, language="te-IN", show_all=True)
             te_text, te_score = _best_alternative(res_te)
-            if te_text:
-                has_te = detect_lang_from_text(te_text) == "te"
-                candidates.append((te_text, "te-IN", te_score, has_te))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("[STT] te-IN recognition error: %s", exc)
 
-        # If Telugu script is detected with reasonable score, return Telugu directly!
-        for text, lang, score, has_native in candidates:
-            if has_native and score >= 0.35:
-                return text, lang
+        # Neither returned a result: try other languages in AUTO_STT_LANGUAGES
+        if not en_text and not te_text:
+            for lang in ("hi-IN", "ta-IN"):
+                try:
+                    res = self._recognizer.recognize_google(audio, language=lang, show_all=True)
+                    t, s = _best_alternative(res)
+                    if t:
+                        code, conf = classify_transcript_language(t)
+                        self._last_detected_language = code
+                        self._last_confidence = s if s > 0 else conf
+                        logger.info("[STT] Auto-detected language: %s (confidence=%.2f, transcript='%s')", code, self._last_confidence, t)
+                        return t, code
+                except Exception:
+                    continue
+            fallback_text = self._recognizer.recognize_google(audio, language="en-IN")
+            self._last_detected_language = "en"
+            self._last_confidence = 0.70
+            logger.info("[STT] Fallback auto-detected language: en (confidence=0.70, transcript='%s')", fallback_text)
+            return fallback_text, "en"
 
-        # If clear English was spoken with high confidence, return English
-        if en_text and en_score >= 0.75:
-            return en_text, "en-IN"
+        # If only one candidate produced output:
+        if en_text and not te_text:
+            code, conf = classify_transcript_language(en_text)
+            final_conf = en_score if en_score > 0 else conf
+            self._last_detected_language = code
+            self._last_confidence = final_conf
+            logger.info("[STT] Auto-detected language: %s (confidence=%.2f, transcript='%s')", code, final_conf, en_text)
+            return en_text, code
 
-        # 3. Check other languages in AUTO_STT_LANGUAGES (hi-IN, ta-IN)
-        for lang in ("hi-IN", "ta-IN"):
-            try:
-                res = self._recognizer.recognize_google(audio, language=lang, show_all=True)
-                t, s = _best_alternative(res)
-                if t:
-                    has_native = detect_lang_from_text(t) != "en"
-                    candidates.append((t, lang, s, has_native))
-            except Exception:
-                continue
+        if te_text and not en_text:
+            code, conf = classify_transcript_language(te_text)
+            final_conf = te_score if te_score > 0 else conf
+            self._last_detected_language = code
+            self._last_confidence = final_conf
+            logger.info("[STT] Auto-detected language: %s (confidence=%.2f, transcript='%s')", code, final_conf, te_text)
+            return te_text, code
 
-        # Sort candidates: prioritize native script first, then confidence score
-        if candidates:
-            candidates.sort(key=lambda c: (1 if c[3] else 0, c[2]), reverse=True)
-            return candidates[0][0], candidates[0][1]
+        # Both produced text: evaluate lexical validity and script composition
+        has_te_script = len(_TELUGU.findall(te_text)) > 0
+        en_words = [w.strip(".,!?;:\"'()[]{}").lower() for w in en_text.split() if w.strip(".,!?;:\"'()[]{}")]
+        te_words = [w.strip(".,!?;:\"'()[]{}").lower() for w in te_text.split() if w.strip(".,!?;:\"'()[]{}")]
 
-        if en_text:
-            return en_text, "en-IN"
+        en_matches = sum(1 for w in en_words if w in COMMON_ENGLISH_WORDS)
+        en_ratio = (en_matches / len(en_words)) if en_words else 0.0
 
-        fallback_text = self._recognizer.recognize_google(audio, language="en-IN")
-        return fallback_text, "en-IN"
+        # Check for mixed Telugu+English code-switching
+        # e.g., te_text has Telugu script AND Latin letters / English words
+        te_latin_chars = sum(1 for c in te_text if ("a" <= c <= "z" or "A" <= c <= "Z"))
+        if has_te_script and te_latin_chars > 0:
+            final_conf = max(te_score, en_score, 0.88)
+            self._last_detected_language = "mixed"
+            self._last_confidence = final_conf
+            logger.info("[STT] Auto-detected language: mixed (confidence=%.2f, transcript='%s')", final_conf, te_text)
+            return te_text, "mixed"
+
+        # Check if te_text contains Telugu script and en_text contains clear English words
+        has_te_marker = any(w in COMMON_TELUGU_SCRIPT_MARKERS for w in te_text.split())
+        has_roman_te_marker = any(w in COMMON_TELUGU_ROMAN_MARKERS for w in en_words)
+
+        if has_te_script and en_matches > 0 and has_te_marker:
+            # Utterance had both Telugu structure and English vocabulary
+            # Preserve mixed speech naturally (using te_text if it captured the Telugu script)
+            final_conf = max(te_score, en_score, 0.85)
+            self._last_detected_language = "mixed"
+            self._last_confidence = final_conf
+            logger.info("[STT] Auto-detected language: mixed (confidence=%.2f, transcript='%s')", final_conf, te_text)
+            return te_text, "mixed"
+
+        if has_roman_te_marker and en_matches > 0:
+            final_conf = max(en_score, 0.85)
+            self._last_detected_language = "mixed"
+            self._last_confidence = final_conf
+            logger.info("[STT] Auto-detected language: mixed (confidence=%.2f, transcript='%s')", final_conf, en_text)
+            return en_text, "mixed"
+
+        # Check Pure English vs. Pure Telugu
+        # If user spoke English: en_ratio will be high (>= 0.50), while te-IN only generated phonetic Telugu transliteration
+        if en_ratio >= 0.50 or (en_matches >= 2 and en_ratio >= 0.35):
+            # English recognized cleanly
+            if te_score > en_score + 0.35 and has_te_marker and en_ratio < 0.60:
+                # Strong native Telugu marker with significantly higher confidence
+                final_conf = te_score
+                self._last_detected_language = "te"
+                self._last_confidence = final_conf
+                logger.info("[STT] Auto-detected language: te (confidence=%.2f, transcript='%s')", final_conf, te_text)
+                return te_text, "te"
+            final_conf = en_score if en_score > 0 else 0.85
+            self._last_detected_language = "en"
+            self._last_confidence = final_conf
+            logger.info("[STT] Auto-detected language: en (confidence=%.2f, transcript='%s')", final_conf, en_text)
+            return en_text, "en"
+
+        # If user spoke Telugu: en_words will NOT match English vocabulary (en_ratio == 0 or very low)
+        if has_te_script and en_ratio < 0.35:
+            final_conf = te_score if te_score > 0 else 0.85
+            self._last_detected_language = "te"
+            self._last_confidence = final_conf
+            logger.info("[STT] Auto-detected language: te (confidence=%.2f, transcript='%s')", final_conf, te_text)
+            return te_text, "te"
+
+        # Neither strongly lexicalized: fallback to higher confidence score
+        if en_score >= te_score:
+            code, conf = classify_transcript_language(en_text)
+            self._last_detected_language = code
+            self._last_confidence = en_score if en_score > 0 else conf
+            logger.info("[STT] Auto-detected language: %s (confidence=%.2f, transcript='%s')", code, self._last_confidence, en_text)
+            return en_text, code
+
+        code, conf = classify_transcript_language(te_text)
+        self._last_detected_language = code
+        self._last_confidence = te_score if te_score > 0 else conf
+        logger.info("[STT] Auto-detected language: %s (confidence=%.2f, transcript='%s')", code, self._last_confidence, te_text)
+        return te_text, code
 
 
 def _best_alternative(result: object) -> tuple[str, float]:

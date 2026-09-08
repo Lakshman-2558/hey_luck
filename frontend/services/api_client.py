@@ -33,17 +33,27 @@ class APIClient:
         except httpx.HTTPError:
             return False
 
-    def chat(self, message: str, history: list[dict[str, Any]] | None = None) -> str:
+    def chat(
+        self,
+        message: str,
+        history: list[dict[str, Any]] | None = None,
+        language: str | None = None,
+    ) -> str:
         """Send user text (+ optional session history); return assistant reply."""
-        reply, _ = self.chat_detailed(message, history=history)
+        reply, _ = self.chat_detailed(message, history=history, language=language)
         return reply
 
     def chat_detailed(
-        self, message: str, history: list[dict[str, Any]] | None = None
+        self,
+        message: str,
+        history: list[dict[str, Any]] | None = None,
+        language: str | None = None,
     ) -> tuple[str, list[str]]:
         """Send user text; return assistant reply and list of tools executed."""
         url = f"{self._base_url}/api/v1/chat"
-        payload = {"message": message, "history": history or []}
+        payload: dict[str, Any] = {"message": message, "history": history or []}
+        if language:
+            payload["language"] = language
         try:
             with httpx.Client(timeout=self._timeout) as client:
                 response = client.post(url, json=payload)
@@ -70,11 +80,16 @@ class APIClient:
         return reply, tools_used
 
     def chat_stream(
-        self, message: str, history: list[dict[str, Any]] | None = None
+        self,
+        message: str,
+        history: list[dict[str, Any]] | None = None,
+        language: str | None = None,
     ) -> Iterator[str]:
         """Stream sentence text chunks from backend over HTTP SSE."""
         url = f"{self._base_url}/api/v1/chat/stream"
-        payload = {"message": message, "history": history or []}
+        payload: dict[str, Any] = {"message": message, "history": history or []}
+        if language:
+            payload["language"] = language
         try:
             with httpx.Client(timeout=self._timeout) as client:
                 with client.stream("POST", url, json=payload) as response:

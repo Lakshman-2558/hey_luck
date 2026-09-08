@@ -267,6 +267,8 @@ class MainWindow(ctk.CTk):
                 if not user_text or not user_text.strip():
                     continue
 
+                detected_lang = getattr(self._stt, "last_detected_language", None)
+
                 turn_tracker.record_stt(time.perf_counter() - t_stt_start)
 
                 # If assistant was speaking, trigger barge-in interruption immediately
@@ -281,7 +283,11 @@ class MainWindow(ctk.CTk):
                 # Delegate turn processing to ChatOrchestrator / RealTimeVoiceEngine
                 history_snapshot = list(self._history)
                 t_llm_start = time.perf_counter()
-                reply, tools_used = self._api.chat_detailed(user_text, history=history_snapshot)
+                reply, tools_used = self._api.chat_detailed(
+                    user_text,
+                    history=history_snapshot,
+                    language=detected_lang,
+                )
                 turn_tracker.record_llm(time.perf_counter() - t_llm_start)
 
                 if tools_used:
@@ -294,7 +300,7 @@ class MainWindow(ctk.CTk):
 
                 # Speak output audio via authoritative voice engine (enables full-duplex barge-in)
                 t_tts_start = time.perf_counter()
-                self._voice_engine.speak(reply, bg=False)
+                self._voice_engine.speak(reply, bg=False, language=detected_lang)
                 turn_tracker.record_first_audio(time.perf_counter() - t_tts_start)
 
                 turn_tracker.build_report()

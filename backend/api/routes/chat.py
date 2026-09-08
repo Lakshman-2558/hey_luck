@@ -26,6 +26,7 @@ class ChatRequest(BaseModel):
 
     message: str = Field(..., min_length=1, max_length=8000)
     history: list[HistoryTurn] = Field(default_factory=list)
+    language: str | None = Field(default=None)
 
 
 class ChatResponse(BaseModel):
@@ -41,7 +42,7 @@ def chat(payload: ChatRequest) -> ChatResponse:
     try:
         orchestrator = get_chat_orchestrator()
         history = [{"role": t.role, "content": t.content} for t in payload.history]
-        reply = orchestrator.handle(payload.message, history=history)
+        reply = orchestrator.handle(payload.message, history=history, language=payload.language)
         tools_used = getattr(orchestrator, "last_tools_executed", [])
     except GeminiServiceError as exc:
         logger.warning("Chat failed: %s", exc)
@@ -65,7 +66,7 @@ def chat_stream(payload: ChatRequest):
     try:
         orchestrator = get_chat_orchestrator()
         history = [{"role": t.role, "content": t.content} for t in payload.history]
-        generator = orchestrator.handle_stream(payload.message, history=history)
+        generator = orchestrator.handle_stream(payload.message, history=history, language=payload.language)
 
         def event_stream():
             for text_chunk in generator:

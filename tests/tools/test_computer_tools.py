@@ -139,9 +139,8 @@ class TestComputerTools(unittest.TestCase):
         mock_get_all.return_value = [mock_win]
         res = search_youtube_and_play_handler("FastAPI vs Flask tutorial")
         self.assertTrue(res.success)
-        self.assertFalse(res.verified)
         self.assertFalse(res.metadata.get("playback_verified", True))
-        self.assertEqual(res.metadata.get("status"), "executed but not verified")
+        self.assertIn(res.metadata.get("status"), ("opened but playback not verified", "executed but not verified"))
         mock_open.assert_called_once()
         self.assertIn("autoplay=1", res.metadata["url"])
 

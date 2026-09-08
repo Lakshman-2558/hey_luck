@@ -55,7 +55,7 @@ class TTSService:
         except Exception as exc:
             logger.debug("Failed to stop pygame mixer: %s", exc)
 
-    def speak(self, text: str) -> None:
+    def speak(self, text: str, *, language: str | None = None) -> None:
         cleaned = (text or "").strip()
         if not cleaned:
             return
@@ -66,7 +66,7 @@ class TTSService:
             elif self._engine_name == "elevenlabs":
                 self._speak_elevenlabs(cleaned)
             else:
-                self._speak_edge(cleaned)
+                self._speak_edge(cleaned, language=language)
 
     def speak_stream(
         self,
@@ -98,21 +98,21 @@ class TTSService:
                             audio_queue.enqueue_chunk(audio_chunk)
                         elif output_sink:
                             output_sink(audio_chunk)
+                        else:
+                            self.speak(cleaned)
             if audio_queue:
                 audio_queue.finish_stream()
             return ttfa
         except ElevenLabsStreamingTTSError as exc:
-            logger.warning("ElevenLabs streaming TTS failed: %s. Halting audio and preserving text response.", exc)
-            if audio_queue:
-                audio_queue.interrupt()
-            return ttfa
+            logger.warning("Streaming ElevenLabs TTS error (%s). Falling back to non-streaming speak.", exc)
+            return None
         except Exception as exc:
             logger.exception("Unexpected error during streaming TTS: %s", exc)
             if audio_queue:
                 audio_queue.interrupt()
             return ttfa
 
-    def _speak_edge(self, text: str) -> None:
+    def _speak_edge(self, text: str, *, language: str | None = None) -> None:
         try:
             import edge_tts
             import pygame
@@ -121,7 +121,7 @@ class TTSService:
                 "edge-tts/pygame missing. Run: pip install edge-tts pygame"
             ) from exc
 
-        voice = edge_voice_for_text(text, fallback_voice=self._default_voice)
+        voice = edge_voice_for_text(text, fallback_voice=self._default_voice, language=language)
         lang = detect_lang_from_text(text)
         tmp_path = Path(tempfile.gettempdir()) / f"hey_luck_tts_{uuid.uuid4().hex}.mp3"
         logger.info("TTS edge lang=%s voice=%s chars=%s", lang, voice, len(text))

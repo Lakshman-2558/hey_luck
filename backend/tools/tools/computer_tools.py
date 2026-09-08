@@ -413,6 +413,140 @@ def click_element_handler(
     return mouse_click_handler(x=x, y=y, clicks=1, button=button)
 
 
+def double_click_handler(
+    x: int | None = None,
+    y: int | None = None,
+    window_title: str | None = None,
+) -> ToolResult:
+    """Performs a double-click at target coordinates or current cursor position, optionally focusing window first."""
+    if window_title and window_title.strip():
+        focus_window_handler(window_title.strip())
+    res = mouse_click_handler(x=x, y=y, clicks=2, button="left")
+    res.tool_name = "double_click"
+    if res.success:
+        res.result = f"Dispatched double-click {'at (' + str(x) + ', ' + str(y) + ')' if x is not None and y is not None else 'at cursor'}."
+        res.verified = True
+    return res
+
+
+def select_all_handler(window_title: str | None = None) -> ToolResult:
+    """Selects all text or content in the active window (Ctrl+A)."""
+    if window_title and window_title.strip():
+        focus_window_handler(window_title.strip())
+    try:
+        import pyautogui
+        import pygetwindow as gw
+        pyautogui.hotkey("ctrl", "a")
+        active = gw.getActiveWindow()
+        title = active.title if active else ""
+        return ToolResult(
+            success=True,
+            tool_name="select_all",
+            result=f"Executed Select All (Ctrl+A) in '{title}'.",
+            verified=bool(active),
+            metadata={"active_window": title, "status": "verified"},
+        )
+    except Exception as exc:
+        return ToolResult(
+            success=False,
+            tool_name="select_all",
+            error=f"Failed to execute Select All: {exc}",
+            verified=False,
+        )
+
+
+def copy_to_clipboard_handler(text: str | None = None, window_title: str | None = None) -> ToolResult:
+    """Copies specified text to system clipboard or triggers Ctrl+C in the active window."""
+    if window_title and window_title.strip():
+        focus_window_handler(window_title.strip())
+    try:
+        import pyperclip
+        if text is not None and text != "":
+            pyperclip.copy(text)
+            content = pyperclip.paste()
+            is_verified = (content == text)
+            return ToolResult(
+                success=True,
+                tool_name="copy_to_clipboard",
+                result=f"Copied {len(text)} characters to clipboard.",
+                verified=is_verified,
+                metadata={"copied_length": len(text), "status": "verified"},
+            )
+        else:
+            import pyautogui
+            pyautogui.hotkey("ctrl", "c")
+            time.sleep(0.05)
+            content = pyperclip.paste()
+            return ToolResult(
+                success=True,
+                tool_name="copy_to_clipboard",
+                result=f"Triggered copy shortcut in active window (clipboard length: {len(content or '')}).",
+                verified=bool(content),
+                metadata={"clipboard_length": len(content or ""), "status": "verified" if bool(content) else "unverified"},
+            )
+    except Exception as exc:
+        return ToolResult(
+            success=False,
+            tool_name="copy_to_clipboard",
+            error=f"Failed to copy to clipboard: {exc}",
+            verified=False,
+        )
+
+
+def paste_from_clipboard_handler(window_title: str | None = None) -> ToolResult:
+    """Pastes current clipboard contents into the active window (Ctrl+V)."""
+    if window_title and window_title.strip():
+        focus_window_handler(window_title.strip())
+    try:
+        import pyautogui
+        import pygetwindow as gw
+        import pyperclip
+        content = pyperclip.paste()
+        pyautogui.hotkey("ctrl", "v")
+        active = gw.getActiveWindow()
+        title = active.title if active else ""
+        return ToolResult(
+            success=True,
+            tool_name="paste_from_clipboard",
+            result=f"Pasted {len(content or '')} characters from clipboard into '{title}'.",
+            verified=bool(active),
+            metadata={"active_window": title, "pasted_length": len(content or ""), "status": "verified"},
+        )
+    except Exception as exc:
+        return ToolResult(
+            success=False,
+            tool_name="paste_from_clipboard",
+            error=f"Failed to paste from clipboard: {exc}",
+            verified=False,
+        )
+
+
+def save_file_handler(window_title: str | None = None) -> ToolResult:
+    """Triggers Ctrl+S save shortcut in the active desktop application window."""
+    if window_title and window_title.strip():
+        focus_window_handler(window_title.strip())
+    try:
+        import pyautogui
+        import pygetwindow as gw
+        pyautogui.hotkey("ctrl", "s")
+        active = gw.getActiveWindow()
+        title = active.title if active else ""
+        return ToolResult(
+            success=True,
+            tool_name="save_file",
+            result=f"Dispatched save shortcut (Ctrl+S) to '{title}'.",
+            verified=bool(active),
+            metadata={"active_window": title, "status": "verified"},
+        )
+    except Exception as exc:
+        return ToolResult(
+            success=False,
+            tool_name="save_file",
+            error=f"Failed to trigger save shortcut: {exc}",
+            verified=False,
+        )
+
+
 # --- Tool Schemas ---
 
 FOCUS_WINDOW_SCHEMA = ToolSchema(
@@ -587,6 +721,102 @@ CLICK_ELEMENT_SCHEMA = ToolSchema(
             required=False,
             default="left",
         ),
+    ],
+)
+
+DOUBLE_CLICK_SCHEMA = ToolSchema(
+    name="double_click",
+    description="Perform a mouse double-click at target screen coordinates or current cursor position",
+    permission_level=PermissionLevel.LOW_RISK,
+    parameters=[
+        ToolParameter(
+            name="x",
+            type="integer",
+            description="Optional X coordinate on screen",
+            required=False,
+            default=None,
+        ),
+        ToolParameter(
+            name="y",
+            type="integer",
+            description="Optional Y coordinate on screen",
+            required=False,
+            default=None,
+        ),
+        ToolParameter(
+            name="window_title",
+            type="string",
+            description="Optional window title to focus before clicking",
+            required=False,
+            default=None,
+        ),
+    ],
+)
+
+SELECT_ALL_SCHEMA = ToolSchema(
+    name="select_all",
+    description="Select all content in the active application window (Ctrl+A)",
+    permission_level=PermissionLevel.LOW_RISK,
+    parameters=[
+        ToolParameter(
+            name="window_title",
+            type="string",
+            description="Optional window title to focus before selecting all",
+            required=False,
+            default=None,
+        )
+    ],
+)
+
+COPY_TO_CLIPBOARD_SCHEMA = ToolSchema(
+    name="copy_to_clipboard",
+    description="Copy text to system clipboard or copy selection from active window (Ctrl+C)",
+    permission_level=PermissionLevel.LOW_RISK,
+    parameters=[
+        ToolParameter(
+            name="text",
+            type="string",
+            description="Optional text to copy into clipboard directly (if omitted, triggers Ctrl+C)",
+            required=False,
+            default=None,
+        ),
+        ToolParameter(
+            name="window_title",
+            type="string",
+            description="Optional window title to focus before copying",
+            required=False,
+            default=None,
+        ),
+    ],
+)
+
+PASTE_FROM_CLIPBOARD_SCHEMA = ToolSchema(
+    name="paste_from_clipboard",
+    description="Paste clipboard content into the active application window (Ctrl+V)",
+    permission_level=PermissionLevel.LOW_RISK,
+    parameters=[
+        ToolParameter(
+            name="window_title",
+            type="string",
+            description="Optional window title to focus before pasting",
+            required=False,
+            default=None,
+        )
+    ],
+)
+
+SAVE_FILE_SCHEMA = ToolSchema(
+    name="save_file",
+    description="Trigger save shortcut (Ctrl+S) in the active application window",
+    permission_level=PermissionLevel.LOW_RISK,
+    parameters=[
+        ToolParameter(
+            name="window_title",
+            type="string",
+            description="Optional window title to focus before saving",
+            required=False,
+            default=None,
+        )
     ],
 )
 
