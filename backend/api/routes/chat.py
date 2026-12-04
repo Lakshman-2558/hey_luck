@@ -1,14 +1,14 @@
 """Chat API — versioned HTTP surface for the assistant brain with streaming support."""
 
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from backend.ai import AIProviderError
 from backend.core.logging import get_logger
 from backend.memory.managers.chat_orchestrator import get_chat_orchestrator
-from backend.services.gemini_service import GeminiServiceError
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["chat"])
@@ -34,17 +34,20 @@ class ChatResponse(BaseModel):
 
     reply: str
     tools_used: list[str] = Field(default_factory=list)
+    metadata: dict[str, Any] | None = Field(default=None)
 
 
 @router.post("/chat", response_model=ChatResponse)
 def chat(payload: ChatRequest) -> ChatResponse:
-    """Accept text, apply memory rules, call Gemini, return the reply."""
+    """Accept text, apply memory rules, call AI Provider, return the reply."""
     try:
         orchestrator = get_chat_orchestrator()
         history = [{"role": t.role, "content": t.content} for t in payload.history]
-        reply = orchestrator.handle(payload.message, history=history, language=payload.language)
+        reply = orchestrator.handle(payload.message, history=history, language=payload.language, fast_path=True)
         tools_used = getattr(orchestrator, "last_tools_executed", [])
-    except GeminiServiceError as exc:
+        meta_obj = getattr(getattr(orchestrator, "_provider", None), "last_metadata", None)
+        meta_dict = meta_obj.model_dump() if meta_obj else None
+    except AIProviderError as exc:
         logger.warning("Chat failed: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -57,16 +60,16 @@ def chat(payload: ChatRequest) -> ChatResponse:
             detail="Unexpected server error while generating a reply.",
         ) from exc
 
-    return ChatResponse(reply=reply, tools_used=tools_used)
+    return ChatResponse(reply=reply, tools_used=tools_used, metadata=meta_dict)
 
 
 @router.post("/chat/stream")
 def chat_stream(payload: ChatRequest):
-    """Accept text and stream Gemini text sentence chunks over SSE."""
+    """Accept text and stream AI text sentence chunks over SSE."""
     try:
         orchestrator = get_chat_orchestrator()
         history = [{"role": t.role, "content": t.content} for t in payload.history]
-        generator = orchestrator.handle_stream(payload.message, history=history, language=payload.language)
+        generator = orchestrator.handle_stream(payload.message, history=history, language=payload.language, fast_path=True)
 
         def event_stream():
             for text_chunk in generator:
@@ -74,7 +77,7 @@ def chat_stream(payload: ChatRequest):
                     yield f"data: {text_chunk}\n\n"
 
         return StreamingResponse(event_stream(), media_type="text/event-stream")
-    except GeminiServiceError as exc:
+    except AIProviderError as exc:
         logger.warning("Chat stream failed: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

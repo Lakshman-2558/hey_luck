@@ -18,3 +18,7 @@ PyAudio>=0.2.14
 
 # GUI
 customtkinter>=5.2.0
+
+# Vision & Camera
+opencv-python>=4.8.0
+pillow>=10.0.0

@@ -8,8 +8,8 @@ from backend.agent.plan_model import Plan, StepStatus
 from backend.agent.plan_validator import PlanValidator
 from backend.agent.planner import Planner, PlannerError
 from backend.agent.replanner import Replanner
+from backend.ai import AIProvider, AIProviderError, get_ai_manager
 from backend.core.logging import get_logger
-from backend.services.gemini_service import GeminiService, GeminiServiceError
 from backend.tools.tool_executor import ToolExecutor
 from backend.tools.tool_registry import ToolRegistry
 
@@ -25,19 +25,25 @@ class AgentOrchestrator:
         validator: PlanValidator | None = None,
         executor: AgentExecutor | None = None,
         replanner: Replanner | None = None,
-        gemini_service: GeminiService | None = None,
+        ai_provider: AIProvider | None = None,
+        gemini_service: Any | None = None,
         tool_registry: ToolRegistry | None = None,
     ) -> None:
         from backend.tools.tools import register_default_tools
         self._registry = tool_registry or register_default_tools(ToolRegistry())
-        self._gemini = gemini_service or GeminiService()
-        self._planner = planner or Planner(gemini_service=self._gemini, tool_registry=self._registry)
+        self._provider = ai_provider or gemini_service or get_ai_manager()
+        self._planner = planner or Planner(ai_provider=self._provider, tool_registry=self._registry)
         self._validator = validator or PlanValidator(tool_registry=self._registry)
         self._executor = executor or AgentExecutor(
             tool_executor=ToolExecutor(registry=self._registry),
             plan_validator=self._validator,
         )
         self._replanner = replanner or Replanner(planner=self._planner)
+
+    @property
+    def _gemini(self) -> AIProvider:
+        """Backwards compatibility property."""
+        return self._provider
 
     def process_goal_request(
         self,
@@ -142,12 +148,12 @@ class AgentOrchestrator:
             )
 
         try:
-            gemini_res = self._gemini.generate_reply(
+            ai_res = self._provider.generate_reply(
                 followup_prompt,
                 memory_brief=context_brief,
             )
-            final_voice_text = gemini_res[0] if isinstance(gemini_res, tuple) else gemini_res
-        except GeminiServiceError:
+            final_voice_text = ai_res[0] if isinstance(ai_res, tuple) else ai_res
+        except AIProviderError:
             final_voice_text = summary.summary_text
 
         if not final_voice_text:

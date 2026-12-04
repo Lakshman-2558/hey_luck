@@ -9,8 +9,8 @@ from pydantic import BaseModel, Field
 
 from backend.agent.goal_model import Goal, GoalStatus
 from backend.agent.plan_model import Plan, PlanStep
+from backend.ai import AIProvider, AIProviderError, get_ai_manager
 from backend.core.logging import get_logger
-from backend.services.gemini_service import GeminiService, GeminiServiceError
 from backend.tools.tool_registry import ToolRegistry
 
 logger = get_logger(__name__)
@@ -48,6 +48,65 @@ class GeneratedPlanPayload(BaseModel):
     )
 
 
+def _extract_folder_and_location(description: str) -> tuple[str, str]:
+    """Extracts folder name and location (Desktop, Documents, etc.) from natural language."""
+    import re
+    desc_lower = description.lower()
+
+    # Determine location
+    loc = "Desktop"
+    if "document" in desc_lower:
+        loc = "Documents"
+    elif "download" in desc_lower:
+        loc = "Downloads"
+    elif "workspace" in desc_lower:
+        loc = "workspace"
+
+    # Match named folder: "named X" or "called X"
+    name_match = re.search(r"(?:named|called)\s+['\"]?([a-zA-Z0-9_\-]+)['\"]?", description, re.IGNORECASE)
+    if name_match:
+        return name_match.group(1).strip(), loc
+
+    # Match "create [a] [new] [folder/directory] X on/in [loc]"
+    pattern = r"(?:create|make)\s+(?:a\s+)?(?:new\s+)?(?:folder\s+|directory\s+)?([a-zA-Z0-9_\-]+)\s+(?:on|in)"
+    match = re.search(pattern, description, re.IGNORECASE)
+    if match:
+        candidate = match.group(1).strip()
+        if candidate.lower() not in ("on", "in", "my", "the", "a", "new", "folder", "directory"):
+            return candidate, loc
+
+    # Match "create [a] [new] folder/directory X"
+    match2 = re.search(r"(?:create|make)\s+(?:a\s+)?(?:new\s+)?(?:folder\s+|directory\s+)([a-zA-Z0-9_\-]+)", description, re.IGNORECASE)
+    if match2:
+        candidate = match2.group(1).strip()
+        if candidate.lower() not in ("on", "in", "my", "the", "a", "new", "desktop", "documents", "downloads"):
+            return candidate, loc
+
+    return "NewFolder", loc
+
+
+def _extract_terminal_command(description: str) -> str:
+    """Extracts explicit terminal command from user goal description."""
+    import re
+    cmd_match = re.search(
+        r"(?:run\s+this\s+command(?:\s+in\s+terminal|\s+in\s+cmd)?|run\s+command(?:\s+in\s+terminal|\s+in\s+cmd)?|type\s+this\s+command(?:\s+in\s+terminal|\s+in\s+cmd)?|type\s+command(?:\s+in\s+terminal|\s+in\s+cmd)?)\s*[:]\s*(.+)$",
+        description,
+        re.IGNORECASE,
+    )
+    if cmd_match:
+        return cmd_match.group(1).strip().strip("\"'")
+
+    in_term = re.search(r"(?:in\s+(?:terminal|cmd))\s*[:]\s*(.+)$", description, re.IGNORECASE)
+    if in_term:
+        return in_term.group(1).strip().strip("\"'")
+
+    run_in = re.search(r"(?:run|execute)\s+['\"]?(.+?)['\"]?\s+in\s+(?:terminal|cmd)", description, re.IGNORECASE)
+    if run_in:
+        return run_in.group(1).strip().strip("\"'")
+
+    return ""
+
+
 class Planner:
     """Translates a Goal into an ordered sequence of PlanStep objects using registered tools.
 
@@ -56,12 +115,18 @@ class Planner:
 
     def __init__(
         self,
-        gemini_service: GeminiService | None = None,
+        ai_provider: AIProvider | None = None,
         tool_registry: ToolRegistry | None = None,
+        gemini_service: Any | None = None,
     ) -> None:
-        self._gemini = gemini_service or GeminiService()
+        self._provider = ai_provider or gemini_service or get_ai_manager()
         from backend.tools.tools import register_default_tools
         self._registry = tool_registry or register_default_tools(ToolRegistry())
+
+    @property
+    def _gemini(self) -> AIProvider:
+        """Backwards compatibility property."""
+        return self._provider
 
     def create_plan(self, goal: Goal) -> Plan:
         """Decomposes a Goal into a structured Plan."""
@@ -99,17 +164,28 @@ class Planner:
             "6. 'Search Amazon for [product]' -> ALWAYS use search_amazon, NEVER search_web.\n"
             "7. 'Get directions to [destination]' -> open_google_maps_directions(destination='[destination]', origin='Current Location').\n"
             "8. 'Close [app]' -> close_application(application='[app]').\n"
-            "9. Never invent filenames, text, or slide content. Use the user's exact parameters.\n\n"
+            "9. Never invent filenames, text, or slide content. Use the user's exact parameters.\n"
+            "10. FILESYSTEM vs TERMINAL vs EXPLORER:\n"
+            "    - If user asks to create a folder or directory directly (e.g. 'Create a folder on my Desktop', 'create folder TestFolder on Desktop') WITHOUT explicitly asking for terminal/cmd: ALWAYS use create_directory(path='Desktop/TestFolder'). NEVER open Explorer or Terminal.\n"
+            "    - If user explicitly requests terminal/CMD (e.g. 'open terminal and create folder X', 'run this command in terminal', 'use CMD to create X'): Step 1: open_application(application='cmd'), Step 2: execute_terminal_command(command='mkdir \"[path]\"', target_path='[path]').\n"
+            "    - If user explicitly asks for Explorer (e.g. 'open explorer', 'open folder in explorer'): open_application(application='explorer').\n"
+            "11. TRAIN TRACKING & STATUS:\n"
+            "    - 'Where is train [number]?' / 'Status of train [number]' -> train_get_status(train_number='[number]', departure_date='today').\n"
+            "    - 'Track train [number]' / 'Track train [number] and notify...' -> train_start_tracking(train_number='[number]', notify_crossings=True).\n"
+            "    - 'Notify me when it reaches [Station]' -> train_start_tracking(train_number='[number]', stations_to_notify=['[Station]']).\n"
+            "    - 'Stop tracking train [number]' -> train_stop_tracking(train_number='[number]').\n"
+            "    - 'Show my tracked trains' / 'List tracked trains' -> train_list_tracking(active_only=True).\n"
+            "    - 'Search train [number]' / 'Schedule of train [number]' -> train_search(train_number='[number]').\n\n"
             "Rule: Every step must use an existing tool_name from the list above. "
             "Pass arguments_json as a JSON string of parameters (e.g. '{\"text\": \"Hello World\"}'). "
             "Dependencies must reference valid preceding step IDs (e.g., 'step_1')."
         )
 
         try:
-            raw_json = self._gemini.generate_structured(prompt, GeneratedPlanPayload)
+            raw_json = self._provider.generate_structured(prompt, GeneratedPlanPayload)
             parsed_payload = GeneratedPlanPayload.model_validate_json(raw_json)
         except Exception as exc:
-            logger.warning("Gemini structured plan generation failed/timed out, attempting rule fallback: %s", exc)
+            logger.warning("AI structured plan generation failed/timed out, attempting rule fallback: %s", exc)
             parsed_payload = self._fallback_rule_planner(goal)
 
         if not parsed_payload.steps:
@@ -157,7 +233,66 @@ class Planner:
 
     def _fallback_rule_planner(self, goal: Goal) -> GeneratedPlanPayload:
         """Rule-based heuristic fallback for simple single/dual tool requests."""
+        import re
         desc = goal.description.lower()
+
+        # Check Indian Railways Train Tracking & Status requests first
+        if "train" in desc or re.search(r"\b\d{5}\b", desc):
+            m_no = re.search(r"\b(\d{5})\b", goal.description)
+            train_num = m_no.group(1) if m_no else ""
+
+            # Show tracked trains
+            if any(k in desc for k in ("show my tracked", "show tracked", "list tracked", "tracked trains", "my tracked trains")):
+                return GeneratedPlanPayload(
+                    reasoning="Rule fallback: train_list_tracking",
+                    steps=[GeneratedStepPayload(description="List tracked trains", tool_name="train_list_tracking", arguments_json=json.dumps({"active_only": True}))],
+                )
+
+            # Stop tracking
+            if any(k in desc for k in ("stop tracking", "stop track", "cancel tracking", "end tracking")):
+                return GeneratedPlanPayload(
+                    reasoning="Rule fallback: train_stop_tracking",
+                    steps=[GeneratedStepPayload(description=f"Stop tracking train {train_num}", tool_name="train_stop_tracking", arguments_json=json.dumps({"train_number": train_num}))],
+                )
+
+            # Start tracking
+            if any(k in desc for k in ("track train", "track ", "start tracking", "monitor train", "notify me when")):
+                stations = []
+                m_reach = re.search(r"(?:reaches|crosses|at)\s+([A-Za-z\s]+?)(?:\.|$)", goal.description, re.IGNORECASE)
+                if m_reach:
+                    st_cand = m_reach.group(1).strip()
+                    if st_cand and st_cand.lower() not in ("stations", "station", "train", "me"):
+                        stations.append(st_cand)
+                return GeneratedPlanPayload(
+                    reasoning="Rule fallback: train_start_tracking",
+                    steps=[
+                        GeneratedStepPayload(
+                            description=f"Start tracking train {train_num}",
+                            tool_name="train_start_tracking",
+                            arguments_json=json.dumps({
+                                "train_number": train_num,
+                                "departure_date": "today",
+                                "stations_to_notify": stations,
+                                "notify_crossings": True,
+                                "notify_on_delay": True,
+                            }),
+                        )
+                    ],
+                )
+
+            # Train schedule/search
+            if any(k in desc for k in ("search train", "schedule of train", "train timetable", "timetable", "route of train", "search")):
+                return GeneratedPlanPayload(
+                    reasoning="Rule fallback: train_search",
+                    steps=[GeneratedStepPayload(description=f"Search schedule for train {train_num}", tool_name="train_search", arguments_json=json.dumps({"train_number": train_num}))],
+                )
+
+            # Live status: "Where is train 17239?", "train 17239 status", etc.
+            if train_num and any(k in desc for k in ("where", "status", "running", "location", "is train")):
+                return GeneratedPlanPayload(
+                    reasoning="Rule fallback: train_get_status",
+                    steps=[GeneratedStepPayload(description=f"Get live status of train {train_num}", tool_name="train_get_status", arguments_json=json.dumps({"train_number": train_num, "departure_date": "today"}))],
+                )
 
         # Check time/date
         if "time" in desc:
@@ -486,6 +621,104 @@ class Planner:
                 ],
             )
 
+        # Explicit Terminal Tasks (User explicitly requested CMD/terminal or running a terminal command)
+        is_terminal_task = (
+            "terminal" in desc
+            or "cmd" in desc
+            or "command prompt" in desc
+            or "run command" in desc
+            or "run this command" in desc
+            or "type this command" in desc
+            or "in terminal" in desc
+            or "in cmd" in desc
+            or "use cmd" in desc
+            or "use terminal" in desc
+        )
+        if is_terminal_task and not (desc.startswith("close ") or desc.startswith("exit ") or desc.startswith("quit ")):
+            from backend.tools.path_resolver import resolve_known_folder_path
+            term_app = "cmd" if "cmd" in desc else "terminal"
+
+            # Check if user asked to create a folder/directory via terminal
+            if any(k in desc for k in ("create", "make", "mkdir", "md")):
+                folder_name, loc = _extract_folder_and_location(goal.description)
+                target_rel = f"{loc}/{folder_name}" if loc != "workspace" else folder_name
+                resolved_p = resolve_known_folder_path(target_rel)
+                resolved_str = str(resolved_p)
+                cmd_to_run = f'mkdir "{resolved_str}"'
+
+                return GeneratedPlanPayload(
+                    reasoning=f"Rule fallback: open {term_app} and create directory via terminal command",
+                    steps=[
+                        GeneratedStepPayload(
+                            description=f"Open {term_app}",
+                            tool_name="open_application",
+                            arguments_json=json.dumps({"application": term_app}),
+                        ),
+                        GeneratedStepPayload(
+                            description=f"Execute terminal command: {cmd_to_run}",
+                            tool_name="execute_terminal_command",
+                            arguments_json=json.dumps({
+                                "command": cmd_to_run,
+                                "terminal_app": term_app,
+                                "target_path": resolved_str,
+                            }),
+                            dependencies=["step_1"],
+                        ),
+                    ],
+                )
+
+            # Check if explicit arbitrary command is specified
+            extracted_cmd = _extract_terminal_command(goal.description)
+            if extracted_cmd:
+                return GeneratedPlanPayload(
+                    reasoning=f"Rule fallback: execute terminal command '{extracted_cmd}'",
+                    steps=[
+                        GeneratedStepPayload(
+                            description=f"Open {term_app}",
+                            tool_name="open_application",
+                            arguments_json=json.dumps({"application": term_app}),
+                        ),
+                        GeneratedStepPayload(
+                            description=f"Execute terminal command: {extracted_cmd}",
+                            tool_name="execute_terminal_command",
+                            arguments_json=json.dumps({
+                                "command": extracted_cmd,
+                                "terminal_app": term_app,
+                            }),
+                            dependencies=["step_1"],
+                        ),
+                    ],
+                )
+
+        # Direct Filesystem Directory Creation (NO terminal/CMD requested)
+        is_fs_dir_task = any(
+            k in desc
+            for k in (
+                "create folder",
+                "create a folder",
+                "create directory",
+                "create a directory",
+                "make folder",
+                "make a folder",
+                "make directory",
+                "make a directory",
+                "new folder",
+            )
+        )
+        if is_fs_dir_task and not is_terminal_task:
+            folder_name, loc = _extract_folder_and_location(goal.description)
+            target_rel = f"{loc}/{folder_name}" if loc != "workspace" else folder_name
+            return GeneratedPlanPayload(
+                reasoning=f"Rule fallback: direct filesystem directory creation '{target_rel}'",
+                steps=[
+                    GeneratedStepPayload(
+                        description=f"Create directory '{target_rel}' directly on filesystem",
+                        tool_name="create_directory",
+                        arguments_json=json.dumps({"path": target_rel}),
+                    )
+                ],
+            )
+
         # App opening and optional typing across all supported apps
         supported_apps = [
             "chrome", "edge", "word", "powerpoint", "excel", "vscode",
@@ -515,28 +748,30 @@ class Planner:
                         arguments_json=json.dumps({"application": app}),
                     )
                 ]
-                # Check for compound typing action (e.g. "open notepad and write something about me" or "open notepad and type Hello Luck")
+                # Check for compound typing action (e.g. "open notepad and write something about me" or "open notepad and type: [text]")
                 if "type" in desc or "write" in desc:
                     text_to_type = ""
-                    if "type " in desc:
-                        text_to_type = goal.description.split("type")[-1].strip(" :\"'")
-                    elif "type" in desc:
-                        text_to_type = goal.description.split("type")[-1].strip(" :\"'")
+                    if "type:" in goal.description:
+                        text_to_type = goal.description.split("type:", 1)[-1].strip()
+                    elif "write:" in goal.description:
+                        text_to_type = goal.description.split("write:", 1)[-1].strip()
+                    elif "type " in desc:
+                        idx = desc.find("type ") + 5
+                        text_to_type = goal.description[idx:].strip(" :\"'")
                     elif "write " in desc:
-                        text_to_type = goal.description.split("write")[-1].strip(" :\"'")
-                    elif "write" in desc:
-                        text_to_type = goal.description.split("write")[-1].strip(" :\"'")
+                        idx = desc.find("write ") + 6
+                        text_to_type = goal.description[idx:].strip(" :\"'")
 
                     if text_to_type.lower() in ("something about me", "about me", "me"):
                         text_to_type = "Hey Luck AI Assistant: Dedicated user with great goals and aspirations."
 
                     if text_to_type:
-                        app_title = "Untitled - Notepad" if app == "notepad" else app.capitalize()
+                        app_title = "Notepad" if app == "notepad" else app.capitalize()
                         steps.append(
                             GeneratedStepPayload(
                                 description=f"Focus {app} window",
                                 tool_name="focus_window",
-                                arguments_json=json.dumps({"window_title": app_title}),
+                                arguments_json=json.dumps({"title": app_title, "window_title": app_title}),
                                 dependencies=["step_1"],
                             )
                         )

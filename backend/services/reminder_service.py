@@ -179,10 +179,23 @@ class ReminderService:
         self._scheduler_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._on_notify_callback: Callable[[str, Reminder], None] | None = None
+        self._periodic_hooks: dict[str, tuple[float, Callable[[], Any], float]] = {}
         self._ensure_table()
 
     def set_notification_callback(self, callback: Callable[[str, Reminder], None]) -> None:
         self._on_notify_callback = callback
+
+    def register_periodic_hook(self, name: str, interval_seconds: float, callback: Callable[[], Any]) -> None:
+        """Registers a background periodic task executed inside the existing scheduler loop."""
+        with self._lock:
+            self._periodic_hooks[name] = (interval_seconds, callback, 0.0)
+            logger.info("[REMINDER_SCHEDULER] registered periodic hook '%s' interval=%.1fs", name, interval_seconds)
+
+    def unregister_periodic_hook(self, name: str) -> None:
+        """Removes a registered periodic task."""
+        with self._lock:
+            self._periodic_hooks.pop(name, None)
+            logger.info("[REMINDER_SCHEDULER] unregistered periodic hook '%s'", name)
 
     def _ensure_table(self) -> None:
         with get_connection(self._db_path) as conn:
@@ -336,11 +349,23 @@ class ReminderService:
         # Start background evaluation for remaining and future reminders
         self.start_scheduler()
 
+        # Trigger railway tracking startup recovery if registered/available
+        try:
+            from backend.integrations.railway.service import TrainTrackingService
+            TrainTrackingService.get_instance(self._db_path).startup_recovery()
+        except Exception as train_exc:
+            logger.debug("Railway tracking startup recovery notice: %s", train_exc)
+
         # Dispatch alerts if callback is configured
         for alert in missed_alerts:
             self._dispatch_notification(alert)
 
         return missed_alerts
+
+    def set_notify_callback(self, callback: Callable[[str, Reminder], None] | None) -> None:
+        """Register callback invoked whenever a reminder triggers."""
+        with self._lock:
+            self._on_notify_callback = callback
 
     def start_scheduler(self) -> None:
         """Start local background daemon thread evaluating active reminders."""
@@ -356,9 +381,34 @@ class ReminderService:
             self._stop_event.set()
 
     def _scheduler_loop(self) -> None:
-        """Continuously checks for due PENDING reminders and dispatches local notifications."""
+        """Continuously checks for due PENDING reminders, executes periodic tasks, and dispatches notifications."""
         while not self._stop_event.is_set():
             try:
+                # In BLACKOUT mode, suppress notifications and defer firing to preserve state
+                try:
+                    from backend.security.manager import get_security_manager
+                    if get_security_manager().is_blackout:
+                        time.sleep(1.0)
+                        continue
+                except Exception:
+                    pass
+
+                # 1. Execute registered periodic hooks (e.g. TrainTrackingService background polling)
+                now_ts = time.time()
+                with self._lock:
+                    hooks_snapshot = list(self._periodic_hooks.items())
+
+                for hook_name, (interval_sec, hook_fn, last_run) in hooks_snapshot:
+                    if now_ts - last_run >= interval_sec:
+                        with self._lock:
+                            if hook_name in self._periodic_hooks:
+                                self._periodic_hooks[hook_name] = (interval_sec, hook_fn, now_ts)
+                        try:
+                            hook_fn()
+                        except Exception as hook_exc:
+                            logger.debug("Scheduler periodic hook '%s' error: %s", hook_name, hook_exc)
+
+                # 2. Check due PENDING reminders
                 now_iso = datetime.datetime.now().isoformat()
                 with get_connection(self._db_path) as conn:
                     rows = conn.execute(
@@ -405,6 +455,14 @@ class ReminderService:
 
     def _dispatch_notification(self, text: str, reminder: Reminder | None = None) -> None:
         """Dispatches notification via registered callback and platform desktop toast."""
+        try:
+            from backend.security.manager import get_security_manager
+            if get_security_manager().is_blackout:
+                logger.info("[REMINDER] Notification suppressed due to BLACKOUT mode: '%s'", text)
+                return
+        except Exception:
+            pass
+
         logger.info("[REMINDER] NOTIFICATION: %s", text)
         if self._on_notify_callback and reminder is not None:
             try:

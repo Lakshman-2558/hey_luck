@@ -5,7 +5,7 @@ Manages the complete pipeline flow of a user message:
 2. Resolves entity identity & update intent via MemoryConflictResolver (Rules 1-6).
 3. Records short-term RAM turns via SessionManager.
 4. Retrieves relevant long-term context via ContextManager.
-5. Generates the final Gemini response via GeminiService.
+5. Generates the final AI response via AIProvider.
 """
 
 from __future__ import annotations
@@ -24,7 +24,8 @@ from backend.memory.models.schemas import (
 from backend.memory.ranking.conflict_resolver import MemoryConflictResolver
 from backend.memory.short_term.session_manager import SessionManager
 from backend.memory.storage.storage import MemoryRepository
-from backend.services.gemini_service import GeminiService, GeminiServiceError
+from backend.ai import AIProvider, AIProviderError, get_ai_manager
+from backend.memory.retrieval.retriever import MemoryRetrievalService
 from backend.tools.tool_executor import ToolExecutor
 from backend.tools.tool_registry import ToolRegistry
 from backend.tools.tools import register_default_tools
@@ -37,7 +38,7 @@ class ChatOrchestrator:
 
     def __init__(
         self,
-        gemini_service: GeminiService | None = None,
+        ai_provider: AIProvider | None = None,
         memory_repository: MemoryRepository | None = None,
         context_manager: ContextManager | None = None,
         session_manager: SessionManager | None = None,
@@ -45,24 +46,81 @@ class ChatOrchestrator:
         tool_registry: ToolRegistry | None = None,
         tool_executor: ToolExecutor | None = None,
         agent_orchestrator: Any | None = None,
+        gemini_service: Any | None = None,
+        memory_retriever: MemoryRetrievalService | None = None,
+        rag_service: Any | None = None,
+        kg_service: Any | None = None,
     ) -> None:
         self._memories = memory_repository or MemoryRepository()
         self._profiles = ProfileRepository(db_path=getattr(self._memories, "_db_path", None))
-        self._classifier = MemoryClassifier(gemini_service=gemini_service)
-        self._context_mgr = context_manager or ContextManager(repository=self._memories)
+        self._provider = ai_provider or gemini_service or get_ai_manager()
+        self._classifier = MemoryClassifier(ai_provider=self._provider)
+        self._context_mgr = context_manager or ContextManager(
+            repository=self._memories,
+            retriever=memory_retriever,
+            rag_service=rag_service,
+            kg_service=kg_service,
+        )
         self._session_mgr = session_manager or SessionManager()
         self._conflict_resolver = conflict_resolver or MemoryConflictResolver()
-        self._gemini = gemini_service or GeminiService()
+        self._rag_service = rag_service
+        self._kg_service = kg_service
 
         # Tool Engine & Agent Engine integration
         self._tool_registry = tool_registry or register_default_tools(ToolRegistry())
         self._tool_executor = tool_executor or ToolExecutor(registry=self._tool_registry)
         from backend.agent.agent_orchestrator import AgentOrchestrator
         self._agent_orchestrator = agent_orchestrator or AgentOrchestrator(
-            gemini_service=self._gemini,
+            ai_provider=self._provider,
             executor=None,
         )
         self._last_tools_executed: list[str] = []
+        self._pending_confirmation: dict[str, Any] | None = None
+
+        # Fast-Path Router for deterministic commands (< 1ms)
+        from backend.voice.fast_path import FastPathRouter
+        self._fast_path = FastPathRouter(tool_executor=self._tool_executor)
+
+        # Background ThreadPool for non-blocking long-term memory extraction
+        import concurrent.futures
+        self._memory_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="MemoryBGWorker",
+        )
+
+    def _async_process_memory(self, utterance: str) -> concurrent.futures.Future | None:
+        """Asynchronously classify and persist memory off the response critical path."""
+        from backend.memory.extraction.rule_engine import pre_screen
+        fast_rule = pre_screen(utterance)
+        if fast_rule is not None and not fast_rule.should_save:
+            return None
+
+        def _worker() -> None:
+            try:
+                classification = self._classifier.classify_utterance(utterance)
+                if classification and classification.should_save:
+                    self._persist_memory(classification, user_utterance=utterance)
+            except Exception as exc:
+                logger.exception("[MEMORY-BG] Memory classification or persistence failed: %s", exc)
+
+        try:
+            return self._memory_executor.submit(_worker)
+        except Exception as exc:
+            logger.warning("[MEMORY-BG] Failed dispatching memory worker: %s", exc)
+            return None
+
+    def flush_memory_workers(self, timeout: float = 2.0) -> None:
+        """Wait for pending background memory tasks to finish (useful in tests)."""
+        try:
+            fut = self._memory_executor.submit(lambda: None)
+            fut.result(timeout=timeout)
+        except Exception:
+            pass
+
+    @property
+    def _gemini(self) -> AIProvider:
+        """Backwards compatibility property."""
+        return self._provider
 
     @property
     def last_tools_executed(self) -> list[str]:
@@ -89,6 +147,11 @@ class ChatOrchestrator:
         """Return the orchestrator's AgentOrchestrator instance."""
         return self._agent_orchestrator
 
+    @property
+    def pending_confirmation(self) -> dict[str, Any] | None:
+        """Return currently pending tool confirmation if any."""
+        return self._pending_confirmation
+
     def handle(
         self,
         message: str,
@@ -97,27 +160,109 @@ class ChatOrchestrator:
         session_id: str | None = None,
         confirmed: bool = False,
         language: str | None = None,
+        on_acknowledgment: Any | None = None,
+        fast_path: bool = False,
     ) -> str:
         """Process turn: classify facts, resolve conflicts, record RAM session, retrieve context, execute tools, call Gemini."""
+        import concurrent.futures
         cleaned = (message or "").strip()
         if not cleaned:
-            raise GeminiServiceError("Message cannot be empty.")
+            raise AIProviderError("Message cannot be empty.")
 
+        # Check for BLACKOUT mode
+        from backend.security.manager import get_security_manager
+        from backend.security.types import PrivacyBlackoutError
+        sec_mgr = get_security_manager()
+        if sec_mgr.is_blackout:
+            logger.warning("[ORCH] Turn rejected: Central Security is in BLACKOUT mode.")
+            raise PrivacyBlackoutError("Cloud AI queries are blocked in BLACKOUT mode.")
+
+        # Central Sanitization
         try:
-            from frontend.services.language import normalize_spoken_transcript
-            cleaned = normalize_spoken_transcript(cleaned)
+            cleaned = sec_mgr.sanitizer.sanitize(cleaned)
         except Exception:
             pass
 
-        # --- 1. Memory classification & conflict resolution (Isolated fault tolerance) ---
-        try:
-            classification = self._classifier.classify_utterance(cleaned)
-            if classification.should_save:
-                self._persist_memory(classification, user_utterance=cleaned)
-        except Exception as exc:
-            logger.exception("Memory pipeline classification or persistence failed: %s", exc)
+        # --- Handle Pending Tool Confirmation (Rule: One approval executes exactly once) ---
+        if self._pending_confirmation:
+            pending = self._pending_confirmation
+            lower_msg = cleaned.lower().strip(" .!?,:;")
 
-        # --- 2. Record User Turn in SessionManager (RAM) ---
+            affirmative_tokens = (
+                "yes", "yeah", "yep", "sure", "proceed", "continue", "ok", "okay",
+                "confirm", "do it", "go ahead", "start", "allow",
+                "అవును", "సరే", "చెయ్యి", "ముందుకు సాగండి", "హా",
+                "हाँ", "हां", "ठीक है", "शुरू करो", "आगे बढ़ो", "करो"
+            )
+            negative_tokens = (
+                "no", "nope", "cancel", "stop", "dont", "don't", "deny",
+                "వద్దు", "ఆపు", "రద్దు",
+                "नहीं", "रोको", "रद्द करो", "मत करो"
+            )
+
+            is_affirmative = any(tok == lower_msg or lower_msg.startswith(tok + " ") or f" {tok} " in f" {lower_msg} " for tok in affirmative_tokens)
+            is_negative = any(tok == lower_msg or lower_msg.startswith(tok + " ") or f" {tok} " in f" {lower_msg} " for tok in negative_tokens)
+
+            if is_affirmative:
+                self._pending_confirmation = None
+                tool_name = pending["tool_name"]
+                args = pending.get("arguments", {})
+
+                if tool_name == "start_camera":
+                    try:
+                        from backend.tools.tools.camera_tools import get_camera_service
+                        get_camera_service().request_permission(granted_by="user_confirmation")
+                    except Exception:
+                        pass
+
+                from backend.tools.tool_schema import ToolRequest
+                tool_req = ToolRequest(tool_name=tool_name, arguments=args)
+                tool_res = self._tool_executor.execute(tool_req, confirmed=True)
+
+                self._session_mgr.add_message("user", cleaned, session_id=session_id)
+                self._last_tools_executed = [tool_name]
+
+                if tool_res.success:
+                    if tool_name == "start_camera":
+                        reply = "Camera started successfully and is now ACTIVE."
+                    else:
+                        reply = f"Action '{tool_name}' confirmed and completed successfully."
+                else:
+                    reply = f"Action '{tool_name}' failed: {tool_res.error}"
+
+                self._session_mgr.add_message("assistant", reply, session_id=session_id)
+                return reply
+
+            elif is_negative:
+                self._pending_confirmation = None
+                tool_name = pending["tool_name"]
+                reply = f"Action '{tool_name}' was cancelled."
+                self._session_mgr.add_message("user", cleaned, session_id=session_id)
+                self._session_mgr.add_message("assistant", reply, session_id=session_id)
+                return reply
+            else:
+                self._pending_confirmation = None
+
+        # --- 1. Deterministic Fast Path (< 1ms execution) ---
+        if fast_path:
+            fast_res = self._fast_path.evaluate(cleaned, language=language)
+            if fast_res.matched:
+                logger.info("[ORCH] Turn served via Fast Path: tool=%s", fast_res.tool_name)
+                self._last_tools_executed = [fast_res.tool_name] if fast_res.tool_name else []
+                self._session_mgr.add_message("user", cleaned, session_id=session_id)
+                self._session_mgr.add_message("assistant", fast_res.spoken_reply, session_id=session_id)
+                return fast_res.spoken_reply
+
+        # --- 2. Memory classification & conflict resolution (Dispatched to background) ---
+        mem_fut = self._async_process_memory(cleaned)
+        if mem_fut:
+            try:
+                # Fast timeout: if it was a quick local rule or test mock, wait up to 10ms so tests see DB state immediately
+                mem_fut.result(timeout=0.01)
+            except concurrent.futures.TimeoutError:
+                pass
+
+        # --- 3. Record User Turn in SessionManager (RAM) ---
         try:
             if history and not self._session_mgr.get_history(session_id):
                 for turn in history:
@@ -149,6 +294,22 @@ class ChatOrchestrator:
         profile = self._profiles.get()
         memory_brief = _format_context_brief(profile, retrieved_memories)
 
+        # Attach RAG document context if available
+        try:
+            rag_context = self._context_mgr.retrieve_rag_context(cleaned)
+            if rag_context:
+                memory_brief += f"\n\n{rag_context}"
+        except Exception as exc:
+            logger.warning("RAG context retrieval failed: %s", exc)
+
+        # Attach Knowledge Graph context if available
+        try:
+            kg_context = self._context_mgr.retrieve_graph_context(cleaned)
+            if kg_context:
+                memory_brief += f"\n\n{kg_context}"
+        except Exception as exc:
+            logger.warning("Knowledge Graph context retrieval failed: %s", exc)
+
         # Attach per-utterance language guidance
         if language:
             lang_norm = language.strip().lower()
@@ -168,26 +329,116 @@ class ChatOrchestrator:
                     "Mirror their mixed Telugu+English naturally without forcing translation."
                 )
 
-        # --- 4. Gemini Service Generation with Tool Declarations ---
+        # Attach in-memory camera observation if available
+        try:
+            from backend.tools.execution_context import ExecutionContext
+            exec_ctx = ExecutionContext.get_instance()
+            cam_desc = exec_ctx.get_last_camera_description()
+            if cam_desc and cam_desc.strip():
+                cam_text = exec_ctx.get_last_camera_extracted_text()
+                text_info = f"\nExtracted Text: {cam_text}" if cam_text else ""
+                memory_brief += f"\n\nCURRENT IN-MEMORY CAMERA IMAGE OBSERVATION:\n{cam_desc}{text_info}"
+        except Exception as cam_exc:
+            logger.debug("Failed attaching camera observation to memory brief: %s", cam_exc)
+
+        # Check if user request is an Image -> Text action task (e.g. 'Open Notepad and write the text in the image')
+        lower_cleaned = cleaned.lower()
+        is_image_dep = any(
+            p in lower_cleaned
+            for p in (
+                "in the image", "in the photo", "from the image", "from the photo",
+                "in the picture", "from the picture", "from the camera", "image text", "photo text"
+            )
+        )
+        is_write_intent = any(w in lower_cleaned for w in ("write", "type", "put", "insert", "copy"))
+
+        if is_image_dep and is_write_intent:
+            from backend.tools.execution_context import ExecutionContext
+            try:
+                from backend.api.routes.stream import broadcast_agent_state_sync
+            except Exception:
+                broadcast_agent_state_sync = lambda *args, **kwargs: None
+
+            broadcast_agent_state_sync("PLANNING")
+            exec_ctx = ExecutionContext.get_instance()
+            extracted_text = exec_ctx.get_last_camera_extracted_text()
+            ocr_success = exec_ctx.is_last_camera_ocr_success()
+
+            # If not yet extracted, try OCR now on in-memory frame if present
+            if not ocr_success or not extracted_text:
+                raw_frame = exec_ctx.get_last_camera_frame()
+                if raw_frame:
+                    from backend.vision.ocr import CompositeOCREngine
+                    ocr_res = CompositeOCREngine().extract_text(raw_frame)
+                    if ocr_res.is_available and ocr_res.text.strip():
+                        extracted_text = ocr_res.text.strip()
+                        ocr_success = True
+                        exec_ctx.set_camera_frame(
+                            raw_frame,
+                            exec_ctx.get_last_camera_description() or "",
+                            extracted_text,
+                            ocr_success=True,
+                        )
+
+            # Truthful failure if text could not be extracted: NEVER invent visual text
+            if not ocr_success or not extracted_text or not extracted_text.strip():
+                reply = "I couldn't reliably read the text in the image, so I didn't type anything."
+                logger.info("[IMAGE_TEXT_TASK] OCR extraction failed or empty; refusing to type fabricated text.")
+                exec_ctx.clear_camera_frame()
+                broadcast_agent_state_sync("SPEAKING")
+                self._session_mgr.add_message("assistant", reply, session_id=session_id)
+                return reply
+
+            target_app = "Notepad"
+            if "word" in lower_cleaned:
+                target_app = "Word"
+
+            goal_desc = f"Open {target_app} and type: {extracted_text}"
+            logger.info("[IMAGE_TEXT_TASK] Delegating to AgentOrchestrator with exact extracted text (%d chars)", len(extracted_text))
+            broadcast_agent_state_sync("EXECUTING", {"app": target_app})
+
+            voice_reply, goal, plan = self._agent_orchestrator.process_goal_request(
+                goal_desc, confirmed=True
+            )
+
+            # Clear camera frame from RAM after task completion to prevent leaks into later requests
+            exec_ctx.clear_camera_frame()
+
+            if plan and plan.steps:
+                self._last_tools_executed = [s.tool_name for s in plan.steps]
+
+            broadcast_agent_state_sync("SPEAKING")
+            self._session_mgr.add_message("assistant", voice_reply, session_id=session_id)
+            return voice_reply
+
+        # --- 4. AI Provider Generation with Tool Declarations ---
+        try:
+            from backend.api.routes.stream import broadcast_agent_state_sync
+            broadcast_agent_state_sync("THINKING")
+        except Exception:
+            pass
+
         tool_declarations = self._tool_registry.get_gemini_declarations()
         response_text: str | None = None
         function_calls: list[dict[str, Any]] = []
+        generation_exc: Exception | None = None
 
         try:
-            gemini_res = self._gemini.generate_reply(
+            ai_res = self._provider.generate_reply(
                 cleaned,
                 history=recent_history,
                 memory_brief=memory_brief,
                 tools=tool_declarations if tool_declarations else None,
             )
-            if isinstance(gemini_res, tuple):
-                response_text, function_calls = gemini_res
+            if isinstance(ai_res, tuple):
+                response_text, function_calls = ai_res
             else:
-                response_text, function_calls = gemini_res, []
-        except GeminiServiceError as exc:
-            logger.warning("Gemini reply generation failed, attempting rule-based agent orchestrator: %s", exc)
+                response_text, function_calls = ai_res, []
+        except AIProviderError as exc:
+            generation_exc = exc
+            logger.warning("AI reply generation failed, attempting rule-based agent orchestrator: %s", exc)
 
-        # Fallback to AgentOrchestrator if Gemini failed or produced nothing
+        # Fallback to AgentOrchestrator if AI provider failed or produced nothing
         if not function_calls and not response_text:
             try:
                 voice_reply, goal, plan = self._agent_orchestrator.process_goal_request(
@@ -199,7 +450,9 @@ class ChatOrchestrator:
                     return voice_reply
             except Exception as plan_exc:
                 logger.debug("Agent orchestrator fallback plan failed: %s", plan_exc)
-            raise GeminiServiceError("Could not generate a reply or execute a fallback plan.")
+            if generation_exc:
+                raise generation_exc
+            raise AIProviderError("Could not generate a reply or execute a fallback plan.")
 
         # --- 5. Iterative Multi-Step Tool Execution Loop (up to 5 iterations) ---
         max_tool_iterations = 5
@@ -216,6 +469,11 @@ class ChatOrchestrator:
                 args = fc.get("args", {})
                 logger.info("Executing tool call request [iter %d]: %s(%s)", iteration, tool_name, args)
                 all_tools_executed.append(tool_name)
+                try:
+                    from backend.api.routes.stream import broadcast_agent_state_sync
+                    broadcast_agent_state_sync("EXECUTING", {"tool": tool_name})
+                except Exception:
+                    pass
 
                 tool_req = ToolRequest(tool_name=tool_name, arguments=args)
                 tool_res = self._tool_executor.execute(tool_req, confirmed=confirmed)
@@ -225,6 +483,11 @@ class ChatOrchestrator:
                         "confirmation_prompt",
                         f"Action '{tool_name}' requires your confirmation. Proceed?",
                     )
+                    self._pending_confirmation = {
+                        "tool_name": tool_name,
+                        "arguments": args,
+                        "session_id": session_id,
+                    }
                     self._session_mgr.add_message("assistant", prompt_text, session_id=session_id)
                     self._last_tools_executed = all_tools_executed
                     return prompt_text
@@ -258,7 +521,7 @@ class ChatOrchestrator:
 
             # Pass tools only if more iterations remain
             pass_tools = tool_declarations if (tool_declarations and iteration < max_tool_iterations) else None
-            followup_res = self._gemini.generate_reply(
+            followup_res = self._provider.generate_reply(
                 followup_prompt,
                 history=recent_history,
                 memory_brief=tool_context,
@@ -273,6 +536,12 @@ class ChatOrchestrator:
 
         if not response_text:
             response_text = "Action completed."
+
+        try:
+            from backend.api.routes.stream import broadcast_agent_state_sync
+            broadcast_agent_state_sync("SPEAKING")
+        except Exception:
+            pass
 
         # --- 6. Record Assistant Reply in SessionManager (RAM) ---
         try:
@@ -289,19 +558,33 @@ class ChatOrchestrator:
         *,
         session_id: str | None = None,
         language: str | None = None,
+        fast_path: bool = False,
     ):
         """Process turn and stream Gemini sentence chunks as they generate."""
         cleaned = (message or "").strip()
         if not cleaned:
-            raise GeminiServiceError("Message cannot be empty.")
+            raise AIProviderError("Message cannot be empty.")
 
-        try:
-            classification = self._classifier.classify_utterance(cleaned)
-            if classification.should_save:
-                self._persist_memory(classification, user_utterance=cleaned)
-        except Exception as exc:
-            logger.exception("Memory pipeline classification or persistence failed: %s", exc)
+        # --- 1. Deterministic Fast Path (< 1ms execution) ---
+        if fast_path:
+            fast_res = self._fast_path.evaluate(cleaned, language=language)
+            if fast_res.matched:
+                logger.info("[ORCH STREAM] Turn served via Fast Path: tool=%s", fast_res.tool_name)
+                self._last_tools_executed = [fast_res.tool_name] if fast_res.tool_name else []
+                self._session_mgr.add_message("user", cleaned, session_id=session_id)
+                self._session_mgr.add_message("assistant", fast_res.spoken_reply, session_id=session_id)
+                yield fast_res.spoken_reply
+                return
 
+        # --- 2. Memory classification & conflict resolution (Dispatched to background) ---
+        mem_fut = self._async_process_memory(cleaned)
+        if mem_fut:
+            try:
+                mem_fut.result(timeout=0.01)
+            except concurrent.futures.TimeoutError:
+                pass
+
+        # --- 3. Record User Turn in SessionManager (RAM) ---
         try:
             if history and not self._session_mgr.get_history(session_id):
                 for turn in history:
@@ -348,7 +631,7 @@ class ChatOrchestrator:
                 )
 
         full_reply_parts: list[str] = []
-        for text_chunk in self._gemini.generate_reply_stream(cleaned, history=recent_history, memory_brief=memory_brief):
+        for text_chunk in self._provider.generate_reply_stream(cleaned, history=recent_history, memory_brief=memory_brief):
             full_reply_parts.append(text_chunk)
             yield text_chunk
 
@@ -360,6 +643,7 @@ class ChatOrchestrator:
 
     def clear_session(self, session_id: str | None = None) -> None:
         """Clear active RAM conversation history without deleting SQLite memories."""
+        self._pending_confirmation = None
         self._session_mgr.clear_session(session_id)
 
     def _persist_memory(self, classification: ClassificationResult, user_utterance: str) -> None:
@@ -445,3 +729,9 @@ def _format_context_brief(profile: Any, memories: list[dict[str, Any]]) -> str:
 def get_chat_orchestrator() -> ChatOrchestrator:
     """Reuse one orchestrator per process (singleton pattern)."""
     return ChatOrchestrator()
+
+
+def reset_chat_orchestrator() -> None:
+    """Reset the cached chat orchestrator instance (for testing)."""
+    get_chat_orchestrator.cache_clear()
+

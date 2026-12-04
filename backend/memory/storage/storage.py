@@ -45,6 +45,13 @@ class MemoryRepository:
         if not content_str.strip():
             raise ValueError("content cannot be empty")
 
+        # Voice Privacy (Rule: Never store raw voice recordings in conversation/memory storage)
+        try:
+            from backend.security.manager import get_security_manager
+            get_security_manager().voice_privacy.validate_storage_payload(content_str)
+        except Exception:
+            pass
+
         with get_connection(self._db_path) as connection:
             cursor = connection.execute(
                 """

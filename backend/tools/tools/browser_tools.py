@@ -194,40 +194,34 @@ def search_youtube_and_play_handler(video_title: str = "", query: str = "") -> T
         except Exception as win_err:
             logger.debug("[YOUTUBE] Player focus/keystroke notice: %s", win_err)
 
-        # 4. State: playback_verified
+        # 4. State: playback_verified using TaskVerifier
         # Strict rule: browser focus, window title, URL, or video ID alone are NOT playback verification.
         # An observable audio session or explicit player state signal must be confirmed.
-        playback_verified = False
-        playback_signal_source = "none"
+        from backend.tools.task_verifier import TaskVerifier
+        v_res = TaskVerifier.verify_youtube_state(
+            video_title_or_query=cleaned,
+            require_playback=True,
+            action="search_youtube_and_play",
+        )
+        meta = v_res.to_dict()
+        meta.update({
+            "url": play_url,
+            "video_id": video_id,
+            "query": cleaned,
+            "searched": state_searched,
+            "video_opened": state_video_opened,
+            "play_action_sent": play_action_sent,
+            "playback_verified": v_res.verified,
+            "status": "playback_verified" if v_res.verified else "opened but playback not verified",
+        })
 
-        # Check for observable Windows audio session if available
-        try:
-            # Check if any audio sessions are active for browser processes
-            import win32gui
-            # Placeholder for platform audio state or mockable hook
-            if getattr(ctx, "_mock_playback_signal", False):
-                playback_verified = True
-                playback_signal_source = "mock_signal"
-        except Exception:
-            pass
-
-        if playback_verified:
+        if v_res.verified:
             return ToolResult(
                 success=True,
                 tool_name="search_youtube_and_play",
                 result=f"Playing YouTube video for '{cleaned}' (playback verified).",
                 verified=True,
-                metadata={
-                    "url": play_url,
-                    "video_id": video_id,
-                    "query": cleaned,
-                    "searched": state_searched,
-                    "video_opened": state_video_opened,
-                    "play_action_sent": play_action_sent,
-                    "playback_verified": True,
-                    "status": "playback_verified",
-                    "signal_source": playback_signal_source,
-                },
+                metadata=meta,
             )
         else:
             return ToolResult(
@@ -235,16 +229,7 @@ def search_youtube_and_play_handler(video_title: str = "", query: str = "") -> T
                 tool_name="search_youtube_and_play",
                 result=f"Opened YouTube video for '{cleaned}' (opened but playback not verified).",
                 verified=False,
-                metadata={
-                    "url": play_url,
-                    "video_id": video_id,
-                    "query": cleaned,
-                    "searched": state_searched,
-                    "video_opened": state_video_opened,
-                    "play_action_sent": play_action_sent,
-                    "playback_verified": False,
-                    "status": "opened but playback not verified",
-                },
+                metadata=meta,
             )
     except Exception as exc:
         return ToolResult(
@@ -287,26 +272,24 @@ def open_google_maps_directions_handler(
     try:
         opened = webbrowser.open(maps_url)
 
-        # Bounded polling for Maps browser window
-        maps_verified = False
-        try:
-            import pygetwindow as gw
-            import time
-            for _ in range(15):
-                browser_wins = [
-                    w for w in gw.getAllWindows()
-                    if any(b in w.title.lower() for b in ("maps", "google maps", "chrome", "edge", "firefox", "browser"))
-                ]
-                if browser_wins:
-                    win = browser_wins[0]
-                    if win.isMinimized:
-                        win.restore()
-                    win.activate()
-                    maps_verified = True
-                    break
-                time.sleep(0.04)
-        except Exception:
-            pass
+        from backend.tools.task_verifier import TaskVerifier
+        v_res = TaskVerifier.verify_maps_directions(
+            destination=dest_clean,
+            origin=orig_clean,
+            start_navigation=start_navigation,
+            action="open_google_maps_directions",
+        )
+        meta = v_res.to_dict()
+        meta.update({
+            "url": maps_url,
+            "destination": dest_clean,
+            "origin": orig_clean,
+            "browser_opened": opened,
+            "maps_window_active": v_res.verified,
+            "route_verified": False,
+            "navigation_started": start_navigation,
+            "status": "executed but not verified",
+        })
 
         nav_desc = "live navigation" if start_navigation else "route directions"
         if opened:
@@ -315,16 +298,7 @@ def open_google_maps_directions_handler(
                 tool_name="open_google_maps_directions",
                 result=f"Opened Google Maps {nav_desc} from '{orig_clean}' to '{dest_clean}' (executed but not verified).",
                 verified=False,
-                metadata={
-                    "url": maps_url,
-                    "destination": dest_clean,
-                    "origin": orig_clean,
-                    "browser_opened": opened,
-                    "maps_window_active": maps_verified,
-                    "route_verified": False,
-                    "navigation_started": start_navigation,
-                    "status": "executed but not verified",
-                },
+                metadata=meta,
             )
         else:
             return ToolResult(
@@ -360,34 +334,22 @@ def search_amazon_handler(query: str, domain: str = "amazon.in") -> ToolResult:
     try:
         opened = webbrowser.open(amazon_url)
 
-        # Bounded polling for Amazon browser window
-        amazon_verified = False
-        try:
-            import pygetwindow as gw
-            import time
-            for _ in range(15):
-                browser_wins = [
-                    w for w in gw.getAllWindows()
-                    if any(b in w.title.lower() for b in ("amazon", "chrome", "edge", "firefox", "browser"))
-                ]
-                if browser_wins:
-                    win = browser_wins[0]
-                    if win.isMinimized:
-                        win.restore()
-                    win.activate()
-                    amazon_verified = True
-                    break
-                time.sleep(0.04)
-        except Exception:
-            pass
+        from backend.tools.task_verifier import TaskVerifier
+        v_res = TaskVerifier.verify_amazon_search(
+            query=cleaned,
+            domain=dom,
+            action="search_amazon",
+        )
+        meta = v_res.to_dict()
+        meta.update({"url": amazon_url, "query": cleaned, "domain": dom})
 
-        if opened and amazon_verified:
+        if opened and v_res.verified:
             return ToolResult(
                 success=True,
                 tool_name="search_amazon",
-                result=f"Searched Amazon for '{cleaned}' (results page opened).",
+                result=f"Searched Amazon for '{cleaned}' (results page opened and verified).",
                 verified=True,
-                metadata={"url": amazon_url, "query": cleaned, "amazon_verified": True, "status": "verified"},
+                metadata=meta,
             )
         elif opened:
             return ToolResult(
@@ -395,7 +357,7 @@ def search_amazon_handler(query: str, domain: str = "amazon.in") -> ToolResult:
                 tool_name="search_amazon",
                 result=f"Dispatched Amazon search for '{cleaned}', but browser window could not be confirmed directly (executed but not verified).",
                 verified=False,
-                metadata={"url": amazon_url, "query": cleaned, "amazon_verified": False, "status": "executed but not verified"},
+                metadata=meta,
             )
         else:
             return ToolResult(

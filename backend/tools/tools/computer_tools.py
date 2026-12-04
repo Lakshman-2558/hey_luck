@@ -28,9 +28,34 @@ KEY_ALLOWLIST = {
 HOTKEY_MODIFIERS = {"ctrl", "alt", "shift", "win", "cmd"}
 
 
-def focus_window_handler(title: str) -> ToolResult:
+def _capture_quick_ui_state() -> dict[str, Any]:
+    """Captures a lightweight UI snapshot before or after a physical interaction."""
+    state: dict[str, Any] = {}
+    try:
+        import pygetwindow as gw
+        active = gw.getActiveWindow()
+        if active and hasattr(active, "title") and active.title:
+            state["active_window"] = active.title
+    except Exception:
+        pass
+    try:
+        import pyperclip
+        paste_val = pyperclip.paste()
+        state["clipboard_length"] = len(paste_val) if paste_val else 0
+    except Exception:
+        pass
+    try:
+        import pyautogui
+        state["cursor_position"] = list(pyautogui.position())
+    except Exception:
+        pass
+    return state
+
+
+def focus_window_handler(title: str = "", window_title: str = "") -> ToolResult:
     """Brings an active desktop window matching the target title to the foreground."""
-    target_title = (title or "").strip()
+    from backend.tools.task_verifier import TaskVerifier
+    target_title = (title or window_title or "").strip()
     if not target_title:
         return ToolResult(
             success=False,
@@ -63,20 +88,18 @@ def focus_window_handler(title: str) -> ToolResult:
         except Exception as win_err:
             if "Error code from Windows: 0" not in str(win_err):
                 logger.debug("Win activate warning: %s", win_err)
-        # Readiness check (poll up to 0.2s in 0.02s steps)
-        for _ in range(10):
-            if getattr(win, "isActive", False):
-                break
-            time.sleep(0.02)
 
-        # Verification check
-        is_active = getattr(win, "isActive", True)
+        # Verification check using TaskVerifier
+        v_res = TaskVerifier.verify_window_active([target_title, win.title], timeout=0.3, action="focus_window")
+        meta = v_res.to_dict()
+        meta.update({"title": win.title, "is_active": v_res.verified})
+
         return ToolResult(
             success=True,
             tool_name="focus_window",
-            result=f"Window '{win.title}' focused successfully.",
-            verified=is_active,
-            metadata={"title": win.title, "is_active": is_active},
+            result=f"Window '{win.title}' focused successfully." if v_res.verified else f"Requested focus for '{win.title}', but foreground state could not be confirmed.",
+            verified=v_res.verified,
+            metadata=meta,
         )
     except Exception as exc:
         logger.warning("focus_window error: %s", exc)
@@ -90,6 +113,7 @@ def focus_window_handler(title: str) -> ToolResult:
 
 def type_text_handler(text: str, window_title: str | None = None, interval: float = 0.01) -> ToolResult:
     """Types or pastes text safely into the focused application window (optionally focusing target window first)."""
+    from backend.tools.task_verifier import TaskVerifier
     cleaned = (text or "").strip()
     logger.info("[TYPE_TEXT] called text='%s' target='%s'", cleaned, window_title)
 
@@ -120,7 +144,6 @@ def type_text_handler(text: str, window_title: str | None = None, interval: floa
     try:
         import pyautogui
         import pyperclip
-        import pygetwindow as gw
 
         pyautogui.FAILSAFE = False
         logger.info("[TYPE_TEXT] sending keyboard input (%d chars)", len(cleaned))
@@ -129,54 +152,34 @@ def type_text_handler(text: str, window_title: str | None = None, interval: floa
         pyautogui.hotkey("ctrl", "v")
         time.sleep(0.02)
 
-        # Verification check: verify whether the target window is confirmed active
-        active_win = None
-        try:
-            active_win = gw.getActiveWindow()
-        except Exception:
-            pass
+        # Verification check: verify text presence inside UI/edit control/document
+        v_res = TaskVerifier.verify_typed_text(
+            expected_text=cleaned,
+            window_title=window_title,
+            action="type_text",
+        )
+        meta = v_res.to_dict()
+        meta.update({
+            "length": len(cleaned),
+            "target_window": window_title,
+            "status": "verified" if v_res.verified else "executed but not verified",
+        })
 
-        target_confirmed = False
-        active_title = active_win.title if (active_win and hasattr(active_win, "title")) else ""
-        if active_title:
-            if window_title:
-                target_confirmed = window_title.lower() in active_title.lower()
-            else:
-                target_confirmed = True
-
-        # Active-window verification is NOT text-content verification.
-        # Safely inspect text content for Notepad / Edit control if available
-        text_content_verified = False
-        try:
-            if active_win and "notepad" in active_title.lower():
-                import win32gui
-                hwnd = getattr(active_win, "_hWnd", None)
-                if isinstance(hwnd, int):
-                    edit_hwnd = win32gui.FindWindowEx(hwnd, 0, "Edit", None)
-                    if edit_hwnd:
-                        buf_len = win32gui.SendMessage(edit_hwnd, 0x000E, 0, 0)
-                        if buf_len > 0:
-                            text_content_verified = True
-        except Exception:
-            pass
-
-        if text_content_verified:
-            logger.info("[TYPE_TEXT] execution verified on active window '%s'", active_title)
+        if v_res.verified:
             return ToolResult(
                 success=True,
                 tool_name="type_text",
-                result=f"Typed {len(cleaned)} characters into '{active_title}' and verified text content.",
+                result=f"Typed {len(cleaned)} characters into focused window and verified text content.",
                 verified=True,
-                metadata={"length": len(cleaned), "target_window": active_title, "content_verified": True, "status": "verified"},
+                metadata=meta,
             )
         else:
-            logger.info("[TYPE_TEXT] executed but text content could not be directly verified")
             return ToolResult(
                 success=True,
                 tool_name="type_text",
-                result=f"Dispatched {len(cleaned)} characters to '{active_title}', but inserted text could not be verified on screen (executed but not verified).",
+                result=f"Dispatched {len(cleaned)} characters, but inserted text could not be positively verified in UI (executed but not verified).",
                 verified=False,
-                metadata={"length": len(cleaned), "target_window": active_title, "content_verified": False, "status": "executed but not verified"},
+                metadata=meta,
             )
     except Exception as exc:
         logger.warning("[TYPE_TEXT] error: %s", exc)
@@ -190,6 +193,7 @@ def type_text_handler(text: str, window_title: str | None = None, interval: floa
 
 def press_key_handler(key: str) -> ToolResult:
     """Presses a single keyboard key from the approved allowlist."""
+    from backend.tools.task_verifier import TaskVerifier
     k = (key or "").strip().lower()
     if not k or (k not in KEY_ALLOWLIST and len(k) != 1):
         return ToolResult(
@@ -202,13 +206,28 @@ def press_key_handler(key: str) -> ToolResult:
     try:
         import pyautogui
 
+        before_state = _capture_quick_ui_state()
         pyautogui.press(k)
+        time.sleep(0.02)
+        after_state = _capture_quick_ui_state()
+
+        v_res = TaskVerifier.verify_ui_state_transition(
+            action=f"press_key_{k}",
+            before_state=before_state,
+            after_state=after_state,
+        )
+        meta = v_res.to_dict()
+        meta.update({
+            "key": k,
+            "status": "verified" if v_res.verified else "executed but not verified",
+        })
+
         return ToolResult(
             success=True,
             tool_name="press_key",
-            result=f"Dispatched key '{k}', but post-condition is unobservable (executed but not verified).",
-            verified=False,
-            metadata={"key": k, "status": "executed but not verified"},
+            result=f"Dispatched key '{k}' (transition observed: {v_res.verified})." if v_res.verified else f"Dispatched key '{k}', but post-condition is unobservable (executed but not verified).",
+            verified=v_res.verified,
+            metadata=meta,
         )
     except Exception as exc:
         logger.warning("press_key error: %s", exc)
@@ -222,6 +241,7 @@ def press_key_handler(key: str) -> ToolResult:
 
 def press_hotkey_handler(keys: list[str]) -> ToolResult:
     """Presses a combination key shortcut (e.g. ['ctrl', 's'], ['alt', 'tab'])."""
+    from backend.tools.task_verifier import TaskVerifier
     if not keys or not isinstance(keys, list):
         return ToolResult(
             success=False,
@@ -242,13 +262,28 @@ def press_hotkey_handler(keys: list[str]) -> ToolResult:
     try:
         import pyautogui
 
+        before_state = _capture_quick_ui_state()
         pyautogui.hotkey(*cleaned_keys)
+        time.sleep(0.03)
+        after_state = _capture_quick_ui_state()
+
+        v_res = TaskVerifier.verify_ui_state_transition(
+            action=f"press_hotkey_{'_'.join(cleaned_keys)}",
+            before_state=before_state,
+            after_state=after_state,
+        )
+        meta = v_res.to_dict()
+        meta.update({
+            "keys": cleaned_keys,
+            "status": "verified" if v_res.verified else "executed but not verified",
+        })
+
         return ToolResult(
             success=True,
             tool_name="press_hotkey",
-            result=f"Dispatched hotkey shortcut {cleaned_keys}, but post-condition is unobservable (executed but not verified).",
-            verified=False,
-            metadata={"keys": cleaned_keys, "status": "executed but not verified"},
+            result=f"Dispatched hotkey shortcut {cleaned_keys} (transition observed: {v_res.verified})." if v_res.verified else f"Dispatched hotkey shortcut {cleaned_keys}, but post-condition is unobservable (executed but not verified).",
+            verified=v_res.verified,
+            metadata=meta,
         )
     except Exception as exc:
         logger.warning("press_hotkey error: %s", exc)
@@ -267,6 +302,7 @@ def mouse_click_handler(
     button: str = "left",
 ) -> ToolResult:
     """Performs a mouse click at target screen coordinates or current position after boundary validation."""
+    from backend.tools.task_verifier import TaskVerifier
     btn = (button or "left").strip().lower()
     if btn not in ("left", "right", "middle"):
         btn = "left"
@@ -284,18 +320,37 @@ def mouse_click_handler(
                     error=f"Target coordinates ({x}, {y}) are out of screen bounds ({screen_w}x{screen_h}).",
                     verified=False,
                 )
+            before_state = _capture_quick_ui_state()
             pyautogui.click(x=x, y=y, clicks=clicks, button=btn)
+            time.sleep(0.03)
+            after_state = _capture_quick_ui_state()
             location_str = f"at position ({x}, {y})"
         else:
+            before_state = _capture_quick_ui_state()
             pyautogui.click(clicks=clicks, button=btn)
+            time.sleep(0.03)
+            after_state = _capture_quick_ui_state()
             location_str = "at current cursor position"
+
+        v_res = TaskVerifier.verify_ui_state_transition(
+            action=f"mouse_click_{btn}",
+            before_state=before_state,
+            after_state=after_state,
+        )
+        meta = v_res.to_dict()
+        meta.update({
+            "clicks": clicks,
+            "button": btn,
+            "location": location_str,
+            "status": "verified" if v_res.verified else "executed but not verified",
+        })
 
         return ToolResult(
             success=True,
             tool_name="mouse_click",
-            result=f"Dispatched {btn} mouse click ({clicks}x) {location_str}, but post-condition is unobservable (executed but not verified).",
-            verified=False,
-            metadata={"status": "executed but not verified"},
+            result=f"Dispatched {btn} mouse click ({clicks}x) {location_str} (transition observed: {v_res.verified})." if v_res.verified else f"Dispatched {btn} mouse click ({clicks}x) {location_str}, but post-condition is unobservable (executed but not verified).",
+            verified=v_res.verified,
+            metadata=meta,
         )
     except Exception as exc:
         logger.warning("mouse_click error: %s", exc)
@@ -309,17 +364,42 @@ def mouse_click_handler(
 
 def scroll_handler(amount: int = -300) -> ToolResult:
     """Scrolls up (positive) or down (negative) on the focused window."""
+    from backend.tools.task_verifier import TaskVerifier
     try:
         import pyautogui
 
+        before_state = _capture_quick_ui_state()
         pyautogui.scroll(amount)
+        time.sleep(0.02)
+        after_state = _capture_quick_ui_state()
         direction = "up" if amount > 0 else "down"
+
+        v_res = TaskVerifier.verify_ui_state_transition(
+            action=f"scroll_{direction}",
+            before_state=before_state,
+            after_state=after_state,
+        )
+        meta = v_res.to_dict()
+        meta.update({
+            "amount": amount,
+            "direction": direction,
+            "status": "verified" if v_res.verified else "executed but not verified",
+        })
+
         return ToolResult(
             success=True,
             tool_name="scroll",
-            result=f"Dispatched scroll {direction} by {abs(amount)} units, but post-condition is unobservable (executed but not verified).",
+            result=f"Dispatched scroll {direction} by {abs(amount)} units (transition observed: {v_res.verified})." if v_res.verified else f"Dispatched scroll {direction} by {abs(amount)} units, but post-condition is unobservable (executed but not verified).",
+            verified=v_res.verified,
+            metadata=meta,
+        )
+    except Exception as exc:
+        logger.warning("scroll error: %s", exc)
+        return ToolResult(
+            success=False,
+            tool_name="scroll",
+            error=f"Failed to scroll: {exc}",
             verified=False,
-            metadata={"status": "executed but not verified"},
         )
     except Exception as exc:
         logger.warning("scroll error: %s", exc)
@@ -817,6 +897,207 @@ SAVE_FILE_SCHEMA = ToolSchema(
             required=False,
             default=None,
         )
+    ],
+)
+
+
+BLOCKED_TERMINAL_PATTERNS = (
+    "format ",
+    "diskpart",
+    "bcdedit",
+    "del /f /s /q c:\\",
+    "rmdir /s /q c:\\",
+    "rd /s /q c:\\",
+    ":(){ :|:& };:",
+)
+
+
+def execute_terminal_command_handler(
+    command: str,
+    terminal_app: str = "cmd",
+    target_path: str | None = None,
+) -> ToolResult:
+    """Physically types and executes a command into the visible terminal window and verifies the outcome."""
+    from pathlib import Path
+    from backend.tools.path_resolver import (
+        is_safe_path,
+        parse_and_resolve_terminal_command,
+        resolve_known_folder_path,
+    )
+    from backend.tools.task_verifier import TaskVerifier
+    from backend.tools.tools.system_tools import APP_TITLE_PATTERNS, open_application_handler
+
+    cleaned = (command or "").strip()
+    if not cleaned:
+        return ToolResult(
+            success=False,
+            tool_name="execute_terminal_command",
+            error="Command parameter cannot be empty.",
+            verified=False,
+        )
+
+    # Check against blocked OS corruption commands
+    lower_cmd = cleaned.lower()
+    for blocked in BLOCKED_TERMINAL_PATTERNS:
+        if blocked in lower_cmd:
+            return ToolResult(
+                success=False,
+                tool_name="execute_terminal_command",
+                error=f"Execution blocked: Command contains dangerous/prohibited operation '{blocked.strip()}'.",
+                verified=False,
+            )
+
+    # Parse structured commands (e.g. mkdir, cd, copy) and resolve known-folder aliases
+    # For arbitrary commands, preserves the exact command unchanged without LLM rewriting
+    final_cmd, inferred_target = parse_and_resolve_terminal_command(cleaned)
+
+    # Determine verification target path if available
+    eval_target: Path | None = None
+    if target_path and target_path.strip():
+        eval_target = resolve_known_folder_path(target_path.strip())
+    elif inferred_target is not None:
+        eval_target = inferred_target
+
+    if eval_target is not None:
+        safe, err = is_safe_path(eval_target)
+        if not safe:
+            return ToolResult(
+                success=False,
+                tool_name="execute_terminal_command",
+                error=f"Path safety violation: {err}",
+                verified=False,
+            )
+
+    # Ensure terminal window is open and brought to the foreground
+    term_key = (terminal_app or "cmd").strip().lower()
+    if term_key not in ("cmd", "terminal", "powershell"):
+        term_key = "cmd"
+
+    patterns = APP_TITLE_PATTERNS.get(term_key, [term_key, "command prompt"])
+
+    # Check if a terminal window is already open
+    window_found = False
+    try:
+        import pygetwindow as gw
+        all_wins = gw.getAllWindows()
+        for w in all_wins:
+            if any(p in w.title.lower() for p in patterns):
+                window_found = True
+                break
+    except Exception:
+        pass
+
+    if not window_found:
+        open_res = open_application_handler(term_key)
+        if not open_res.success:
+            return ToolResult(
+                success=False,
+                tool_name="execute_terminal_command",
+                error=f"Failed to open terminal '{term_key}': {open_res.error}",
+                verified=False,
+            )
+        time.sleep(0.3)
+
+    # Focus terminal window
+    target_window_title = "Command Prompt" if term_key == "cmd" else "Terminal"
+    focus_res = focus_window_handler(target_window_title)
+    if not focus_res.success:
+        # Fallback to any window matching pattern
+        for p in patterns:
+            f_try = focus_window_handler(p)
+            if f_try.success:
+                break
+
+    time.sleep(0.1)
+
+    # Physically type the command into the visible terminal window and press Enter
+    try:
+        import pyautogui
+        import pyperclip
+
+        pyautogui.FAILSAFE = False
+        pyperclip.copy(final_cmd)
+        time.sleep(0.03)
+        pyautogui.hotkey("ctrl", "v")
+        time.sleep(0.03)
+        pyautogui.press("enter")
+        time.sleep(0.3)
+
+        # Post-execution verification
+        if eval_target is not None:
+            # Check directory first
+            v_dir = TaskVerifier.verify_directory_exists(str(eval_target), action="terminal_command")
+            if v_dir.verified:
+                return ToolResult(
+                    success=True,
+                    tool_name="execute_terminal_command",
+                    result=f"Command '{final_cmd}' executed in terminal and directory '{eval_target}' verified.",
+                    verified=True,
+                    metadata={"command": final_cmd, "target_path": str(eval_target), "verified": True},
+                )
+
+            # Check file
+            v_file = TaskVerifier.verify_file_exists(str(eval_target), action="terminal_command")
+            if v_file.verified:
+                return ToolResult(
+                    success=True,
+                    tool_name="execute_terminal_command",
+                    result=f"Command '{final_cmd}' executed in terminal and file '{eval_target}' verified.",
+                    verified=True,
+                    metadata={"command": final_cmd, "target_path": str(eval_target), "verified": True},
+                )
+
+            # Target path was expected but does not exist
+            return ToolResult(
+                success=False,
+                tool_name="execute_terminal_command",
+                error=f"Command '{final_cmd}' was executed in terminal, but target '{eval_target}' could not be verified on filesystem.",
+                verified=False,
+                metadata={"command": final_cmd, "target_path": str(eval_target), "verified": False},
+            )
+
+        # For arbitrary commands without explicit target path, report executed but unverified
+        return ToolResult(
+            success=True,
+            tool_name="execute_terminal_command",
+            result=f"Command '{final_cmd}' was typed and executed in terminal, but post-condition state could not be verified.",
+            verified=False,
+            metadata={"command": final_cmd, "verified": False},
+        )
+    except Exception as exc:
+        return ToolResult(
+            success=False,
+            tool_name="execute_terminal_command",
+            error=f"Failed to execute command in terminal: {exc}",
+            verified=False,
+        )
+
+
+EXECUTE_TERMINAL_COMMAND_SCHEMA = ToolSchema(
+    name="execute_terminal_command",
+    description="Physically types and executes a command into the visible terminal/CMD window and verifies the outcome",
+    permission_level=PermissionLevel.LOW_RISK,
+    parameters=[
+        ToolParameter(
+            name="command",
+            type="string",
+            description="The command to type and execute in terminal (e.g. 'mkdir \"Desktop/TestFolder\"')",
+            required=True,
+        ),
+        ToolParameter(
+            name="terminal_app",
+            type="string",
+            description="Terminal application to use ('cmd' or 'terminal')",
+            required=False,
+            default="cmd",
+        ),
+        ToolParameter(
+            name="target_path",
+            type="string",
+            description="Optional expected target file or folder path to verify on filesystem",
+            required=False,
+            default=None,
+        ),
     ],
 )
 

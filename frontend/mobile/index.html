@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Hey Luck — Mobile Client</title>
+  <link rel="manifest" href="/mobile/static/manifest.json">
+  <link rel="icon" type="image/svg+xml" href="/mobile/static/icon.svg">
+  <link rel="stylesheet" href="/mobile/static/style.css">
+</head>
+<body>
+  <div class="app-container">
+    <!-- Top Header -->
+    <header class="app-header">
+      <div class="brand-group">
+        <div class="brand-orb"></div>
+        <div class="brand-info">
+          <h1 class="brand-title">HEY LUCK</h1>
+          <div class="status-row">
+            <span id="connectionBadge" class="badge badge-connecting">
+              <span class="badge-dot"></span>
+              <span id="connectionText">Connecting...</span>
+            </span>
+            <span id="privacyBadge" class="badge badge-privacy">NORMAL</span>
+          </div>
+        </div>
+      </div>
+      <button id="btnToggleSettings" class="icon-btn" aria-label="Connection Settings" title="Connection Settings">
+        ⚙️
+      </button>
+    </header>
+
+    <!-- Connection Settings Drawer -->
+    <div id="settingsDrawer" class="settings-drawer hidden">
+      <div class="settings-content">
+        <div class="settings-header">
+          <h3>Wi-Fi Connection Settings</h3>
+          <button id="btnCloseSettings" class="icon-btn-close">✕</button>
+        </div>
+        <div class="form-group">
+          <label for="backendUrlInput">Backend Wi-Fi Address</label>
+          <input type="text" id="backendUrlInput" placeholder="http://192.168.x.x:8000" spellcheck="false">
+          <span class="hint-text">Phone and PC must be on the SAME Wi-Fi network.</span>
+        </div>
+        <div class="settings-actions">
+          <button id="btnConnect" class="btn btn-primary">Connect</button>
+          <button id="btnTestHealth" class="btn btn-secondary">Check Status</button>
+        </div>
+        <div id="settingsMessage" class="settings-message"></div>
+      </div>
+    </div>
+
+    <!-- Blackout Alert Banner -->
+    <div id="blackoutBanner" class="blackout-banner hidden">
+      ⚠️ <strong>BLACKOUT MODE ACTIVE:</strong> Camera, microphone, and cloud AI are blocked for total privacy.
+    </div>
+
+    <!-- Error / Troubleshooting Banner -->
+    <div id="errorBanner" class="error-banner hidden">
+      <span id="errorMessage">Backend unreachable.</span>
+      <button id="btnRetryConnection" class="btn-text">Retry</button>
+    </div>
+
+    <!-- Main Conversation Scroll Area -->
+    <main id="chatContainer" class="chat-container">
+      <div class="system-welcome">
+        <div class="welcome-orb"></div>
+        <h2>Welcome to Hey Luck</h2>
+        <p>Personal AI Computer Agent — Connected via Wi-Fi</p>
+      </div>
+      <div id="messagesList" class="messages-list"></div>
+      
+      <!-- Thinking Indicator -->
+      <div id="thinkingIndicator" class="message assistant thinking-turn hidden">
+        <div class="avatar">⚡</div>
+        <div class="bubble thinking-bubble">
+          <span class="thinking-text">Thinking & Orchestrating…</span>
+          <span class="dot-pulse"></span>
+        </div>
+      </div>
+    </main>
+
+    <!-- Compact Camera Viewfinder Panel (Collapsible, In-Memory Only) -->
+    <section id="cameraViewfinder" class="camera-viewfinder hidden">
+      <div class="viewfinder-header">
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <span class="viewfinder-title">📷 Camera</span>
+          <span id="cameraStatusPill" class="camera-status-pill ready">● Ready</span>
+        </div>
+        <button id="btnCloseCamera" class="icon-btn-close" title="Close Camera">✕</button>
+      </div>
+      <div class="video-wrapper">
+        <video id="cameraVideo" autoplay playsinline muted></video>
+        <div id="cameraLoading" class="camera-loading hidden">Initializing camera…</div>
+      </div>
+      <div class="viewfinder-controls">
+        <button id="btnSwitchCamera" class="btn btn-secondary btn-sm">🔄 Switch Camera</button>
+        <button id="btnCaptureAnalyze" class="btn btn-primary btn-sm">📸 Capture & Analyze</button>
+      </div>
+      <!-- Hidden canvas for zero-disk-write frame encoding -->
+      <canvas id="captureCanvas" style="display: none;"></canvas>
+    </section>
+
+    <!-- Hidden Native Inputs (Universal mobile fallbacks on HTTP without HTTPS) -->
+    <input type="file" id="cameraFileInput" accept="image/*" capture="environment" style="display: none;">
+    <input type="file" id="voiceFileInput" accept="audio/*" capture="microphone" style="display: none;">
+
+    <!-- Voice Helper Modal for Mobile Contexts -->
+    <div id="voiceModal" class="voice-modal hidden">
+      <div class="voice-modal-backdrop" id="voiceModalBackdrop"></div>
+      <div class="voice-modal-sheet">
+        <div class="voice-modal-handle"></div>
+        <div class="voice-modal-header">
+          <span class="voice-modal-icon">🎙️</span>
+          <h3>Mobile Voice Input</h3>
+          <button id="btnCloseVoiceModal" class="icon-btn-close">✕</button>
+        </div>
+        <div class="voice-modal-body">
+          <div class="voice-card primary" id="btnCardKeyboardVoice">
+            <div class="voice-card-badge">RECOMMENDED • FASTEST</div>
+            <div class="voice-card-title">⌨️ Phone Keyboard Microphone</div>
+            <div class="voice-card-desc">Tap the chat box below and use the <strong>🎙️ mic icon on your phone keyboard</strong> (Gboard / Samsung) to dictate in real time with 100% accuracy in any language.</div>
+            <button class="btn btn-primary btn-sm" id="btnFocusChatInput">Focus Chat & Speak</button>
+          </div>
+
+          <div class="voice-card" id="btnCardRecordClip">
+            <div class="voice-card-title">⏺️ Record Voice Message</div>
+            <div class="voice-card-desc">Record an audio clip using your phone's native sound recorder. Hey Luck will transcribe and execute your request.</div>
+            <button class="btn btn-secondary btn-sm" id="btnStartRecordingClip">Record Audio Clip</button>
+          </div>
+
+          <div class="voice-card ssl-tip" id="sslTipCard">
+            <div class="voice-card-title">🔒 Continuous Live Browser Mic</div>
+            <div class="voice-card-desc">To unlock continuous in-browser speech recognition and live camera viewfinder, launch backend with <code>--ssl</code> and open the <code>https://</code> URL.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom Action Dock -->
+    <footer class="app-footer">
+      <div class="action-bar">
+        <button id="btnToggleMic" class="circle-btn mic-btn" aria-label="Microphone Voice Input" title="Voice Input">
+          <span id="micBtnIcon" class="btn-icon">🎙</span>
+        </button>
+        
+        <button id="btnToggleCamera" class="circle-btn cam-btn" aria-label="Camera Vision" title="Open Camera Viewfinder">
+          <span class="btn-icon">📷</span>
+        </button>
+
+        <div class="input-wrapper">
+          <input type="text" id="chatInput" placeholder="Type a message or speak…" autocomplete="off">
+          <button id="btnSend" class="send-btn" aria-label="Send message" title="Send">
+            ➤
+          </button>
+        </div>
+
+        <button id="btnToggleTTS" class="circle-btn audio-btn" aria-label="Toggle Voice Audio Output" title="Mute / Unmute Audio">
+          <span id="ttsIcon" class="btn-icon">🔊</span>
+        </button>
+      </div>
+      <div id="speechStatus" class="speech-status hidden">
+        <span id="speechStateIcon">🎙</span>
+        <span id="speechStateText">Listening… speak naturally</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Audio Player for Synthesized Speech -->
+  <audio id="ttsAudioPlayer" style="display: none;"></audio>
+
+  <script src="/mobile/static/app.js?v=2.4"></script>
+</body>
+</html>

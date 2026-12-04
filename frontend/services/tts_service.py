@@ -34,10 +34,13 @@ class TTSService:
         self._elevenlabs_model_id = (settings.elevenlabs_model_id or "").strip() or "eleven_multilingual_v2"
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._pyttsx3_playing = False
 
     @property
     def is_playing(self) -> bool:
         """Return True if TTS audio is actively playing."""
+        if self._pyttsx3_playing:
+            return True
         try:
             import pygame
             return bool(pygame.mixer.get_init() and pygame.mixer.music.get_busy())
@@ -64,9 +67,21 @@ class TTSService:
             if self._engine_name == "pyttsx3":
                 self._speak_pyttsx3(cleaned)
             elif self._engine_name == "elevenlabs":
-                self._speak_elevenlabs(cleaned)
+                try:
+                    self._speak_elevenlabs(cleaned)
+                except Exception as exc:
+                    if self._stop_event.is_set():
+                        return
+                    logger.warning("ElevenLabs TTS failed (%s); falling back to offline pyttsx3.", exc)
+                    self._speak_pyttsx3(cleaned)
             else:
-                self._speak_edge(cleaned, language=language)
+                try:
+                    self._speak_edge(cleaned, language=language)
+                except Exception as exc:
+                    if self._stop_event.is_set():
+                        return
+                    logger.warning("Edge TTS failed (%s); falling back to offline pyttsx3.", exc)
+                    self._speak_pyttsx3(cleaned)
 
     def speak_stream(
         self,
@@ -172,17 +187,62 @@ class TTSService:
         import pyttsx3
 
         engine = None
+        finished = threading.Event()
+        token = None
         try:
             logger.info("TTS pyttsx3 chars=%s", len(text))
             engine = pyttsx3.init()
             engine.setProperty("rate", self._rate)
             engine.setProperty("volume", self._volume)
+
+            lang = detect_lang_from_text(text)
+            if lang != "en":
+                matched_voice = _find_pyttsx3_voice(engine, lang)
+                if matched_voice:
+                    engine.setProperty("voice", matched_voice)
+                else:
+                    logger.warning(
+                        "Offline pyttsx3 fallback has no installed Windows voice for lang=%s; "
+                        "install edge-tts/network connectivity or Windows %s speech pack for native pronunciation.",
+                        lang,
+                        lang,
+                    )
+
+            def _on_finished(name: str | None = None, completed: bool = True) -> None:
+                finished.set()
+
+            token = engine.connect("finished-utterance", _on_finished)
+            self._pyttsx3_playing = True
             engine.say(text)
-            engine.runAndWait()
+            engine.startLoop(False)
+
+            start_play = time.perf_counter()
+            max_play_time = max(8.0, len(text) * 0.25 + 5.0)
+            while not finished.is_set():
+                if self._stop_event.is_set():
+                    engine.stop()
+                    logger.info("[TTS] pyttsx3 cancelled mid-playback")
+                    break
+                if time.perf_counter() - start_play > max_play_time:
+                    logger.warning("[TTS] pyttsx3 playback exceeded watchdog limit (%.1fs). Stopping.", max_play_time)
+                    engine.stop()
+                    break
+                engine.iterate()
+                time.sleep(0.03)
         except Exception as exc:  # noqa: BLE001
             raise TTSServiceError(f"Failed to speak: {exc}") from exc
         finally:
+            self._pyttsx3_playing = False
             if engine is not None:
+                if token is not None:
+                    try:
+                        engine.disconnect(token)
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    engine.endLoop()
+                except Exception:  # noqa: BLE001
+                    pass
                 try:
                     engine.stop()
                 except Exception:  # noqa: BLE001
@@ -265,3 +325,19 @@ class TTSService:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+def _find_pyttsx3_voice(engine: object, lang_code: str) -> str | None:
+    """Return a matching SAPI5 voice id for ``lang_code`` if installed on Windows."""
+    try:
+        voices = engine.getProperty("voices") or []  # type: ignore[attr-defined]
+    except Exception:
+        return None
+    target = lang_code.lower()
+    for voice in voices:
+        langs = [str(l).lower() for l in (getattr(voice, "languages", None) or [])]
+        name = str(getattr(voice, "name", "") or "").lower()
+        vid = str(getattr(voice, "id", "") or "").lower()
+        if any(l.startswith(target) for l in langs) or f"_{target}_" in vid or target in name:
+            return getattr(voice, "id", None)
+    return None

@@ -14,6 +14,8 @@ from backend.core.logging import get_logger
 from backend.memory.models.schemas import MemoryItem
 from backend.memory.storage.storage import MemoryRepository
 
+from backend.memory.retrieval.retriever import MemoryRetrievalService, create_default_retriever
+
 logger = get_logger(__name__)
 
 
@@ -25,9 +27,58 @@ class ContextManager:
         repository: MemoryRepository | None = None,
         *,
         token_budget: int = 800,
+        retriever: MemoryRetrievalService | None = None,
+        rag_service: Any | None = None,
+        kg_service: Any | None = None,
     ) -> None:
         self._repository = repository or MemoryRepository()
         self._token_budget = token_budget
+        self._retriever = retriever
+        self._rag_service = rag_service
+        self._kg_service = kg_service
+
+    @property
+    def retriever(self) -> MemoryRetrievalService | None:
+        """Return the attached unified retriever if present."""
+        return self._retriever
+
+    @property
+    def rag_service(self) -> Any | None:
+        """Return the attached RAG service if present."""
+        return self._rag_service
+
+    @property
+    def kg_service(self) -> Any | None:
+        """Return the attached Knowledge Graph service if present."""
+        return self._kg_service
+
+    def retrieve_rag_context(self, query: str, top_k: int = 4) -> str:
+        """Fetch RAG context block with citations and Rule 17 security boundaries."""
+        if not self._rag_service:
+            return ""
+        try:
+            return self._rag_service.build_context(query, top_k=top_k)
+        except Exception as e:
+            logger.warning("RAG context retrieval failed: %s", e)
+            return ""
+
+    def retrieve_graph_context(
+        self,
+        query: str,
+        *,
+        max_depth: int = 2,
+        custom_budget: int | None = None,
+    ) -> str:
+        """Fetch structured Knowledge Graph context block with Rule 17 security boundaries."""
+        if not self._kg_service:
+            return ""
+        try:
+            return self._kg_service.build_context(
+                query, max_depth=max_depth, custom_budget=custom_budget
+            )
+        except Exception as e:
+            logger.warning("Knowledge Graph context retrieval failed: %s", e)
+            return ""
 
     def _estimate_tokens(self, text: str) -> int:
         """Simple character-based token estimator (~4 chars per token)."""
@@ -137,6 +188,19 @@ class ContextManager:
         max_candidates: int = 50,
     ) -> dict[str, Any]:
         """Main entry point: fetches candidates, ranks, deduplicates, filters, and formats context."""
+        if self._retriever is not None:
+            try:
+                search_results = self._retriever.retrieve(
+                    query,
+                    limit=max_candidates,
+                    min_score=0.1,
+                )
+                items = [r.item for r in search_results if isinstance(r.item, MemoryItem)]
+                if items:
+                    return self.build_context(items)
+            except Exception as e:
+                logger.warning("Unified retriever failed, falling back to legacy ranker: %s", e)
+
         try:
             raw_memories = self._repository.list(limit=max_candidates)
         except Exception as e:

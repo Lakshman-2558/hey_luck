@@ -10,7 +10,9 @@ from pydantic import BaseModel, Field
 from backend.agent.goal_model import Goal, GoalStatus
 from backend.agent.plan_model import Plan, PlanStep, StepStatus
 from backend.agent.plan_validator import PlanValidator
+from backend.agent.replanner import Replanner
 from backend.core.logging import get_logger
+from backend.tools.execution_context import ExecutionContext
 from backend.tools.tool_executor import ToolExecutor
 from backend.tools.tool_registry import ToolRegistry
 from backend.tools.tool_schema import ToolRequest, ToolResult
@@ -36,9 +38,10 @@ class AgentExecutionSummary(BaseModel):
 
 
 class AgentExecutor:
-    """Orchestrates step-by-step plan execution, observations, and verification.
+    """Orchestrates closed-loop plan execution: PLAN -> ACTION -> OBSERVE -> VERIFY.
 
-    MUST NOT execute tools directly; dispatches exclusively to ToolExecutor.
+    Handles safe bounded retries, preserves completed work, blocks destructive retries,
+    and coordinates dynamic replanning when verification fails.
     """
 
     def __init__(
@@ -46,16 +49,46 @@ class AgentExecutor:
         tool_executor: ToolExecutor | None = None,
         plan_validator: PlanValidator | None = None,
         max_execution_time_seconds: float = 30.0,
+        vision_service: Any | None = None,
+        replanner: Replanner | None = None,
     ) -> None:
         self._tool_executor = tool_executor or ToolExecutor(registry=ToolRegistry())
-        self._validator = plan_validator or PlanValidator()
+        self._validator = plan_validator or PlanValidator(tool_registry=getattr(self._tool_executor, "registry", None))
         self.max_execution_time_seconds = max_execution_time_seconds
+        self._vision_service = vision_service
+        self._replanner = replanner
+
+    @property
+    def vision_service(self) -> Any | None:
+        return self._vision_service
+
+    @property
+    def replanner(self) -> Replanner | None:
+        return self._replanner
+
+    def observe_desktop(
+        self,
+        *,
+        force: bool = False,
+        capture_active_window: bool = False,
+    ) -> Any | None:
+        """Observe desktop state on-demand and update ExecutionContext."""
+        if not self._vision_service:
+            return None
+        try:
+            obs = self._vision_service.observe_screen(capture_active_window=capture_active_window)
+            ExecutionContext.get_instance().set_screen_observation(obs)
+            return obs
+        except Exception as exc:
+            logger.warning("AgentExecutor observe_desktop failed: %s", exc)
+            return None
 
     def execute_plan(
         self, goal: Goal, plan: Plan, confirmed: bool = False
     ) -> AgentExecutionSummary:
-        """Executes a validated Plan step-by-step, observing and verifying results."""
+        """Executes a validated Plan step-by-step: ACTION -> OBSERVE -> VERIFY -> RECOVER/RETRY -> REPLAN."""
         start_time = time.perf_counter()
+        ctx = ExecutionContext.get_instance()
 
         # 1. Validate Plan before execution
         val_result = self._validator.validate_plan(plan)
@@ -72,6 +105,7 @@ class AgentExecutor:
 
         goal.mark_running()
         executed_count = 0
+        replan_count = 0
         step_summaries: list[str] = []
 
         # 2. Execution Loop
@@ -95,6 +129,16 @@ class AgentExecutor:
             # Execute Step via ToolExecutor
             next_step.mark_running()
             executed_count += 1
+
+            # On-demand vision: observe when UI interaction tool requires current screen state
+            UI_INTERACTION_TOOLS = {
+                "focus_window", "type_text", "press_key", "press_hotkey", "mouse_click", "scroll"
+            }
+            if self._vision_service and (
+                next_step.tool_name in UI_INTERACTION_TOOLS
+                or next_step.arguments.get("observe_screen")
+            ):
+                self.observe_desktop(capture_active_window=True)
 
             req = ToolRequest(tool_name=next_step.tool_name, arguments=next_step.arguments)
             tool_res = self._tool_executor.execute(req, confirmed=confirmed)
@@ -121,29 +165,89 @@ class AgentExecutor:
             # Observation & Step Verification
             if tool_res.success and tool_res.verified:
                 next_step.mark_completed(tool_res)
-                step_summaries.append(f"Step '{next_step.description}' SUCCESS: {tool_res.result}")
-            elif tool_res.success and not tool_res.verified:
-                logger.info(
-                    "Step '%s' executed but not verified: %s",
-                    next_step.description,
-                    tool_res.result,
+                ctx.record_completed_step(
+                    step_id=next_step.id,
+                    tool_name=next_step.tool_name,
+                    description=next_step.description,
+                    tool_result=tool_res,
+                    verification=tool_res.metadata,
                 )
-                reverified = False
-                if self._is_safe_to_reobserve(next_step.tool_name):
+                step_summaries.append(f"Step '{next_step.description}' SUCCESS: {tool_res.result}")
+            else:
+                is_destructive = ctx.is_destructive_action(next_step.tool_name, next_step.arguments)
+                ctx.record_failed_action(
+                    step_id=next_step.id,
+                    tool_name=next_step.tool_name,
+                    description=next_step.description,
+                    error=tool_res.error or tool_res.result or "Action verification unconfirmed",
+                    verification=tool_res.metadata,
+                )
+
+                recovered = False
+                # Rule: NEVER blindly retry destructive actions!
+                if is_destructive:
+                    logger.warning(
+                        "[AGENT_EXECUTOR] Step '%s' (%s) unverified/failed and is DESTRUCTIVE. Refusing blind retry.",
+                        next_step.description,
+                        next_step.tool_name,
+                    )
+                    step_summaries.append(
+                        f"Step '{next_step.description}' DESTRUCTIVE REFUSAL TO RETRY: {tool_res.error or tool_res.result}"
+                    )
+                elif self._is_safe_to_retry(next_step.tool_name, next_step.arguments):
+                    logger.info(
+                        "[AGENT_EXECUTOR] Step '%s' unverified/failed and is safe/idempotent. Attempting bounded retry (1/1)...",
+                        next_step.description,
+                    )
                     retry_res = self._tool_executor.execute(req, confirmed=confirmed)
                     if retry_res.success and retry_res.verified:
                         tool_res = retry_res
-                        reverified = True
+                        recovered = True
                         next_step.mark_completed(tool_res)
-                        step_summaries.append(f"Step '{next_step.description}' SUCCESS (re-observed): {tool_res.result}")
+                        ctx.record_completed_step(
+                            step_id=next_step.id,
+                            tool_name=next_step.tool_name,
+                            description=next_step.description,
+                            tool_result=tool_res,
+                            verification=tool_res.metadata,
+                        )
+                        step_summaries.append(f"Step '{next_step.description}' SUCCESS (recovered on retry): {tool_res.result}")
 
-                if not reverified:
-                    msg = f"Executed but not verified: {tool_res.result or 'Action verification unconfirmed'}"
+                if not recovered:
+                    msg = f"Executed but not verified: {tool_res.result or tool_res.error or 'Action verification unconfirmed'}"
                     next_step.mark_failed(msg, result=tool_res)
-                    step_summaries.append(f"Step '{next_step.description}' UNVERIFIED: {tool_res.result}")
-            else:
-                next_step.mark_failed(tool_res.error or "Tool execution error", result=tool_res)
-                step_summaries.append(f"Step '{next_step.description}' FAILED: {tool_res.error}")
+                    step_summaries.append(f"Step '{next_step.description}' UNVERIFIED/FAILED: {tool_res.result or tool_res.error}")
+
+                    # Attempt dynamic replanning preserving completed steps
+                    if self._replanner:
+                        replan_res = self._replanner.evaluate_and_replan(
+                            goal=goal,
+                            failed_plan=plan,
+                            failed_step=next_step,
+                            current_replan_count=replan_count,
+                            completed_steps=ctx.get_completed_steps(),
+                            failed_actions=ctx.get_failed_actions(),
+                        )
+                        if replan_res.should_replan and replan_res.new_plan:
+                            replan_count += 1
+                            logger.info("[AGENT_EXECUTOR] Swapping in replanned recovery plan (attempt %d)", replan_count)
+                            step_summaries.append(f"Replanning triggered (Attempt {replan_count}): {replan_res.reason}")
+                            plan = replan_res.new_plan
+                            continue
+                        else:
+                            logger.warning("[AGENT_EXECUTOR] Replanning was not possible: %s", replan_res.reason)
+                            step_summaries.append(f"Replanning halted: {replan_res.reason}")
+                            for s in plan.steps:
+                                if s.status == StepStatus.PENDING:
+                                    s.mark_skipped("Prerequisite dependency step failed or was skipped.")
+                                    step_summaries.append(f"Step '{s.description}' SKIPPED (dependency failed).")
+                            break
+                    else:
+                        for s in plan.steps:
+                            if s.status == StepStatus.PENDING:
+                                s.mark_skipped("Prerequisite dependency step failed or was skipped.")
+                                step_summaries.append(f"Step '{s.description}' SKIPPED (dependency failed).")
+                        break
 
         # 3. Goal Status Finalization
         if plan.is_successful():
@@ -174,15 +278,18 @@ class AgentExecutor:
             execution_time_ms=elapsed_ms,
         )
 
-    def _is_safe_to_reobserve(self, tool_name: str) -> bool:
-        """Determines if a tool is safe for bounded re-observation (read-only with no side-effects)."""
+    def _is_safe_to_retry(self, tool_name: str, arguments: dict[str, Any] | None = None) -> bool:
+        """Determines if a tool is safe for at most ONE bounded retry (non-destructive, idempotent, or read-only)."""
+        if ExecutionContext.is_destructive_action(tool_name, arguments):
+            return False
+
         registry = getattr(self._tool_executor, "registry", None)
         if registry and hasattr(registry, "has_tool") and registry.has_tool(tool_name):
             try:
                 registered = registry.get(tool_name)
                 schema = registered.schema
                 from backend.tools.tool_schema import PermissionLevel
-                return schema.permission_level == PermissionLevel.READ_ONLY
+                return schema.permission_level in (PermissionLevel.READ_ONLY, PermissionLevel.LOW_RISK)
             except Exception:
                 pass
-        return False
+        return True

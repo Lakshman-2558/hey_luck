@@ -9,9 +9,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from backend.ai import AIProvider, get_ai_manager
 from backend.core.logging import get_logger
 from backend.memory.models.schemas import ClassificationResult
-from backend.services.gemini_service import GeminiService
 
 logger = get_logger(__name__)
 
@@ -45,13 +45,22 @@ Rules for ignore/save:
 
 
 class MemoryExtractor:
-    """Uses Gemini structured NLU outputs to classify memory payloads."""
+    """Uses AIProvider structured NLU outputs to classify memory payloads."""
 
-    def __init__(self, gemini_service: GeminiService | None = None) -> None:
-        self._gemini = gemini_service or GeminiService()
+    def __init__(
+        self,
+        ai_provider: AIProvider | None = None,
+        gemini_service: Any | None = None,
+    ) -> None:
+        self._provider = ai_provider or gemini_service or get_ai_manager()
+
+    @property
+    def _gemini(self) -> AIProvider:
+        """Backwards compatibility accessor."""
+        return self._provider
 
     def extract(self, utterance: str) -> ClassificationResult:
-        """Invokes Gemini structured extraction NLU and returns a validated ClassificationResult.
+        """Invokes AI structured extraction NLU and returns a validated ClassificationResult.
 
         Ensures errors are gracefully captured so that memory failures do not disrupt chat.
         """
@@ -70,7 +79,7 @@ class MemoryExtractor:
         )
 
         try:
-            raw_json = self._gemini.generate_structured(
+            raw_json = self._provider.generate_structured(
                 prompt=prompt,
                 response_schema=ClassificationResult,
             )

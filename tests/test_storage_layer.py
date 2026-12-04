@@ -15,7 +15,11 @@ class MemoryRepositoryTests(unittest.TestCase):
         self.repo = MemoryRepository(self.db_path)
 
     def tearDown(self) -> None:
-        shutil.rmtree(self.temp_dir.name, ignore_errors=True)
+        del self.repo
+        try:
+            self.temp_dir.cleanup()
+        except Exception:
+            pass
 
     def test_create_read_update_and_delete_memory(self) -> None:
         created = self.repo.create(

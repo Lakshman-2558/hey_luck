@@ -116,3 +116,60 @@ class ToolValidator:
             return True, resolved, None
         except Exception as e:
             return False, None, f"Invalid path syntax '{path_str}': {e}"
+
+    def validate_path_safe(
+        self, path_str: str, allow_known_folders: bool = True
+    ) -> tuple[bool, Path | None, str | None]:
+        """Validates a path ensuring it is safe, resolving known folders (Desktop, Documents, etc.) when allowed."""
+        from backend.tools.path_resolver import (
+            get_known_folder,
+            is_safe_path,
+            resolve_known_folder_path,
+        )
+
+        try:
+            if not allow_known_folders:
+                return self.validate_path_in_workspace(path_str)
+
+            resolved = resolve_known_folder_path(
+                path_str, default_to_workspace=True, workspace_dir=self.workspace_dir
+            )
+
+            # Check directory traversal breakout out of workspace
+            if ".." in Path(path_str).parts and not str(resolved).lower().startswith(str(self.workspace_dir).lower()):
+                return (
+                    False,
+                    None,
+                    f"Access denied. Path '{path_str}' is outside the safe workspace boundary.",
+                )
+
+            # Check system directory / root restrictions
+            safe, err = is_safe_path(resolved)
+            if not safe:
+                return False, None, err
+
+            # Check that resolved path is inside workspace OR inside user home/known folders
+            home = Path.home().resolve()
+            is_in_ws = str(resolved).lower().startswith(str(self.workspace_dir).lower())
+            is_in_home = str(resolved).lower().startswith(str(home).lower())
+
+            # Also check OneDrive or user shell folders if on Windows
+            desktop = get_known_folder("desktop")
+            docs = get_known_folder("documents")
+            downloads = get_known_folder("downloads")
+            is_in_known = (
+                str(resolved).lower().startswith(str(desktop).lower())
+                or str(resolved).lower().startswith(str(docs).lower())
+                or str(resolved).lower().startswith(str(downloads).lower())
+            )
+
+            if not (is_in_ws or is_in_home or is_in_known):
+                return (
+                    False,
+                    None,
+                    f"Access denied. Path '{path_str}' is outside permitted user and workspace directories.",
+                )
+
+            return True, resolved, None
+        except Exception as e:
+            return False, None, f"Invalid path syntax '{path_str}': {e}"

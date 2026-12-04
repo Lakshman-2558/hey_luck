@@ -28,6 +28,10 @@ class STTServiceError(Exception):
     """Raised when listening or recognition fails."""
 
 
+class STTServiceCancelled(STTServiceError):
+    """Raised when listening is cancelled explicitly by user (e.g. mic sleep)."""
+
+
 class STTService:
     """Capture microphone audio with adaptive turn detection and noise floor tracking."""
 
@@ -62,9 +66,24 @@ class STTService:
         self._calibrated = False
         self._init_lock = threading.Lock()
         self._init_error: str | None = None
+        self._cancel_event = threading.Event()
 
         if auto_initialize:
             threading.Thread(target=self.initialize_resources, daemon=True).start()
+
+    def cancel(self) -> None:
+        """Signal ongoing listening operation to abort immediately."""
+        self._cancel_event.set()
+        logger.info("[STT] listening cancelled via cancel()")
+
+    def reset_cancel(self) -> None:
+        """Clear cancellation event before starting a new listening turn."""
+        self._cancel_event.clear()
+
+    @property
+    def is_cancelled(self) -> bool:
+        """Return True if cancellation has been requested."""
+        return self._cancel_event.is_set()
 
     @property
     def last_detected_language(self) -> str | None:
@@ -120,16 +139,18 @@ class STTService:
         is_barge_in: bool = False,
     ) -> str:
         """Instantly capture speech using pre-warmed microphone handles or continuous AudioInput stream."""
+        if self._cancel_event.is_set():
+            logger.info("[STT] cancelled before listen_once.")
+            raise STTServiceCancelled("Listening cancelled by user.")
+
         if audio_input is not None:
-            for _ in range(10):
-                if getattr(audio_input, "is_listening", False):
-                    return self.listen_from_audio_input(
-                        audio_input,
-                        vad=vad,
-                        timeout=self._listen_timeout,
-                        is_barge_in=is_barge_in,
-                    )
-                time.sleep(0.05)
+            if getattr(audio_input, "is_listening", False) or (hasattr(audio_input, "wait_ready") and audio_input.wait_ready(timeout=0.2)):
+                return self.listen_from_audio_input(
+                    audio_input,
+                    vad=vad,
+                    timeout=self._listen_timeout,
+                    is_barge_in=is_barge_in,
+                )
 
         # Reset per-utterance language state for every new turn
         self._last_detected_language = None
@@ -168,8 +189,22 @@ class STTService:
         except Exception as exc:  # noqa: BLE001
             raise STTServiceError(f"Failed to capture audio: {exc}") from exc
 
+        try:
+            from backend.security.manager import get_security_manager
+            if get_security_manager().is_blackout:
+                raise STTServiceError("Microphone capture is strictly prohibited in BLACKOUT mode.")
+        except ImportError:
+            pass
+
         t_rec_start = time.perf_counter()
         text = self._recognize_text(audio)
+
+        # Voice Privacy: Discard raw audio immediately after STT processing
+        try:
+            from backend.security.manager import get_security_manager
+            get_security_manager().voice_privacy.discard_raw_audio(audio)
+        except Exception:
+            pass
 
         # Adaptive Clause Continuation: If speech ends with an open-ended conjunction/clause, listen briefly for continuation
         words = text.strip().split()
@@ -220,6 +255,13 @@ class STTService:
 
         t0 = time.perf_counter()
 
+        try:
+            from backend.security.manager import get_security_manager
+            if get_security_manager().is_blackout:
+                raise STTServiceError("Microphone capture is strictly prohibited in BLACKOUT mode.")
+        except ImportError:
+            pass
+
         # If barge-in occurred, preserve recent buffered frames for speech onset.
         # Otherwise, flush residual frames from previous speaker output.
         buffered_frames: list[bytes] = []
@@ -266,7 +308,15 @@ class STTService:
                 else:
                     silence_frame_count += 1
 
+        if self._cancel_event.is_set():
+            logger.info("[STT] cancelled before audio input capture.")
+            raise STTServiceCancelled("Listening cancelled by user.")
+
         while True:
+            if self._cancel_event.is_set():
+                logger.info("[STT] aborted promptly due to cancellation.")
+                raise STTServiceCancelled("Listening cancelled by user.")
+
             now = time.perf_counter()
             if not in_speech and (now - start_time > timeout):
                 logger.info("[STT] finished (timeout: didn't hear anything)")
@@ -274,7 +324,7 @@ class STTService:
             if in_speech and speech_start_time and (now - speech_start_time > phrase_time_limit):
                 break
 
-            frame = audio_input.read_frame(timeout=0.1)
+            frame = audio_input.read_frame(timeout=0.05)
             if not frame:
                 continue
 
@@ -308,6 +358,17 @@ class STTService:
         t_rec_start = time.perf_counter()
         text = self._recognize_text(audio_data)
         t_rec_end = time.perf_counter()
+
+        # Voice Privacy: Discard raw audio immediately after STT processing
+        try:
+            from backend.security.manager import get_security_manager
+            get_security_manager().voice_privacy.discard_raw_audio(audio_data)
+        except Exception:
+            pass
+        speech_frames.clear()
+        pre_speech_ring.clear()
+        del raw_pcm
+        del audio_data
 
         logger.info("[STT] end (text='%s', rec_latency=%.4fs, total=%.4fs)", text, t_rec_end - t_rec_start, t_rec_end - t0)
 
@@ -354,21 +415,31 @@ class STTService:
             COMMON_TELUGU_ROMAN_MARKERS,
         )
 
-        # 1. Query English (en-IN)
-        en_text, en_score = "", -1.0
-        try:
-            res_en = self._recognizer.recognize_google(audio, language="en-IN", show_all=True)
-            en_text, en_score = _best_alternative(res_en)
-        except Exception as exc:
-            logger.debug("[STT] en-IN recognition error: %s", exc)
+        import concurrent.futures
 
-        # 2. Query Telugu (te-IN)
+        def _query_lang(lang: str) -> tuple[str, float]:
+            try:
+                res = self._recognizer.recognize_google(audio, language=lang, show_all=True)
+                return _best_alternative(res)
+            except Exception as exc:
+                logger.debug("[STT] %s recognition error: %s", lang, exc)
+                return "", -1.0
+
+        en_text, en_score = "", -1.0
         te_text, te_score = "", -1.0
+
+        # Run primary language candidates concurrently
         try:
-            res_te = self._recognizer.recognize_google(audio, language="te-IN", show_all=True)
-            te_text, te_score = _best_alternative(res_te)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="STTWorker") as pool:
+                fut_en = pool.submit(_query_lang, "en-IN")
+                fut_te = pool.submit(_query_lang, "te-IN")
+                done, not_done = concurrent.futures.wait([fut_en, fut_te], timeout=8.0)
+                if fut_en in done:
+                    en_text, en_score = fut_en.result()
+                if fut_te in done:
+                    te_text, te_score = fut_te.result()
         except Exception as exc:
-            logger.debug("[STT] te-IN recognition error: %s", exc)
+            logger.warning("[STT] Concurrent recognition pool error: %s", exc)
 
         # Neither returned a result: try other languages in AUTO_STT_LANGUAGES
         if not en_text and not te_text:

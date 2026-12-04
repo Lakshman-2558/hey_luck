@@ -6,11 +6,13 @@ It acts strictly as an orchestrator and does not interact with the database.
 
 from __future__ import annotations
 
+from typing import Any
+
+from backend.ai import AIProvider, get_ai_manager
 from backend.core.logging import get_logger
 from backend.memory.extraction.memory_extractor import MemoryExtractor
 from backend.memory.extraction.rule_engine import pre_screen
 from backend.memory.models.schemas import ClassificationResult
-from backend.services.gemini_service import GeminiService
 
 logger = get_logger(__name__)
 
@@ -18,8 +20,12 @@ logger = get_logger(__name__)
 class MemoryClassifier:
     """Orchestrates the hybrid memory NLU classification pipeline."""
 
-    def __init__(self, gemini_service: GeminiService | None = None) -> None:
-        self._extractor = MemoryExtractor(gemini_service=gemini_service)
+    def __init__(
+        self,
+        ai_provider: AIProvider | None = None,
+        gemini_service: Any | None = None,
+    ) -> None:
+        self._extractor = MemoryExtractor(ai_provider=ai_provider, gemini_service=gemini_service)
 
     def classify_utterance(self, utterance: str) -> ClassificationResult:
         """Process a user statement, screen it locally, or extract structured facts using AI.

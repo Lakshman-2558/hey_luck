@@ -22,6 +22,8 @@ logger = get_logger(__name__)
 
 Role = Literal["user", "assistant"]
 
+from backend.ai.types import AIProviderError, ProviderMetadata, ProviderType
+
 # Tried in order when the primary model hits free-tier quota (429).
 FREE_TIER_FALLBACKS = (
     "gemini-3.5-flash-lite",
@@ -31,12 +33,15 @@ FREE_TIER_FALLBACKS = (
 )
 
 
-class GeminiServiceError(Exception):
-    """Raised when Gemini cannot produce a reply."""
+class GeminiServiceError(AIProviderError):
+    """Raised when Gemini cannot produce a reply. Inherits from generic AIProviderError."""
 
 
 class GeminiService:
     """Chat with optional in-session history (RAM only — not persisted)."""
+
+    provider_type: ProviderType = ProviderType.CLOUD
+    provider_name: str = "gemini"
 
     def __init__(self, settings: Settings | None = None) -> None:
         self._settings = settings or get_settings()
@@ -51,6 +56,30 @@ class GeminiService:
         )
         self._model = self._settings.gemini_model
         self._system_instruction = self._system_prompt()
+
+    @property
+    def model_name(self) -> str:
+        return self._model
+
+    def is_available(self) -> bool:
+        return bool(self._settings.gemini_configured and self._client is not None)
+
+    def get_metadata(
+        self,
+        latency: float = 0.0,
+        fallback_used: bool = False,
+        success: bool = True,
+        error: str | None = None,
+    ) -> ProviderMetadata:
+        return ProviderMetadata(
+            provider_type=ProviderType.CLOUD.value,
+            provider_name="gemini",
+            model=self._model,
+            latency=latency,
+            fallback_used=fallback_used,
+            success=success,
+            error=error,
+        )
 
     def _system_prompt(self) -> str:
         name = self._settings.assistant_name
@@ -288,6 +317,68 @@ class GeminiService:
         raise GeminiServiceError(
             _friendly_client_error(last_error, self._model)
         ) from last_error
+
+    def analyze_image(
+        self,
+        image_bytes: bytes,
+        prompt: str,
+        *,
+        mime_type: str = "image/jpeg",
+    ) -> str:
+        """Multimodal image understanding using Gemini with raw image bytes."""
+        if not self.is_available():
+            raise GeminiServiceError("Gemini client is not available or API key is not configured.")
+
+        # Respect central BLACKOUT privacy mode
+        try:
+            from backend.security.manager import get_security_manager
+            from backend.security.types import PrivacyBlackoutError
+            if get_security_manager().is_blackout:
+                raise PrivacyBlackoutError("Cloud AI image analysis is prohibited in BLACKOUT mode.")
+        except ImportError:
+            pass
+
+        import time
+        cleaned_prompt = (prompt or "").strip()
+        if not cleaned_prompt:
+            cleaned_prompt = "Describe the visible objects, text, colors, and scene. If something is unclear, explicitly say what cannot be determined."
+
+        image_part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
+        contents = [cleaned_prompt, image_part]
+
+        models_to_try = _models_to_try(self._model)
+        last_error: Exception | None = None
+
+        for model_name in models_to_try:
+            t0 = time.perf_counter()
+            try:
+                response = self._client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                )
+                latency = time.perf_counter() - t0
+                text = (response.text or "").strip()
+                logger.info(
+                    "GeminiService vision analysis succeeded (chars=%d, model=%s, latency=%.2fs)",
+                    len(text),
+                    model_name,
+                    latency,
+                )
+                return text
+            except genai_errors.ClientError as exc:
+                last_error = exc
+                if _is_quota_error(exc):
+                    logger.warning("GeminiService model %s hit quota (429) during vision, trying fallback", model_name)
+                    continue
+                logger.error("GeminiService vision client error on %s: %s", model_name, exc)
+                raise GeminiServiceError(_friendly_client_error(exc, model_name)) from exc
+            except Exception as exc:
+                last_error = exc
+                logger.warning("GeminiService vision error on %s: %s", model_name, exc)
+                continue
+
+        assert last_error is not None
+        raise GeminiServiceError(_friendly_client_error(last_error, self._model)) from last_error
 
     def _compose_system_instruction(self, memory_brief: str | None) -> str:
         if not memory_brief or not memory_brief.strip():

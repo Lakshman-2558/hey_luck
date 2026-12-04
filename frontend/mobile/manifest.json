@@ -1,0 +1,16 @@
+{
+  "short_name": "Hey Luck",
+  "name": "Hey Luck — Personal AI Computer Agent",
+  "icons": [
+    {
+      "src": "/mobile/static/icon.svg",
+      "type": "image/svg+xml",
+      "sizes": "any"
+    }
+  ],
+  "start_url": "/mobile",
+  "background_color": "#0B0F17",
+  "theme_color": "#10B981",
+  "display": "standalone",
+  "orientation": "portrait"
+}

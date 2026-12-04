@@ -204,17 +204,24 @@ def open_application_handler(application: str) -> ToolResult:
     try:
         proc = subprocess.Popen(cmd, shell=False)
 
-        # Event-driven wait instead of hard sleep
         patterns = APP_TITLE_PATTERNS.get(app_key, [app_key])
-        window_found = wait_for_window_active(patterns, timeout=1.5, poll_interval=0.03)
-        verified_status = window_found or (proc.poll() is None)
+        from backend.tools.task_verifier import TaskVerifier
+        v_res = TaskVerifier.verify_app_opened(
+            app_key=app_key,
+            expected_patterns=patterns,
+            pid=proc.pid if proc else None,
+            timeout=1.5,
+            action="open_application",
+        )
+        meta = v_res.to_dict()
+        meta.update({"app": app_key, "pid": proc.pid if proc else None})
 
         return ToolResult(
             success=True,
             tool_name="open_application",
-            result=f"Application '{app_key}' launched successfully.",
-            verified=verified_status,
-            metadata={"window_verified": window_found, "app": app_key},
+            result=f"Application '{app_key}' launched successfully." if v_res.verified else f"Application '{app_key}' process spawned, but window state could not be verified.",
+            verified=v_res.verified,
+            metadata=meta,
         )
     except Exception as e:
         return ToolResult(
@@ -279,12 +286,16 @@ def close_application_handler(application: str = "", app_name: str = "") -> Tool
         import pygetwindow as gw
         matching = [w for w in gw.getAllWindows() if any(p in w.title.lower() for p in patterns)]
         if not matching:
+            from backend.tools.task_verifier import TaskVerifier
+            v_res = TaskVerifier.verify_app_closed(app_key=app_key, expected_patterns=patterns, action="close_application")
+            meta = v_res.to_dict()
+            meta.update({"app": target_app, "closed": True})
             return ToolResult(
                 success=True,
                 tool_name="close_application",
                 result=f"Application '{target_app}' closed and verified.",
                 verified=True,
-                metadata={"app": target_app, "closed": True, "status": "verified"},
+                metadata=meta,
             )
 
         for win in matching:
@@ -294,18 +305,12 @@ def close_application_handler(application: str = "", app_name: str = "") -> Tool
             except Exception:
                 pass
 
-        # Verify window is closed (poll up to 1.5s with 0.03s intervals)
-        t_start = time.perf_counter()
-        closed = False
-        while time.perf_counter() - t_start < 1.5:
-            remaining = [w for w in gw.getAllWindows() if any(p in w.title.lower() for p in patterns)]
-            if not remaining:
-                closed = True
-                break
-            time.sleep(0.03)
+        # Verify window is closed using TaskVerifier
+        from backend.tools.task_verifier import TaskVerifier
+        v_res = TaskVerifier.verify_app_closed(app_key=app_key, expected_patterns=patterns, timeout=1.0, action="close_application")
 
         # If still open, attempt Alt+F4
-        if not closed:
+        if not v_res.verified:
             try:
                 import pyautogui
                 remaining = [w for w in gw.getAllWindows() if any(p in w.title.lower() for p in patterns)]
@@ -313,24 +318,24 @@ def close_application_handler(application: str = "", app_name: str = "") -> Tool
                     if hasattr(win, "activate"):
                         win.activate()
                     pyautogui.hotkey("alt", "f4")
-
-                t_start = time.perf_counter()
-                while time.perf_counter() - t_start < 1.0:
-                    remaining = [w for w in gw.getAllWindows() if any(p in w.title.lower() for p in patterns)]
-                    if not remaining:
-                        closed = True
-                        break
-                    time.sleep(0.03)
+                v_res = TaskVerifier.verify_app_closed(app_key=app_key, expected_patterns=patterns, timeout=0.8, action="close_application")
             except Exception:
                 pass
 
-        if closed:
+        meta = v_res.to_dict()
+        meta.update({
+            "app": target_app,
+            "closed": v_res.verified,
+            "status": "verified" if v_res.verified else "close_blocked_or_unsaved",
+        })
+
+        if v_res.verified:
             return ToolResult(
                 success=True,
                 tool_name="close_application",
                 result=f"Application '{target_app}' closed and verified.",
                 verified=True,
-                metadata={"app": target_app, "closed": True, "status": "verified"},
+                metadata=meta,
             )
         else:
             return ToolResult(
@@ -338,7 +343,7 @@ def close_application_handler(application: str = "", app_name: str = "") -> Tool
                 tool_name="close_application",
                 error=f"Application '{target_app}' close requested gracefully, but window remained open (may have unsaved work or dialog).",
                 verified=False,
-                metadata={"app": target_app, "closed": False, "status": "close_blocked_or_unsaved"},
+                metadata=meta,
             )
     except Exception as exc:
         return ToolResult(

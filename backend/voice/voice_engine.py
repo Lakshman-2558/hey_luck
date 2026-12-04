@@ -12,8 +12,10 @@ from typing import Any, Callable
 from backend.agent.agent_orchestrator import AgentOrchestrator
 from backend.core.logging import get_logger
 from backend.memory.managers.chat_orchestrator import ChatOrchestrator
+from backend.voice.acknowledgment import get_in_progress_acknowledgment
 from backend.voice.audio_input import AudioInput
 from backend.voice.audio_queue import AudioPlaybackQueue, PlaybackState
+from backend.voice.sentence_buffer import SentenceClauseBuffer
 from backend.voice.streaming_tts import ElevenLabsStreamingTTS, ElevenLabsStreamingTTSError
 from backend.voice.vad import VoiceActivityDetector
 from backend.voice.voice_state import VoiceState
@@ -41,7 +43,7 @@ class RealTimeVoiceEngine:
     ) -> None:
         self._orchestrator = orchestrator or ChatOrchestrator()
         self._agent_orchestrator = agent_orchestrator or AgentOrchestrator(
-            gemini_service=getattr(self._orchestrator, "_gemini", None),
+            ai_provider=getattr(self._orchestrator, "_provider", getattr(self._orchestrator, "_gemini", None)),
         )
         self._tts = streaming_tts or ElevenLabsStreamingTTS()
         self._audio_queue = audio_queue or AudioPlaybackQueue(output_sink=output_sink)
@@ -56,6 +58,36 @@ class RealTimeVoiceEngine:
         self._is_active_listening = False
         self._lock = threading.RLock()
         self._barge_in_triggered = False
+
+        # Subscribe to central privacy mode transitions
+        try:
+            from backend.security.manager import get_security_manager
+            get_security_manager().subscribe_privacy_mode_change(self._on_privacy_mode_change)
+        except Exception:
+            pass
+
+    @property
+    def is_microphone_active(self) -> bool:
+        """Observable flag indicating whether background microphone capture is active."""
+        return getattr(self._audio_input, "is_listening", False)
+
+    @property
+    def is_recording_active(self) -> bool:
+        """Observable flag indicating whether audio recording is active."""
+        try:
+            from backend.security.manager import get_security_manager
+            return get_security_manager().voice_privacy.is_recording_active
+        except Exception:
+            return False
+
+    def _on_privacy_mode_change(self, mode: Any) -> None:
+        """Handle central privacy mode changes. In BLACKOUT, mute and stop immediately."""
+        from backend.security.types import PrivacyMode
+        if mode == PrivacyMode.BLACKOUT:
+            logger.warning("[VOICE] BLACKOUT mode activated: stopping capture and interrupting playback.")
+            self.interrupt_playback()
+            self.stop_full_duplex()
+            self.set_state(VoiceState.IDLE, "BLACKOUT mode active")
 
     @property
     def state(self) -> VoiceState:
@@ -105,6 +137,10 @@ class RealTimeVoiceEngine:
 
     def start_full_duplex(self) -> None:
         """Start full-duplex continuous microphone stream with VAD barge-in inspection."""
+        from backend.security.manager import get_security_manager
+        from backend.security.types import PrivacyBlackoutError
+        if get_security_manager().is_blackout:
+            raise PrivacyBlackoutError("Voice capture is strictly prohibited in BLACKOUT mode.")
         self._audio_input.start_listening(callback=self._on_audio_frame_captured)
         self.set_state(VoiceState.LISTENING, "Continuous microphone active")
 
@@ -181,6 +217,11 @@ class RealTimeVoiceEngine:
             return
 
         if self._tts_service:
+            # Clear leftover VAD speech state and any stale barge-in flag from the prior user turn
+            # so silence/trailing frames cannot cancel TTS before playback begins.
+            self._vad.reset()
+            with self._lock:
+                self._barge_in_triggered = False
             self.set_state(VoiceState.SPEAKING, "Speaking response")
             logger.info("[TTS] start (chars=%d, lang=%s)", len(cleaned), language)
             tts_kwargs = {"language": language} if language is not None else {}
@@ -279,11 +320,27 @@ class RealTimeVoiceEngine:
                 "audio_chunks_sent": 0,
             }
 
+        from backend.security.manager import get_security_manager
+        if get_security_manager().is_blackout:
+            self.set_state(VoiceState.IDLE, "BLACKOUT mode active")
+            return {
+                "user_text": cleaned,
+                "response_text": "Voice interactions are prohibited in BLACKOUT mode.",
+                "request_id": self._audio_queue.active_request_id,
+                "status": "blocked_blackout",
+                "audio_chunks_sent": 0,
+            }
+
         if self._audio_queue.is_playing or self.state == VoiceState.SPEAKING:
             self.interrupt_playback()
 
         request_id = self._audio_queue.start_new_request()
         self.set_state(VoiceState.PROCESSING, f"Processing user turn: '{cleaned[:30]}...'")
+
+        # Emit in-progress acknowledgment for long-running / consequential tasks
+        in_progress_ack = get_in_progress_acknowledgment(cleaned)
+        if in_progress_ack:
+            self.set_state(VoiceState.PERFORMING_TASK, in_progress_ack)
 
         response_parts: list[str] = []
         chunks_sent = 0
@@ -308,8 +365,10 @@ class RealTimeVoiceEngine:
                 if getattr(self._orchestrator, "last_tools_executed", None):
                     self.set_state(VoiceState.PERFORMING_TASK, "Executing requested action")
 
+                self._vad.reset()
                 self.set_state(VoiceState.SPEAKING, "Streaming audio response")
 
+                sentence_buf = SentenceClauseBuffer(min_sentence_chars=20)
                 for text_chunk in stream_obj:
                     if not text_chunk or not isinstance(text_chunk, str):
                         continue
@@ -319,13 +378,26 @@ class RealTimeVoiceEngine:
                         break
 
                     response_parts.append(text_chunk)
-                    for audio_chunk in self._tts.stream_text(text_chunk, cancel_event=self._audio_queue._cancel_event):
+                    for clause in sentence_buf.feed(text_chunk):
+                        for audio_chunk in self._tts.stream_text(clause, cancel_event=self._audio_queue._cancel_event):
+                            if audio_chunk:
+                                accepted = self._audio_queue.enqueue_chunk(audio_chunk, request_id=request_id)
+                                if accepted:
+                                    chunks_sent += 1
+                                else:
+                                    logger.info("[BARGE-IN] stale chunk rejected for request_id=%s", request_id)
+                                    break
+
+                # Flush any remaining clause in buffer
+                for clause in sentence_buf.flush():
+                    if self._audio_queue.active_request_id != request_id:
+                        break
+                    for audio_chunk in self._tts.stream_text(clause, cancel_event=self._audio_queue._cancel_event):
                         if audio_chunk:
                             accepted = self._audio_queue.enqueue_chunk(audio_chunk, request_id=request_id)
                             if accepted:
                                 chunks_sent += 1
                             else:
-                                logger.info("[BARGE-IN] stale chunk rejected for request_id=%s", request_id)
                                 break
 
                 self._audio_queue.finish_stream(request_id=request_id)

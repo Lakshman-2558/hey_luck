@@ -19,6 +19,15 @@ from backend.tools.tool_schema import (
     ToolSchema,
 )
 from backend.tools.tool_validator import ToolValidator, ValidationResult
+from backend.tools.custom import (
+    CustomTool,
+    CustomToolType,
+    CustomToolService,
+    CustomToolValidator,
+    CustomToolStorage,
+    SQLiteCustomToolStorage,
+    InMemoryCustomToolStorage,
+)
 
 __all__ = [
     "PermissionDecision",
@@ -34,4 +43,12 @@ __all__ = [
     "ToolSchema",
     "ToolValidator",
     "ValidationResult",
+    "CustomTool",
+    "CustomToolType",
+    "CustomToolService",
+    "CustomToolValidator",
+    "CustomToolStorage",
+    "SQLiteCustomToolStorage",
+    "InMemoryCustomToolStorage",
 ]
+
