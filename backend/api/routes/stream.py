@@ -18,7 +18,15 @@ from backend.platform.manager import get_platform_manager
 from backend.platform.mobile.bridge import MobileClientBridge
 from backend.platform.mobile.capabilities import MobileCapabilities
 from backend.platform.types import Geolocation, MobilePermission, PlatformCapability
-from backend.security import PrivacyMode, get_security_manager
+from backend.security import (
+    PrivacyMode,
+    TokenAuthError,
+    check_ws_message_rate_limit,
+    extract_ws_credentials,
+    get_security_manager,
+    get_token_manager,
+    validate_device_claims,
+)
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["stream"])
@@ -31,18 +39,36 @@ MAX_FRAME_BYTES = 2 * 1024 * 1024   # 2 MB decoded frame
 # Active connections registry to prevent duplicate connection leaks
 ACTIVE_CONNECTIONS: set[WebSocket] = set()
 ACTIVE_QUEUES: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = set()
+ACTIVE_QUEUE_META: dict[asyncio.Queue, dict[str, str | None]] = {}
+ACTIVE_CLIENT_SOCKETS: dict[str, set[WebSocket]] = {}
 
 
-def broadcast_agent_state_sync(state: str, details: dict[str, Any] | None = None) -> None:
-    """Broadcasts authoritative agent state to all connected WebSockets synchronously and thread-safely."""
-    event = {
-        "type": "voice_state",
-        "state": state.upper(),
-        "details": details or {},
+def broadcast_event_sync(
+    event_type: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    target_owner_id: str | None = None,
+    target_session_id: str | None = None,
+) -> None:
+    """Broadcasts a typed event to matching connected WebSockets synchronously and thread-safely."""
+    event: dict[str, Any] = {
+        "type": event_type,
         "timestamp": time.time(),
     }
+    if payload:
+        event.update(payload)
     dead_items = set()
+    clean_target_owner = (target_owner_id or "").strip() or None
+    clean_target_sid = (target_session_id or "").strip() or None
     for loop, q in list(ACTIVE_QUEUES):
+        meta = ACTIVE_QUEUE_META.get(q)
+        if meta is not None:
+            q_owner = meta.get("owner_id")
+            if clean_target_owner and q_owner and q_owner != clean_target_owner:
+                continue
+            q_sid = meta.get("session_id")
+            if clean_target_sid and q_sid and q_sid != clean_target_sid:
+                continue
         try:
             if loop.is_closed():
                 dead_items.add((loop, q))
@@ -50,30 +76,61 @@ def broadcast_agent_state_sync(state: str, details: dict[str, Any] | None = None
                 loop.call_soon_threadsafe(q.put_nowait, event)
         except Exception:
             dead_items.add((loop, q))
+    for _, q in dead_items:
+        ACTIVE_QUEUE_META.pop(q, None)
     ACTIVE_QUEUES.difference_update(dead_items)
+
+
+def broadcast_agent_state_sync(state: str, details: dict[str, Any] | None = None) -> None:
+    """Broadcasts authoritative agent state to all connected WebSockets synchronously and thread-safely."""
+    broadcast_event_sync(
+        "voice_state",
+        {
+            "state": state.upper(),
+            "details": details or {},
+        },
+    )
 
 
 @router.websocket("/stream")
 async def websocket_stream_endpoint(websocket: WebSocket) -> None:
     """Bi-directional WebSocket stream for client audio, video, telemetry, and server events."""
-    # 1. Authentication check
-    auth_token = websocket.query_params.get("token") or websocket.headers.get("Authorization")
-    if auth_token and auth_token.startswith("Bearer "):
-        auth_token = auth_token[7:]
+    # 1. Mandatory pre-accept authentication check (reject missing/invalid/expired credentials)
+    token, accepted_subprotocol = extract_ws_credentials(websocket)
+    client_host = websocket.client.host if websocket.client else "unknown"
+    sec = get_security_manager()
 
-    settings = get_settings()
-    expected_key = os.environ.get("HEY_LUCK_API_KEY") or getattr(settings, "mobile_api_key", None)
-    if expected_key and auth_token != expected_key:
-        logger.warning("WebSocket rejected: Unauthorized client token.")
+    try:
+        claims = get_token_manager().verify_token(token)
+        validate_device_claims(claims, header_device_id=websocket.headers.get("X-Device-Id"))
+    except TokenAuthError as exc:
+        logger.warning("WebSocket rejected from %s: %s", client_host, exc)
+        sec.audit.record_event(
+            event_type="WS_AUTH_REJECTED",
+            component="/api/v1/stream",
+            action="connect",
+            status="REJECTED",
+            auth_method="BEARER",
+            metadata={"client_ip": client_host, "reason": str(exc)},
+        )
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Unauthorized")
         return
 
-    await websocket.accept()
+    if accepted_subprotocol:
+        await websocket.accept(subprotocol=accepted_subprotocol)
+    else:
+        await websocket.accept()
     ACTIVE_CONNECTIONS.add(websocket)
-    logger.info("WebSocket client connected to /api/v1/stream. Active connections: %d", len(ACTIVE_CONNECTIONS))
+    bound_client_id: str | None = (websocket.query_params.get("client_id") or "").strip() or None
+    if bound_client_id:
+        ACTIVE_CLIENT_SOCKETS.setdefault(bound_client_id, set()).add(websocket)
+    logger.info(
+        "WebSocket client '%s' connected to /api/v1/stream. Active connections: %d",
+        claims.subject,
+        len(ACTIVE_CONNECTIONS),
+    )
 
     pm = get_platform_manager()
-    sec = get_security_manager()
     loop = asyncio.get_running_loop()
 
     # Active bridge handles
@@ -95,6 +152,8 @@ async def websocket_stream_endpoint(websocket: WebSocket) -> None:
 
     # Callback queue to send outbound events from background threads safely
     outbound_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    socket_owner_id = (claims.owner or claims.subject or "local").strip() or "local"
+    bound_session_id: str | None = (websocket.query_params.get("session_id") or "").strip() or None
 
     def _on_privacy_change(new_mode: PrivacyMode) -> None:
         loop.call_soon_threadsafe(
@@ -123,6 +182,10 @@ async def websocket_stream_endpoint(websocket: WebSocket) -> None:
 
     # Wire up hooks
     sec.subscribe_privacy_mode_change(_on_privacy_change)
+    ACTIVE_QUEUE_META[outbound_queue] = {
+        "owner_id": socket_owner_id,
+        "session_id": bound_session_id,
+    }
     ACTIVE_QUEUES.add((loop, outbound_queue))
     if bridge:
         bridge.set_notification_sink(_on_notification)
@@ -143,9 +206,22 @@ async def websocket_stream_endpoint(websocket: WebSocket) -> None:
 
     pump_task = asyncio.create_task(_send_pump())
 
+    ws_rate_key = f"{client_host}:{claims.subject}:{id(websocket)}"
+
     try:
         while True:
             text_data = await websocket.receive_text()
+
+            allowed, retry_after = check_ws_message_rate_limit(ws_rate_key)
+            if not allowed:
+                await websocket.send_text(
+                    json.dumps({
+                        "type": "error",
+                        "code": "rate_limited",
+                        "message": f"WebSocket rate limit exceeded. Retry after {retry_after}s.",
+                    })
+                )
+                continue
 
             # Enforce message size limit
             if len(text_data) > MAX_WS_TEXT_SIZE:
@@ -162,25 +238,89 @@ async def websocket_stream_endpoint(websocket: WebSocket) -> None:
                 )
                 continue
 
-            if not isinstance(msg, dict) or "type" not in msg:
+            if not isinstance(msg, dict) or not isinstance(msg.get("type"), str) or not msg.get("type"):
                 await websocket.send_text(
-                    json.dumps({"type": "error", "message": "Message must contain 'type' field."})
+                    json.dumps({"type": "error", "message": "Message must contain non-empty string 'type' field."})
                 )
                 continue
 
             msg_type = msg.get("type")
 
+            # Enforce immediate server-side revocation for device-bound WebSockets
+            if claims.device_id:
+                try:
+                    validate_device_claims(claims)
+                except TokenAuthError as exc:
+                    await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason=str(exc))
+                    return
+
             # Client Ping
             if msg_type == "client_ping":
+                ts = msg.get("timestamp", time.time())
+                if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+                    await websocket.send_text(
+                        json.dumps({"type": "error", "message": "Invalid ping timestamp."})
+                    )
+                    continue
+                if bound_client_id:
+                    try:
+                        from backend.voice.desktop_voice_session import get_desktop_voice_controller
+                        get_desktop_voice_controller().heartbeat(client_id=bound_client_id)
+                    except Exception:
+                        pass
                 await websocket.send_text(
-                    json.dumps({"type": "server_pong", "timestamp": msg.get("timestamp", time.time())})
+                    json.dumps({"type": "server_pong", "timestamp": ts})
                 )
+
+            # Desktop Voice Client Binding / Lease Heartbeat
+            elif msg_type == "voice_client_bind":
+                cid = str(msg.get("client_id") or "").strip()
+                if cid and len(cid) <= 128:
+                    if bound_client_id and bound_client_id != cid:
+                        prev_set = ACTIVE_CLIENT_SOCKETS.get(bound_client_id)
+                        if prev_set:
+                            prev_set.discard(websocket)
+                            if not prev_set:
+                                ACTIVE_CLIENT_SOCKETS.pop(bound_client_id, None)
+                    bound_client_id = cid
+                    ACTIVE_CLIENT_SOCKETS.setdefault(bound_client_id, set()).add(websocket)
+                    try:
+                        from backend.voice.desktop_voice_session import get_desktop_voice_controller
+                        get_desktop_voice_controller().heartbeat(client_id=bound_client_id)
+                    except Exception:
+                        pass
+
+            elif msg_type == "voice_heartbeat":
+                cid = str(msg.get("client_id") or bound_client_id or "").strip() or None
+                try:
+                    from backend.voice.desktop_voice_session import get_desktop_voice_controller
+                    get_desktop_voice_controller().heartbeat(client_id=cid)
+                except Exception:
+                    pass
+
+            elif msg_type == "session_bind":
+                raw_sid = msg.get("session_id")
+                next_sid = str(raw_sid).strip()[:128] if raw_sid is not None else ""
+                bound_session_id = next_sid or None
+                meta = ACTIVE_QUEUE_META.get(outbound_queue)
+                if meta is not None:
+                    meta["session_id"] = bound_session_id
 
             # Audio Chunk
             elif msg_type == "audio_chunk":
+                if sec.privacy_mode == PrivacyMode.BLACKOUT or sec.is_blackout:
+                    await websocket.send_text(
+                        json.dumps({"type": "error", "message": "Audio streaming is prohibited in BLACKOUT mode."})
+                    )
+                    continue
                 b64_payload = msg.get("payload", "")
+                if not isinstance(b64_payload, str) or not b64_payload:
+                    await websocket.send_text(
+                        json.dumps({"type": "error", "message": "Invalid audio payload type."})
+                    )
+                    continue
                 try:
-                    raw_audio = base64.b64decode(b64_payload)
+                    raw_audio = base64.b64decode(b64_payload, validate=True)
                     if len(raw_audio) > MAX_AUDIO_CHUNK_BYTES:
                         await websocket.send_text(
                             json.dumps({"type": "error", "message": "Audio chunk exceeded 256KB limit."})
@@ -195,12 +335,31 @@ async def websocket_stream_endpoint(websocket: WebSocket) -> None:
 
             # Camera Frame (with optional analysis trigger)
             elif msg_type == "camera_frame":
+                if sec.privacy_mode == PrivacyMode.BLACKOUT or sec.is_blackout:
+                    await websocket.send_text(
+                        json.dumps({
+                            "type": "camera_analysis",
+                            "status": "blackout",
+                            "description": "Camera observation disabled in BLACKOUT privacy mode.",
+                        })
+                    )
+                    continue
                 b64_payload = msg.get("payload", "")
                 analyze_requested = bool(msg.get("analyze", False))
                 prompt = msg.get("prompt", "Analyze this image and describe what you see.")
+                if not isinstance(b64_payload, str) or not b64_payload:
+                    await websocket.send_text(
+                        json.dumps({"type": "error", "message": "Invalid frame payload type."})
+                    )
+                    continue
+                if not isinstance(prompt, str) or len(prompt) > 1000:
+                    await websocket.send_text(
+                        json.dumps({"type": "error", "message": "Invalid camera prompt."})
+                    )
+                    continue
 
                 try:
-                    raw_frame = base64.b64decode(b64_payload)
+                    raw_frame = base64.b64decode(b64_payload, validate=True)
                     if len(raw_frame) > MAX_FRAME_BYTES:
                         await websocket.send_text(
                             json.dumps({"type": "error", "message": "Camera frame exceeded 2MB limit."})
@@ -267,9 +426,19 @@ async def websocket_stream_endpoint(websocket: WebSocket) -> None:
 
             # Location Update
             elif msg_type == "location_update":
+                if sec.privacy_mode == PrivacyMode.BLACKOUT or sec.is_blackout:
+                    await websocket.send_text(
+                        json.dumps({"type": "error", "message": "Location updates are prohibited in BLACKOUT mode."})
+                    )
+                    continue
                 lat = msg.get("latitude")
                 lon = msg.get("longitude")
-                if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+                if (
+                    isinstance(lat, (int, float))
+                    and not isinstance(lat, bool)
+                    and isinstance(lon, (int, float))
+                    and not isinstance(lon, bool)
+                ):
                     if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
                         geo = Geolocation(
                             latitude=float(lat),
@@ -291,6 +460,11 @@ async def websocket_stream_endpoint(websocket: WebSocket) -> None:
 
             # Permission Response
             elif msg_type == "permission_response":
+                if sec.privacy_mode == PrivacyMode.BLACKOUT or sec.is_blackout:
+                    await websocket.send_text(
+                        json.dumps({"type": "error", "message": "Permission updates are prohibited in BLACKOUT mode."})
+                    )
+                    continue
                 perm_str = msg.get("permission")
                 granted = bool(msg.get("granted", False))
                 try:
@@ -314,8 +488,30 @@ async def websocket_stream_endpoint(websocket: WebSocket) -> None:
         logger.warning("WebSocket error: %s", exc)
     finally:
         ACTIVE_CONNECTIONS.discard(websocket)
+        ACTIVE_QUEUE_META.pop(outbound_queue, None)
         ACTIVE_QUEUES.discard((loop, outbound_queue))
         pump_task.cancel()
+        if bound_client_id:
+            client_set = ACTIVE_CLIENT_SOCKETS.get(bound_client_id)
+            if client_set:
+                client_set.discard(websocket)
+                if not client_set:
+                    ACTIVE_CLIENT_SOCKETS.pop(bound_client_id, None)
+                    disconnected_cid = bound_client_id
+
+                    async def _delayed_voice_cleanup(cid_to_check: str) -> None:
+                        await asyncio.sleep(2.0)
+                        if not ACTIVE_CLIENT_SOCKETS.get(cid_to_check):
+                            try:
+                                from backend.voice.desktop_voice_session import get_desktop_voice_controller
+                                await asyncio.to_thread(
+                                    get_desktop_voice_controller().on_client_disconnected,
+                                    cid_to_check,
+                                )
+                            except Exception as exc:
+                                logger.debug("Delayed voice cleanup notice: %s", exc)
+
+                    asyncio.create_task(_delayed_voice_cleanup(disconnected_cid))
         if bridge:
             bridge.set_notification_sink(None)
             bridge.set_audio_playback_sink(None)

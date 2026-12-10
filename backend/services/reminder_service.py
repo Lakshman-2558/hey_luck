@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import os
 import re
 import sqlite3
 import threading
@@ -226,12 +227,15 @@ class ReminderService:
         recurrence: str | None = None,
     ) -> Reminder:
         """Create and persist a new reminder in PENDING status."""
-        cleaned_msg = (message or "").strip()
+        cleaned_msg = self._sanitize_reminder_text(message)
         if not cleaned_msg:
             raise ValueError("Reminder message cannot be empty.")
 
         dt, parsed_rec = parse_datetime_expression(trigger_time)
         final_rec = recurrence or parsed_rec
+        if final_rec is not None and str(final_rec).lower() not in {"hourly", "daily", "weekly", "weekdays"}:
+            raise ValueError(f"Invalid reminder recurrence '{final_rec}'.")
+        final_rec_norm = str(final_rec).lower() if final_rec else None
         trigger_iso = dt.isoformat()
 
         with self._lock, get_connection(self._db_path) as conn:
@@ -240,14 +244,20 @@ class ReminderService:
                 INSERT INTO reminders (message, trigger_time, original_time, recurrence, status, missed_notified, snooze_count)
                 VALUES (?, ?, ?, ?, 'PENDING', 0, 0)
                 """,
-                (cleaned_msg, trigger_iso, trigger_iso, final_rec),
+                (cleaned_msg, trigger_iso, trigger_iso, final_rec_norm),
             )
             reminder_id = cursor.lastrowid
             conn.commit()
 
-        logger.info("[REMINDER] created id=%s time='%s' rec=%s msg='%s'", reminder_id, trigger_iso, final_rec, cleaned_msg)
+        logger.info("[REMINDER] created id=%s time='%s' rec=%s msg='%s'", reminder_id, trigger_iso, final_rec_norm, cleaned_msg)
         self.start_scheduler()
         return self.get_reminder(reminder_id)  # type: ignore
+
+    @staticmethod
+    def _sanitize_reminder_text(text: str, *, max_len: int = 500) -> str:
+        """Strip ASCII control characters and bound length for safe storage & notifications."""
+        cleaned = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", str(text or ""))
+        return cleaned.strip()[:max_len]
 
     def get_reminder(self, reminder_id: int) -> Reminder | None:
         with get_connection(self._db_path) as conn:
@@ -470,19 +480,38 @@ class ReminderService:
             except Exception as exc:
                 logger.debug("Reminder notification callback error: %s", exc)
 
-        # Platform desktop notification
+        # Platform desktop notification (static script + environment variable; zero shell/script interpolation)
         try:
             import subprocess
-            ps_script = f"""
-            [reflection.assembly]::loadwithpartialname("System.Windows.Forms") | Out-Null
-            $notify = New-Object System.Windows.Forms.NotifyIcon
-            $notify.Icon = [System.Drawing.SystemIcons]::Information
-            $notify.Visible = $True
-            $notify.ShowBalloonTip(5000, "Hey Luck Reminder", "{text.replace('"', '`"')}", [System.Windows.Forms.ToolTipIcon]::Info)
-            Start-Sleep -Seconds 1
-            $notify.Dispose()
-            """
-            subprocess.Popen(["powershell", "-WindowStyle", "Hidden", "-Command", ps_script], shell=False)
+            safe_notify_text = self._sanitize_reminder_text(text, max_len=256)
+            if not safe_notify_text:
+                return
+
+            static_ps_script = (
+                '[reflection.assembly]::loadwithpartialname("System.Windows.Forms") | Out-Null; '
+                '$notify = New-Object System.Windows.Forms.NotifyIcon; '
+                '$notify.Icon = [System.Drawing.SystemIcons]::Information; '
+                '$notify.Visible = $True; '
+                '$notify.ShowBalloonTip(5000, "Hey Luck Reminder", $env:HEY_LUCK_NOTIFY_TEXT, '
+                '[System.Windows.Forms.ToolTipIcon]::Info); '
+                'Start-Sleep -Seconds 1; '
+                '$notify.Dispose()'
+            )
+            env = os.environ.copy()
+            env["HEY_LUCK_NOTIFY_TEXT"] = safe_notify_text
+            subprocess.Popen(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    static_ps_script,
+                ],
+                shell=False,
+                env=env,
+            )
         except Exception:
             pass
 

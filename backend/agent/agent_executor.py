@@ -35,6 +35,7 @@ class AgentExecutionSummary(BaseModel):
         default=None, description="Prompt to speak/show if confirmation required"
     )
     execution_time_ms: float = Field(default=0.0, description="Total execution time in ms")
+    final_plan: Any | None = Field(default=None, description="Final executed plan (after any internal replanning)")
 
 
 class AgentExecutor:
@@ -84,7 +85,11 @@ class AgentExecutor:
             return None
 
     def execute_plan(
-        self, goal: Goal, plan: Plan, confirmed: bool = False
+        self,
+        goal: Goal,
+        plan: Plan,
+        confirmed: bool = False,
+        auth_context: Any | None = None,
     ) -> AgentExecutionSummary:
         """Executes a validated Plan step-by-step: ACTION -> OBSERVE -> VERIFY -> RECOVER/RETRY -> REPLAN."""
         start_time = time.perf_counter()
@@ -141,7 +146,7 @@ class AgentExecutor:
                 self.observe_desktop(capture_active_window=True)
 
             req = ToolRequest(tool_name=next_step.tool_name, arguments=next_step.arguments)
-            tool_res = self._tool_executor.execute(req, confirmed=confirmed)
+            tool_res = self._tool_executor.execute(req, confirmed=confirmed, auth_context=auth_context)
 
             # Check for Permission Confirmation Requirement
             if tool_res.metadata.get("needs_confirmation"):
@@ -160,6 +165,7 @@ class AgentExecutor:
                     needs_confirmation=True,
                     confirmation_prompt=prompt_text,
                     execution_time_ms=elapsed,
+                    final_plan=plan,
                 )
 
             # Observation & Step Verification
@@ -199,7 +205,7 @@ class AgentExecutor:
                         "[AGENT_EXECUTOR] Step '%s' unverified/failed and is safe/idempotent. Attempting bounded retry (1/1)...",
                         next_step.description,
                     )
-                    retry_res = self._tool_executor.execute(req, confirmed=confirmed)
+                    retry_res = self._tool_executor.execute(req, confirmed=confirmed, auth_context=auth_context)
                     if retry_res.success and retry_res.verified:
                         tool_res = retry_res
                         recovered = True
@@ -218,14 +224,23 @@ class AgentExecutor:
                     next_step.mark_failed(msg, result=tool_res)
                     step_summaries.append(f"Step '{next_step.description}' UNVERIFIED/FAILED: {tool_res.result or tool_res.error}")
 
-                    # Attempt dynamic replanning preserving completed steps
+                    # Attempt dynamic replanning preserving completed steps from THIS goal
                     if self._replanner:
+                        current_goal_completed = [
+                            {
+                                "step_id": s.id,
+                                "tool_name": s.tool_name,
+                                "description": s.description,
+                            }
+                            for s in plan.steps
+                            if s.status == StepStatus.COMPLETED
+                        ]
                         replan_res = self._replanner.evaluate_and_replan(
                             goal=goal,
                             failed_plan=plan,
                             failed_step=next_step,
                             current_replan_count=replan_count,
-                            completed_steps=ctx.get_completed_steps(),
+                            completed_steps=current_goal_completed,
                             failed_actions=ctx.get_failed_actions(),
                         )
                         if replan_res.should_replan and replan_res.new_plan:
@@ -276,6 +291,7 @@ class AgentExecutor:
             executed_steps_count=executed_count,
             summary_text=final_summary,
             execution_time_ms=elapsed_ms,
+            final_plan=plan,
         )
 
     def _is_safe_to_retry(self, tool_name: str, arguments: dict[str, Any] | None = None) -> bool:

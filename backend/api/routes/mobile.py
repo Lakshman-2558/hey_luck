@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import io
 from typing import Any
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from PIL import Image
 from pydantic import BaseModel, Field
@@ -13,10 +13,24 @@ from pydantic import BaseModel, Field
 from backend.core.logging import get_logger
 from backend.platform.manager import get_platform_manager
 from backend.platform.types import Contact, DeviceInfo, Geolocation, PlatformType
-from backend.security import PrivacyMode, get_security_manager
+from backend.security import PrivacyMode, get_security_manager, rate_limit_dependency, require_api_auth
 
 logger = get_logger(__name__)
-router = APIRouter(prefix="/api/v1/mobile", tags=["mobile"])
+router = APIRouter(
+    prefix="/api/v1/mobile",
+    tags=["mobile"],
+    dependencies=[
+        Depends(require_api_auth),
+        Depends(
+            rate_limit_dependency(
+                "mobile",
+                setting_attr="rate_limit_mobile_per_minute",
+                default_limit=120,
+                window_seconds=60.0,
+            )
+        ),
+    ],
+)
 
 MAX_FRAME_BYTES = 2 * 1024 * 1024  # 2 MB max per camera frame
 
@@ -267,43 +281,67 @@ async def generate_mobile_tts(payload: MobileTTSRequest):
             detail="Empty text for speech synthesis.",
         )
 
-    # 1. Synthesize via edge-tts in-memory stream
-    try:
+    from backend.core.config import get_settings
+
+    settings = get_settings()
+    engine = (settings.tts_engine or "edge").strip().lower()
+
+    def _try_gemini() -> tuple[bytes, str] | None:
+        from backend.voice.gemini_tts import GeminiTTSService
+
+        return GeminiTTSService().synthesize_bytes(text)
+
+    def _try_elevenlabs() -> tuple[bytes, str] | None:
+        from backend.voice.streaming_tts import ElevenLabsStreamingTTS
+
+        eleven = ElevenLabsStreamingTTS()
+        chunks = list(eleven.stream_text(text))
+        return (b"".join(chunks), "audio/mpeg") if chunks else None
+
+    async def _try_edge() -> tuple[bytes, str] | None:
         import edge_tts
-        from frontend.services.language import edge_voice_for_text
+        from frontend.services.language import prepare_text_for_tts
 
-        voice = edge_voice_for_text(text, language=payload.language)
-        communicate = edge_tts.Communicate(text, voice)
+        spoken_text, voice = prepare_text_for_tts(
+            text,
+            fallback_voice=settings.tts_voice,
+            language=payload.language,
+        )
+        if not spoken_text:
+            return None
+        communicate = edge_tts.Communicate(spoken_text, voice)
         audio_chunks: list[bytes] = []
-
         async for chunk in communicate.stream():
             if chunk.get("type") == "audio" and chunk.get("data"):
                 audio_chunks.append(chunk["data"])
+        return (b"".join(audio_chunks), "audio/mpeg") if audio_chunks else None
 
-        if audio_chunks:
-            full_audio = b"".join(audio_chunks)
-            return StreamingResponse(
-                io.BytesIO(full_audio),
-                media_type="audio/mpeg",
-                headers={"Content-Length": str(len(full_audio))},
-            )
-    except Exception as exc:
-        logger.warning("edge-tts synthesis failed, attempting ElevenLabs fallback: %s", exc)
+    providers: list[str]
+    if engine == "gemini":
+        providers = ["gemini", "edge", "elevenlabs"]
+    elif engine == "elevenlabs":
+        providers = ["elevenlabs", "edge"]
+    else:
+        providers = ["edge", "elevenlabs"]
 
-    # 2. Fallback: ElevenLabs streaming TTS if configured
-    try:
-        from backend.voice.streaming_tts import ElevenLabsStreamingTTS
-        eleven = ElevenLabsStreamingTTS()
-        eleven_chunks = list(eleven.stream_text(text))
-        if eleven_chunks:
-            full_audio = b"".join(eleven_chunks)
-            return StreamingResponse(
-                io.BytesIO(full_audio),
-                media_type="audio/mpeg",
-                headers={"Content-Length": str(len(full_audio))},
-            )
-    except Exception as exc:
-        logger.warning("ElevenLabs fallback failed: %s", exc)
+    for prov in providers:
+        try:
+            res: tuple[bytes, str] | None = None
+            if prov == "gemini":
+                res = _try_gemini()
+            elif prov == "elevenlabs":
+                res = _try_elevenlabs()
+            else:
+                res = await _try_edge()
+            if res and res[0]:
+                audio_bytes, media_type = res
+                return StreamingResponse(
+                    io.BytesIO(audio_bytes),
+                    media_type=media_type,
+                    headers={"Content-Length": str(len(audio_bytes))},
+                )
+        except Exception as exc:
+            logger.warning("%s mobile TTS failed, trying fallback: %s", prov, exc)
 
     raise HTTPException(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -318,9 +356,22 @@ class VoiceTranscribeRequest(BaseModel):
     language: str | None = Field(default=None)
 
 
+def _detect_audio_mime_type(raw_audio: bytes) -> str:
+    """Detect common audio container MIME types from magic bytes."""
+    if raw_audio.startswith(b"\x1aE\xdf\xa3"):
+        return "audio/webm"
+    if raw_audio.startswith(b"OggS"):
+        return "audio/ogg"
+    if raw_audio.startswith(b"ID3") or (len(raw_audio) >= 2 and raw_audio[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2")):
+        return "audio/mp3"
+    if len(raw_audio) >= 16 and b"ftyp" in raw_audio[:16]:
+        return "audio/mp4"
+    return "audio/wav"
+
+
 @router.post("/voice/transcribe")
 def transcribe_mobile_voice(payload: VoiceTranscribeRequest) -> dict[str, str]:
-    """Transcribes an audio recording sent from mobile phone."""
+    """Transcribes an audio recording sent from mobile phone using provider-agnostic AI routing."""
     sec = get_security_manager()
     if sec.privacy_mode == PrivacyMode.BLACKOUT or sec.is_blackout:
         return {"status": "blackout", "transcript": ""}
@@ -330,20 +381,28 @@ def transcribe_mobile_voice(payload: VoiceTranscribeRequest) -> dict[str, str]:
         raw_b64 = raw_b64.split(",", 1)[1]
 
     try:
-        raw_audio = base64.b64decode(raw_b64)
+        raw_audio = base64.b64decode(raw_b64, validate=True)
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid base64 audio: {exc}",
         ) from exc
 
+    if not raw_audio:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Audio payload cannot be empty.",
+        )
+
     import os
     import tempfile
     import speech_recognition as sr
+    from backend.ai import AIProviderError, ProviderUnavailableError, get_ai_manager
+    from backend.security.sanitizer import SecretSanitizer
+    from backend.security.types import PrivacyBlackoutError
 
-    # 1. If audio is valid RIFF WAV, try local/Google SpeechRecognition first
-    is_wav = raw_audio.startswith(b"RIFF")
-    if is_wav:
+    # 1. If audio is valid RIFF WAV, try SpeechRecognition first
+    if raw_audio.startswith(b"RIFF"):
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
             tf.write(raw_audio)
             tmp_name = tf.name
@@ -364,41 +423,31 @@ def transcribe_mobile_voice(payload: VoiceTranscribeRequest) -> dict[str, str]:
             except Exception:
                 pass
 
-    # 2. Universal Multimodal Fallback: Google Gemini Audio Understanding (handles WebM, M4A, AAC, MP3, OGG, WAV)
+    # 2. Provider-Agnostic Multimodal Audio Transcription via AIProviderManager
+    mime_type = _detect_audio_mime_type(raw_audio)
     try:
-        from backend.core.config import get_settings
-        from google import genai
-        from google.genai import types
-
-        settings = get_settings()
-        api_key = settings.gemini_api_key or settings.google_api_key
-        if api_key and api_key != "your_gemini_api_key_here":
-            client = genai.Client(api_key=api_key)
-
-            # Determine mime type from magic bytes
-            mime_type = "audio/wav"
-            if raw_audio.startswith(b"\x1aE\xdf\xa3"):
-                mime_type = "audio/webm"
-            elif raw_audio.startswith(b"OggS"):
-                mime_type = "audio/ogg"
-            elif raw_audio.startswith(b"ID3") or (len(raw_audio) >= 2 and raw_audio[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2")):
-                mime_type = "audio/mp3"
-            elif len(raw_audio) >= 16 and b"ftyp" in raw_audio[:16]:
-                mime_type = "audio/mp4"
-
-            part = types.Part.from_bytes(data=raw_audio, mime_type=mime_type)
-            response = client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=[
-                    part,
-                    "Transcribe the spoken speech in this audio clip verbatim. Output ONLY the exact transcribed text without quotes, commentary, or explanation. If no speech is detected, output nothing.",
-                ],
-            )
-            transcript = (response.text or "").strip()
-            if transcript:
-                return {"status": "ok", "transcript": transcript}
+        ai_mgr = get_ai_manager()
+        transcript = ai_mgr.transcribe_audio(
+            raw_audio,
+            mime_type=mime_type,
+            language=payload.language,
+        )
+        cleaned_transcript = (transcript or "").strip()
+        if cleaned_transcript:
+            return {"status": "ok", "transcript": cleaned_transcript}
+        return {"status": "error", "transcript": "", "detail": "No speech detected in audio."}
+    except PrivacyBlackoutError:
+        return {"status": "blackout", "transcript": ""}
+    except (NotImplementedError, ProviderUnavailableError) as exc:
+        safe_err = SecretSanitizer.sanitize_text(str(exc))
+        logger.warning("Audio transcription unavailable for active provider configuration: %s", safe_err)
+        return {"status": "error", "transcript": "", "detail": safe_err}
+    except AIProviderError as exc:
+        safe_err = SecretSanitizer.sanitize_text(str(exc))
+        logger.warning("Provider audio transcription failed: %s", safe_err)
+        return {"status": "error", "transcript": "", "detail": safe_err}
     except Exception as exc:
-        logger.warning("Gemini audio transcription fallback failed: %s", exc)
-
-    return {"status": "error", "transcript": ""}
+        safe_err = SecretSanitizer.sanitize_text(str(exc))
+        logger.warning("Unexpected mobile audio transcription error: %s", safe_err)
+        return {"status": "error", "transcript": "", "detail": "Audio transcription failed."}
 

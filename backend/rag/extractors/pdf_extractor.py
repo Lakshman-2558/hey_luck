@@ -8,6 +8,7 @@ from pathlib import Path
 
 from backend.core.logging import get_logger
 from backend.rag.extractors.base import BaseDocumentExtractor
+from backend.rag.security import assert_not_sensitive_path, scan_content_for_secrets
 
 logger = get_logger(__name__)
 
@@ -60,10 +61,13 @@ class PdfExtractor(BaseDocumentExtractor):
         return {".pdf"}
 
     def extract_text(self, file_path: Path | str) -> str:
-        path = Path(file_path)
+        assert_not_sensitive_path(file_path)
+        path = Path(file_path).resolve()
+        assert_not_sensitive_path(path)
         if not path.exists():
             raise FileNotFoundError(f"File not found: {path}")
 
+        extracted_text = ""
         # 1. Try pypdf if installed
         try:
             import pypdf
@@ -74,36 +78,42 @@ class PdfExtractor(BaseDocumentExtractor):
                 if t and t.strip():
                     pages_text.append(t.strip())
             if pages_text:
-                return "\n\n".join(pages_text)
+                extracted_text = "\n\n".join(pages_text)
         except ImportError:
             pass
         except Exception as e:
             logger.warning("pypdf extraction failed on %s: %s", path, e)
 
         # 2. Try fitz (PyMuPDF) if installed
-        try:
-            import fitz
-            doc = fitz.open(str(path))
-            pages_text = []
-            for page in doc:
-                t = page.get_text()
-                if t and t.strip():
-                    pages_text.append(t.strip())
-            doc.close()
-            if pages_text:
-                return "\n\n".join(pages_text)
-        except ImportError:
-            pass
-        except Exception as e:
-            logger.warning("fitz extraction failed on %s: %s", path, e)
+        if not extracted_text:
+            try:
+                import fitz
+                doc = fitz.open(str(path))
+                pages_text = []
+                for page in doc:
+                    t = page.get_text()
+                    if t and t.strip():
+                        pages_text.append(t.strip())
+                doc.close()
+                if pages_text:
+                    extracted_text = "\n\n".join(pages_text)
+            except ImportError:
+                pass
+            except Exception as e:
+                logger.warning("fitz extraction failed on %s: %s", path, e)
 
         # 3. Standard-library stream decoder fallback
-        try:
-            raw_bytes = path.read_bytes()
-            extracted = _extract_text_from_pdf_stream(raw_bytes)
-            if extracted:
-                return extracted
-        except Exception as e:
-            logger.error("Built-in PDF stream extraction failed: %s", e)
+        if not extracted_text:
+            try:
+                raw_bytes = path.read_bytes()
+                extracted = _extract_text_from_pdf_stream(raw_bytes)
+                if extracted:
+                    extracted_text = extracted
+            except Exception as e:
+                logger.error("Built-in PDF stream extraction failed: %s", e)
 
-        return ""
+        if extracted_text:
+            has_secret, secret_reason = scan_content_for_secrets(extracted_text, source_name=path.name)
+            if has_secret:
+                raise PermissionError(f"Security error: {secret_reason}")
+        return extracted_text

@@ -31,6 +31,7 @@ class GenericHTTPProvider(AIProvider):
         provider_name: str = "generic_http",
         assistant_name: str = "Hey Luck",
         timeout_sec: float = 30.0,
+        supports_tools: bool = True,
     ) -> None:
         self._base_url = (base_url or "http://127.0.0.1:1234/v1").rstrip("/")
         self._api_key = api_key or ""
@@ -39,6 +40,15 @@ class GenericHTTPProvider(AIProvider):
         self._provider_name = provider_name
         self._assistant_name = assistant_name
         self._timeout_sec = float(timeout_sec)
+        self._supports_tools = bool(supports_tools)
+
+    @property
+    def supports_tools(self) -> bool:
+        return self._supports_tools
+
+    @property
+    def tool_schema_format(self) -> str:
+        return "openai" if self._supports_tools else "none"
 
     @property
     def provider_type(self) -> ProviderType:
@@ -91,6 +101,15 @@ class GenericHTTPProvider(AIProvider):
             "messages": messages,
             "stream": False,
         }
+        if tools:
+            if not self._supports_tools:
+                raise NotImplementedError(
+                    f"Provider '{self._provider_name}' does not support tool calling."
+                )
+            from backend.tools.tool_schema import normalize_tools_for_openai
+            openai_tools = normalize_tools_for_openai(tools)
+            if openai_tools:
+                payload["tools"] = openai_tools
 
         try:
             with httpx.Client(timeout=self._timeout_sec) as client:
@@ -102,6 +121,8 @@ class GenericHTTPProvider(AIProvider):
             raise ProviderUnavailableError(f"Cannot connect to {self._base_url}: {exc}") from exc
         except httpx.TimeoutException as exc:
             raise ProviderTimeoutError(f"Provider timed out after {self._timeout_sec}s") from exc
+        except AIProviderError:
+            raise
         except Exception as exc:
             raise AIProviderError(f"Provider generation error: {exc}") from exc
 
@@ -111,7 +132,24 @@ class GenericHTTPProvider(AIProvider):
 
         msg = choices[0].get("message") or {}
         text = (msg.get("content") or "").strip()
-        return (text if text else None, [])
+        raw_calls = msg.get("tool_calls") or []
+        function_calls: list[dict[str, Any]] = []
+        for tc in raw_calls:
+            fn = tc.get("function") or {}
+            raw_args = fn.get("arguments", {})
+            if isinstance(raw_args, str):
+                try:
+                    raw_args = json.loads(raw_args) if raw_args.strip() else {}
+                except json.JSONDecodeError:
+                    raw_args = {}
+            elif not isinstance(raw_args, dict):
+                raw_args = {}
+            function_calls.append({
+                "name": fn.get("name", ""),
+                "args": raw_args,
+            })
+
+        return (text if text else None, function_calls)
 
     def generate_reply_stream(
         self,

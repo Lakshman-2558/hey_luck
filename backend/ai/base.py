@@ -65,6 +65,31 @@ class AIProvider(ABC):
         """Generate structured JSON conforming to a Pydantic response_schema."""
         ...
 
+    @property
+    def supports_tools(self) -> bool:
+        """Whether this provider supports tool/function calling declarations."""
+        return True
+
+    @property
+    def tool_schema_format(self) -> str:
+        """Preferred tool schema format ('gemini' or 'openai')."""
+        return "gemini"
+
+    @property
+    def supports_audio_transcription(self) -> bool:
+        """Whether this provider natively supports audio-to-text transcription."""
+        return False
+
+    def transcribe_audio(
+        self,
+        audio_bytes: bytes,
+        *,
+        mime_type: str = "audio/wav",
+        language: str | None = None,
+    ) -> str:
+        """Transcribe audio bytes using a multimodal provider (optional capability)."""
+        raise NotImplementedError("This provider does not support audio transcription.")
+
     def analyze_image(
         self,
         image_bytes: bytes,

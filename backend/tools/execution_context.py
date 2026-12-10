@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextvars
 import threading
 import time
-from typing import Any
+from contextlib import contextmanager
+from typing import Any, Iterator
 from pydantic import BaseModel, Field
 
 from backend.core.logging import get_logger
@@ -42,25 +44,73 @@ class ExecutionContext:
     """Thread-safe singleton/session execution context shared across tool invocations."""
 
     _instance: ExecutionContext | None = None
-    _lock = threading.Lock()
+    _session_contexts: dict[str, ExecutionContext] = {}
+    _registry_lock = threading.RLock()
+    _current_session_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+        "hey_luck_exec_session_id",
+        default=None,
+    )
 
-    def __init__(self) -> None:
+    def __init__(self, session_id: str | None = None) -> None:
+        self._session_id = session_id or "default"
+        self._lock = threading.RLock()
+        self._hydrated_from_db: bool = False
         self._state = ExecutionState()
         self._active_word_doc_obj: Any = None
         self._active_ppt_pres_obj: Any = None
         self._mock_playback_signal: bool = False
 
     @classmethod
-    def get_instance(cls) -> ExecutionContext:
-        with cls._lock:
-            if cls._instance is None:
-                cls._instance = cls()
-            return cls._instance
+    def get_current_session_id(cls) -> str | None:
+        """Return the session ID currently bound to this thread/coroutine context."""
+        return cls._current_session_var.get()
 
     @classmethod
-    def reset_instance(cls) -> None:
-        with cls._lock:
-            cls._instance = cls()
+    def for_session(cls, session_id: str | None = None) -> ExecutionContext:
+        """Return the isolated ExecutionContext bound to ``session_id`` (or active contextvar)."""
+        sid = (session_id or "").strip() or cls._current_session_var.get()
+        if not sid or sid == "default":
+            with cls._registry_lock:
+                if cls._instance is None:
+                    cls._instance = cls(session_id="default")
+                return cls._instance
+        with cls._registry_lock:
+            ctx = cls._session_contexts.get(sid)
+            if ctx is None:
+                ctx = cls(session_id=sid)
+                cls._session_contexts[sid] = ctx
+            return ctx
+
+    @classmethod
+    @contextmanager
+    def bind_session(cls, session_id: str | None) -> Iterator[ExecutionContext]:
+        """Context manager binding all ``ExecutionContext.get_instance()`` lookups to ``session_id``."""
+        clean_sid = (session_id or "").strip() or "default"
+        token = cls._current_session_var.set(clean_sid)
+        try:
+            yield cls.for_session(clean_sid)
+        finally:
+            try:
+                cls._current_session_var.reset(token)
+            except ValueError:
+                # Streaming generators iterated across worker threads may finalize in another Context
+                cls._current_session_var.set(None)
+
+    @classmethod
+    def get_instance(cls, session_id: str | None = None) -> ExecutionContext:
+        return cls.for_session(session_id)
+
+    @classmethod
+    def reset_instance(cls, session_id: str | None = None) -> None:
+        with cls._registry_lock:
+            clean_sid = (session_id or "").strip()
+            if clean_sid and clean_sid != "default":
+                cls._session_contexts[clean_sid] = cls(session_id=clean_sid)
+            elif clean_sid == "default":
+                cls._instance = cls(session_id="default")
+            else:
+                cls._instance = cls(session_id="default")
+                cls._session_contexts.clear()
 
     def reset_session(self) -> None:
         """Resets per-goal execution state while keeping singleton instance intact."""
@@ -194,6 +244,7 @@ class ExecutionContext:
             "delete_event",
             "submit_order",
             "execute_payment",
+            "browser_confirm_submit",
         }
         if clean_name in IRREVERSIBLE_MUTATIONS:
             return True
@@ -391,6 +442,16 @@ class ExecutionContext:
         with self._lock:
             return dict(self._state.latest_observations)
 
+    def set_metadata(self, key: str, value: Any) -> None:
+        """Store a metadata key-value entry on this execution context."""
+        with self._lock:
+            self._state.metadata[key] = value
+
+    def get_metadata(self, key: str, default: Any = None) -> Any:
+        """Retrieve a metadata value from this execution context."""
+        with self._lock:
+            return self._state.metadata.get(key, default)
+
     def record_step_completion(
         self, step_name: str, action: str, result: Any, verified: bool = True, verification: Any = None
     ) -> None:
@@ -411,5 +472,60 @@ class ExecutionContext:
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             return self._state.model_dump()
+
+    def to_persistent_dict(self) -> dict[str, Any]:
+        """Serialize safe, JSON-compatible execution state (excluding raw camera/COM objects)."""
+        with self._lock:
+            return {
+                "active_word_doc_name": self._state.active_word_doc_name,
+                "active_ppt_presentation_name": self._state.active_ppt_presentation_name,
+                "active_slide_index": self._state.active_slide_index,
+                "active_browser_window": self._state.active_browser_window,
+                "current_youtube_video_id": self._state.current_youtube_video_id,
+                "current_url": self._state.current_url,
+                "last_saved_file_path": self._state.last_saved_file_path,
+                "last_verified_action": self._state.last_verified_action,
+                "latest_observations": dict(self._state.latest_observations),
+                "completed_steps": list(self._state.completed_steps[-25:]),
+                "verification_history": list(self._state.verification_history[-25:]),
+                "failed_actions": list(self._state.failed_actions[-25:]),
+                "metadata": dict(self._state.metadata),
+            }
+
+    def load_persistent_dict(self, data: dict[str, Any] | None) -> None:
+        """Restore safe persisted context fields into this session's ExecutionContext."""
+        if not isinstance(data, dict) or not data:
+            return
+        with self._lock:
+            self._state.active_word_doc_name = data.get("active_word_doc_name")
+            self._state.active_ppt_presentation_name = data.get("active_ppt_presentation_name")
+            slide_idx = data.get("active_slide_index")
+            if isinstance(slide_idx, int):
+                self._state.active_slide_index = slide_idx
+            self._state.active_browser_window = data.get("active_browser_window")
+            self._state.current_youtube_video_id = data.get("current_youtube_video_id")
+            self._state.current_url = data.get("current_url")
+            self._state.last_saved_file_path = data.get("last_saved_file_path")
+            self._state.last_verified_action = data.get("last_verified_action")
+            if isinstance(data.get("latest_observations"), dict):
+                self._state.latest_observations = dict(data["latest_observations"])
+            if isinstance(data.get("completed_steps"), list):
+                self._state.completed_steps = list(data["completed_steps"])
+            if isinstance(data.get("verification_history"), list):
+                self._state.verification_history = list(data["verification_history"])
+            if isinstance(data.get("failed_actions"), list):
+                self._state.failed_actions = list(data["failed_actions"])
+            if isinstance(data.get("metadata"), dict):
+                self._state.metadata = dict(data["metadata"])
+            self._hydrated_from_db = True
+
+    @property
+    def is_hydrated(self) -> bool:
+        with self._lock:
+            return self._hydrated_from_db
+
+    def mark_hydrated(self) -> None:
+        with self._lock:
+            self._hydrated_from_db = True
 
 

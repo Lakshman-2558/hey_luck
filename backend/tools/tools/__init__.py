@@ -6,6 +6,7 @@ from backend.tools.tools.browser_tools import (
     OPEN_BROWSER_SCHEMA,
     OPEN_GOOGLE_MAPS_DIRECTIONS_SCHEMA,
     OPEN_WEBSITE_SCHEMA,
+    RESEARCH_WEB_SCHEMA,
     SEARCH_AMAZON_SCHEMA,
     SEARCH_WEB_SCHEMA,
     SEARCH_YOUTUBE_AND_PLAY_SCHEMA,
@@ -13,6 +14,7 @@ from backend.tools.tools.browser_tools import (
     open_browser_handler,
     open_google_maps_directions_handler,
     open_website_handler,
+    research_web_handler,
     search_amazon_handler,
     search_web_handler,
     search_youtube_and_play_handler,
@@ -176,11 +178,52 @@ def register_default_tools(registry: ToolRegistry) -> ToolRegistry:
     # Browser Tools (Always available)
     registry.register(OPEN_WEBSITE_SCHEMA, open_website_handler, allow_override=True)
     registry.register(SEARCH_WEB_SCHEMA, search_web_handler, allow_override=True)
+    registry.register(RESEARCH_WEB_SCHEMA, research_web_handler, allow_override=True)
     registry.register(OPEN_BROWSER_SCHEMA, open_browser_handler, allow_override=True)
     registry.register(NAVIGATE_BROWSER_SCHEMA, navigate_browser_handler, allow_override=True)
     registry.register(SEARCH_YOUTUBE_AND_PLAY_SCHEMA, search_youtube_and_play_handler, allow_override=True)
     registry.register(OPEN_GOOGLE_MAPS_DIRECTIONS_SCHEMA, open_google_maps_directions_handler, allow_override=True)
     registry.register(SEARCH_AMAZON_SCHEMA, search_amazon_handler, allow_override=True)
+
+    # Persistent Goal-Driven Browser Automation Tools
+    from backend.tools.tools.persistent_browser_tools import (
+        BROWSER_BACK_SCHEMA,
+        BROWSER_CLICK_SCHEMA,
+        BROWSER_CONFIRM_SUBMIT_SCHEMA,
+        BROWSER_INSPECT_SCHEMA,
+        BROWSER_OPEN_SCHEMA,
+        BROWSER_SCREENSHOT_SCHEMA,
+        BROWSER_SCROLL_SCHEMA,
+        BROWSER_SELECT_OPTION_SCHEMA,
+        BROWSER_SELECT_RESULT_SCHEMA,
+        BROWSER_TABS_SCHEMA,
+        BROWSER_TYPE_SCHEMA,
+        BROWSER_WAIT_SCHEMA,
+        browser_back_handler,
+        browser_click_handler,
+        browser_confirm_submit_handler,
+        browser_inspect_handler,
+        browser_open_handler,
+        browser_screenshot_handler,
+        browser_scroll_handler,
+        browser_select_option_handler,
+        browser_select_result_handler,
+        browser_tabs_handler,
+        browser_type_handler,
+        browser_wait_handler,
+    )
+    registry.register(BROWSER_OPEN_SCHEMA, browser_open_handler, allow_override=True)
+    registry.register(BROWSER_INSPECT_SCHEMA, browser_inspect_handler, allow_override=True)
+    registry.register(BROWSER_SELECT_RESULT_SCHEMA, browser_select_result_handler, allow_override=True)
+    registry.register(BROWSER_CLICK_SCHEMA, browser_click_handler, allow_override=True)
+    registry.register(BROWSER_TYPE_SCHEMA, browser_type_handler, allow_override=True)
+    registry.register(BROWSER_SELECT_OPTION_SCHEMA, browser_select_option_handler, allow_override=True)
+    registry.register(BROWSER_SCROLL_SCHEMA, browser_scroll_handler, allow_override=True)
+    registry.register(BROWSER_BACK_SCHEMA, browser_back_handler, allow_override=True)
+    registry.register(BROWSER_TABS_SCHEMA, browser_tabs_handler, allow_override=True)
+    registry.register(BROWSER_WAIT_SCHEMA, browser_wait_handler, allow_override=True)
+    registry.register(BROWSER_SCREENSHOT_SCHEMA, browser_screenshot_handler, allow_override=True)
+    registry.register(BROWSER_CONFIRM_SUBMIT_SCHEMA, browser_confirm_submit_handler, allow_override=True)
 
     # File Tools (Always available)
     registry.register(LIST_FILES_SCHEMA, list_files_handler, allow_override=True)

@@ -16,18 +16,19 @@ _LATIN = re.compile(r"[A-Za-z]")
 
 # High-quality natural FEMALE voices for each language
 EDGE_VOICE_BY_LANG = {
-    "te": "te-IN-ShrutiNeural",       # Telugu Female
-    "en": "en-IN-NeerjaNeural",       # English (India) Female
-    "hi": "hi-IN-SwaraNeural",        # Hindi Female
-    "ta": "ta-IN-PallaviNeural",      # Tamil Female
-    "mr": "mr-IN-AarohiNeural",       # Marathi Female
-    "kn": "kn-IN-SapnaNeural",        # Kannada Female
-    "ml": "ml-IN-SobhanaNeural",      # Malayalam Female
-    "bn": "bn-IN-TanishaaNeural",     # Bengali Female
-    "gu": "gu-IN-DhwaniNeural",       # Gujarati Female
+    "te": "te-IN-ShrutiNeural",              # Telugu Female
+    "en": "en-US-AvaMultilingualNeural",     # Clear, warm multilingual female neural voice
+    "hi": "hi-IN-SwaraNeural",               # Hindi Female
+    "ta": "ta-IN-PallaviNeural",             # Tamil Female
+    "mr": "mr-IN-AarohiNeural",              # Marathi Female
+    "kn": "kn-IN-SapnaNeural",               # Kannada Female
+    "ml": "ml-IN-SobhanaNeural",             # Malayalam Female
+    "bn": "bn-IN-TanishaaNeural",            # Bengali Female
+    "gu": "gu-IN-DhwaniNeural",              # Gujarati Female
     # Locale aliases
     "te-IN": "te-IN-ShrutiNeural",
-    "en-IN": "en-IN-NeerjaNeural",
+    "en-IN": "en-IN-NeerjaExpressiveNeural", # Expressive Indian English Female
+    "en-US": "en-US-AvaMultilingualNeural",
     "hi-IN": "hi-IN-SwaraNeural",
     "ta-IN": "ta-IN-PallaviNeural",
     "mr-IN": "mr-IN-AarohiNeural",
@@ -99,8 +100,89 @@ COMMON_TELUGU_ROMAN_MARKERS = frozenset({
     "muyu", "muyandi", "aapu", "aapandi", "pettu", "pettandi", "tii", "namaskaram",
     "dhanyavadalu", "sahayam", "bagundi", "eroju", "repu", "ninna", "ippudu",
     "naku", "nuvvu", "meeru", "manam", "atanu", "aame", "idi", "adi", "kada",
-    "avunu", "kadu", "vellu", "randi", "vasta",
+    "avunu", "kadu", "vellu", "randi", "vasta", "mee", "meeku", "naa", "manaku",
+    "chestunnanu", "chesanu", "chestanu", "konchem", "ivvandi", "samayam", "unnanu",
+    "tarvata", "sare", "ni", "lo", "ki", "ko",
 })
+
+
+# Internal-only Roman Telugu -> Telugu pronunciation lexicon for TTS engines.
+# Display/chat responses stay in Roman Telugu; this mapping only assists neural Telugu TTS phonology.
+_ROMAN_TELUGU_TTS_PRONUNCIATION: dict[str, str] = {
+    "nenu": "నేను",
+    "nuvvu": "నువ్వు",
+    "meeru": "మీరు",
+    "manam": "మనం",
+    "naku": "నాకు",
+    "meeku": "మీకు",
+    "manaku": "మనకు",
+    "mee": "మీ",
+    "naa": "నా",
+    "aa": "ఆ",
+    "ee": "ఈ",
+    "idi": "ఇది",
+    "adi": "అది",
+    "ela": "ఎలా",
+    "enti": "ఏంటి",
+    "ekkada": "ఎక్కడ",
+    "eppudu": "ఎప్పుడు",
+    "enduku": "ఎందుకు",
+    "evaru": "ఎవరు",
+    "ippudu": "ఇప్పుడు",
+    "eroju": "ఈరోజు",
+    "repu": "రేపు",
+    "ninna": "నిన్న",
+    "samayam": "సమయం",
+    "konchem": "కొంచెం",
+    "ivvandi": "ఇవ్వండి",
+    "cheppu": "చెప్పు",
+    "cheppandi": "చెప్పండి",
+    "cheyi": "చేయి",
+    "cheyandi": "చేయండి",
+    "chestanu": "చేస్తాను",
+    "chestunnanu": "చేస్తున్నాను",
+    "chesanu": "చేశాను",
+    "chesaru": "చేశారు",
+    "cheyadaniki": "చేయడానికి",
+    "undi": "ఉంది",
+    "unnayi": "ఉన్నాయి",
+    "unnaru": "ఉన్నారు",
+    "unnanu": "ఉన్నాను",
+    "kavali": "కావాలి",
+    "vaddu": "వద్దు",
+    "avunu": "అవును",
+    "kadu": "కాదు",
+    "chudu": "చూడు",
+    "chudandi": "చూడండి",
+    "chupistunnanu": "చూపిస్తున్నాను",
+    "vinandi": "వినండి",
+    "namaskaram": "నమస్కారం",
+    "dhanyavadalu": "ధన్యవాదాలు",
+    "bagundi": "బాగుంది",
+    "bagunnanu": "బాగున్నాను",
+    "sare": "సరే",
+    "ni": "ని",
+    "nu": "ను",
+    "lo": "లో",
+    "ki": "కి",
+    "kani": "కానీ",
+    "mariyu": "మరియు",
+    "konni": "కొన్ని",
+    "vachayi": "వచ్చాయి",
+    "tarvata": "తర్వాత",
+    "aapesanu": "ఆపేశాను",
+    "aagipoindi": "ఆగిపోయింది",
+    "madhyalo": "మధ్యలో",
+    "jarigindi": "జరిగింది",
+    "jaragaledu": "జరగలేదు",
+    "raledu": "రాలేదు",
+    "avvaledu": "అవ్వలేదు",
+    "penchanu": "పెంచాను",
+    "tagginchanu": "తగ్గించాను",
+    "anni": "అన్ని",
+    "inka": "ఇంకా",
+    "varaku": "వరకు",
+}
 
 
 def detect_lang_from_text(text: str) -> str:
@@ -189,29 +271,99 @@ def edge_voice_for_text(
     fallback_voice: str | None = None,
     language: str | None = None,
 ) -> str:
-    """Pick an edge-tts female voice matching the reply script and detected utterance language."""
-    # If explicit language is provided, check if it maps cleanly
+    """Pick an edge-tts female voice matching the reply script, Roman Telugu, or utterance language."""
     if language:
         norm_lang = language.strip().lower()
         if norm_lang in ("te", "te-in"):
             return EDGE_VOICE_BY_LANG["te"]
         if norm_lang in ("mixed", "te-en"):
-            # ShrutiNeural handles mixed Telugu + English loanwords naturally
             return EDGE_VOICE_BY_LANG["te"]
         if norm_lang in ("en", "en-in"):
-            # Only use English voice if reply doesn't have native Telugu script
-            if len(_TELUGU.findall(text or "")) == 0:
-                return EDGE_VOICE_BY_LANG["en"]
-            return EDGE_VOICE_BY_LANG["te"]
+            cls_lang, _ = classify_transcript_language(text)
+            if len(_TELUGU.findall(text or "")) > 0 or cls_lang in ("te", "mixed"):
+                return EDGE_VOICE_BY_LANG["te"]
+            return EDGE_VOICE_BY_LANG["en"]
         if norm_lang in EDGE_VOICE_BY_LANG:
             return EDGE_VOICE_BY_LANG[norm_lang]
 
-    lang = detect_lang_from_text(text)
-    if lang in EDGE_VOICE_BY_LANG:
-        return EDGE_VOICE_BY_LANG[lang]
-    if fallback_voice and fallback_voice.strip():
+    script_lang = detect_lang_from_text(text)
+    if script_lang != "en" and script_lang in EDGE_VOICE_BY_LANG:
+        return EDGE_VOICE_BY_LANG[script_lang]
+
+    # Detect Roman Telugu or code-switched Telugu+English for voice selection
+    cls_lang, _ = classify_transcript_language(text)
+    if cls_lang in ("te", "mixed"):
+        return EDGE_VOICE_BY_LANG["te"]
+
+    if fallback_voice and fallback_voice.strip() and script_lang != "en":
         return fallback_voice.strip()
-    return EDGE_VOICE_BY_LANG.get("en", "en-IN-NeerjaNeural")
+    return EDGE_VOICE_BY_LANG.get("en", "en-US-AvaMultilingualNeural")
+
+
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)]+)\)")
+_BARE_URL_RE = re.compile(r"https?://(?:www\.)?([A-Za-z0-9.-]+)(?:/[^\s,)\]]*)?")
+_MD_CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```")
+_EMOJI_SYMBOL_RE = re.compile(
+    r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u2022]+",
+)
+
+
+def clean_text_for_clear_speech(text: str) -> str:
+    """Normalize assistant replies so TTS speaks cleanly without reading markdown, URLs, or symbols."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+    cleaned = _MD_CODE_BLOCK_RE.sub(" code snippet ", cleaned)
+    cleaned = _MD_LINK_RE.sub(r"\1", cleaned)
+    cleaned = _BARE_URL_RE.sub(r"\1", cleaned)
+    cleaned = _EMOJI_SYMBOL_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
+    cleaned = re.sub(r"\*\*([^*]+)\*\*", r"\1", cleaned)
+    cleaned = re.sub(r"__([^_]+)__", r"\1", cleaned)
+    cleaned = re.sub(r"(?m)^\s{0,3}#{1,6}\s+", "", cleaned)
+    cleaned = re.sub(r"(?m)^\s*[-*+]\s+", "", cleaned)
+    cleaned = cleaned.replace("|", ", ").replace("*", "")
+    cleaned = re.sub(r"\s*\n+\s*", ". ", cleaned)
+    cleaned = re.sub(r"\.\s*\.", ".", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    return cleaned.strip()
+
+
+def roman_telugu_to_tts_script(text: str) -> str:
+    """Convert recognized Roman Telugu words to Telugu script internally for clearer TTS pronunciation.
+
+    English words, numbers, and technical terms remain in English letters for mixed speech.
+    Does not mutate caller display strings.
+    """
+    if not text:
+        return ""
+
+    def _replace_word(match: re.Match[str]) -> str:
+        word = match.group(0)
+        return _ROMAN_TELUGU_TTS_PRONUNCIATION.get(word.lower(), word)
+
+    return re.sub(r"[A-Za-z]+", _replace_word, text)
+
+
+def prepare_text_for_tts(
+    text: str,
+    *,
+    fallback_voice: str | None = None,
+    language: str | None = None,
+) -> tuple[str, str]:
+    """Return ``(tts_input_text, edge_voice)`` while preserving caller display text unchanged."""
+    cleaned = clean_text_for_clear_speech(text)
+    voice = edge_voice_for_text(cleaned, fallback_voice=fallback_voice, language=language)
+    if not cleaned:
+        return "", voice
+
+    if voice == EDGE_VOICE_BY_LANG["te"]:
+        # Convert recognized Roman Telugu tokens internally for natural pronunciation by te-IN-ShrutiNeural
+        cls_lang, _ = classify_transcript_language(cleaned)
+        if cls_lang in ("te", "mixed") or (language and language.strip().lower() in ("te", "te-in", "mixed", "te-en")):
+            return roman_telugu_to_tts_script(cleaned), voice
+
+    return cleaned, voice
 
 
 detect_language_code = detect_lang_from_text

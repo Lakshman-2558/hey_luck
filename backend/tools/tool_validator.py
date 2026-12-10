@@ -99,14 +99,28 @@ class ToolValidator:
     def validate_path_in_workspace(self, path_str: str) -> tuple[bool, Path | None, str | None]:
         """Validates that a file/dir path resides strictly within the safe workspace directory."""
         try:
-            raw_path = Path(path_str)
-            if raw_path.is_absolute():
-                resolved = raw_path.resolve()
-            else:
-                resolved = (self.workspace_dir / raw_path).resolve()
+            raw_str = str(path_str or "").strip()
+            if not raw_str or "\x00" in raw_str:
+                return False, None, "Invalid empty or null-byte path."
 
-            # Check directory traversal / sandbox breakout
-            if not str(resolved).startswith(str(self.workspace_dir)):
+            raw_path = Path(raw_str)
+            ws_root = self.workspace_dir.resolve()
+            candidate = raw_path if raw_path.is_absolute() else (ws_root / raw_path)
+
+            # Reject symlinks / reparse escapes before and after resolution
+            if candidate.is_symlink() or os.path.islink(candidate):
+                return (
+                    False,
+                    None,
+                    f"Access denied. Symbolic link '{path_str}' is not permitted inside workspace.",
+                )
+
+            resolved = candidate.resolve()
+
+            # Check directory traversal / sandbox breakout cleanly using relative_to (no prefix collision)
+            try:
+                resolved.relative_to(ws_root)
+            except ValueError:
                 return (
                     False,
                     None,

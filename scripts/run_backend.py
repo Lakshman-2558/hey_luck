@@ -14,19 +14,16 @@ if str(ROOT) not in sys.path:
 import uvicorn
 
 from backend.core.config import get_settings
-from backend.core.network import ensure_ssl_certificates, format_startup_banner
+from backend.core.network import ensure_ssl_certificates, format_startup_banner, validate_ssl_certificate_pair
+from backend.security import get_token_manager
 
 
-def main() -> None:
-    # Ensure UTF-8 output on Windows terminals
-    if hasattr(sys.stdout, "reconfigure"):
-        try:
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
+class StartupConfigurationError(RuntimeError):
+    """Raised when explicit backend startup requirements (such as SSL/TLS) cannot be met."""
 
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     settings = get_settings()
-
     parser = argparse.ArgumentParser(description="Run the Hey Luck FastAPI Backend")
     parser.add_argument(
         "--host",
@@ -43,41 +40,87 @@ def main() -> None:
     parser.add_argument(
         "--ssl",
         action="store_true",
-        default=getattr(settings, "hey_luck_ssl", False),
-        help="Enable HTTPS with auto-generated self-signed SSL cert (unlocks live camera & mic in mobile Chrome)",
+        default=bool(getattr(settings, "hey_luck_ssl", False)),
+        help="Enable HTTPS with SSL/TLS certificates (unlocks live camera & mic in mobile Chrome)",
     )
-    args = parser.parse_args()
+    return parser.parse_args(argv)
 
-    host = args.host
-    port = args.port
-    is_ssl = args.ssl
 
-    ssl_certfile = None
-    ssl_keyfile = None
-
-    if is_ssl:
-        try:
-            ssl_certfile, ssl_keyfile = ensure_ssl_certificates()
-        except Exception as exc:
-            print(f"[!] Warning: Failed to generate SSL certificates ({exc}). Falling back to HTTP.")
-            is_ssl = False
-
-    # Print Wi-Fi connection info and terminal QR code
-    try:
-        print(format_startup_banner(host, port, is_ssl=is_ssl))
-    except Exception as exc:
-        proto = "https" if is_ssl else "http"
-        print(f"Hey Luck Mobile URL: {proto}://{host}:{port}/mobile")
-
-    uvicorn_kwargs = {
+def build_uvicorn_kwargs(
+    *,
+    host: str,
+    port: int,
+    is_ssl: bool,
+    certfile: str | None = None,
+    keyfile: str | None = None,
+) -> dict[str, object]:
+    """Resolve Uvicorn startup arguments strictly without downgrading HTTPS to HTTP on failure."""
+    uvicorn_kwargs: dict[str, object] = {
         "app": "backend.main:app",
         "host": host,
         "port": port,
         "reload": False,
     }
-    if is_ssl and ssl_certfile and ssl_keyfile:
-        uvicorn_kwargs["ssl_certfile"] = ssl_certfile
-        uvicorn_kwargs["ssl_keyfile"] = ssl_keyfile
+    if not is_ssl:
+        return uvicorn_kwargs
+
+    try:
+        if certfile or keyfile:
+            if not (certfile and keyfile):
+                raise ValueError("Both ssl_certfile and ssl_keyfile must be provided when configuring custom SSL.")
+            validated_cert, validated_key = validate_ssl_certificate_pair(certfile, keyfile)
+        else:
+            validated_cert, validated_key = ensure_ssl_certificates()
+    except Exception as exc:
+        raise StartupConfigurationError(
+            f"HTTPS startup failed: unable to load or generate valid SSL certificates ({exc}). Refusing insecure HTTP fallback."
+        ) from exc
+
+    uvicorn_kwargs["ssl_certfile"] = validated_cert
+    uvicorn_kwargs["ssl_keyfile"] = validated_key
+    return uvicorn_kwargs
+
+
+def main(argv: list[str] | None = None) -> None:
+    # Ensure UTF-8 output on Windows terminals
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+    settings = get_settings()
+    args = parse_args(argv)
+
+    host = args.host
+    port = args.port
+    is_ssl = bool(args.ssl)
+
+    try:
+        uvicorn_kwargs = build_uvicorn_kwargs(
+            host=host,
+            port=port,
+            is_ssl=is_ssl,
+            certfile=(getattr(settings, "ssl_certfile", "") or "").strip() or None,
+            keyfile=(getattr(settings, "ssl_keyfile", "") or "").strip() or None,
+        )
+    except StartupConfigurationError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    # Generate one-time short-lived pairing code for mobile QR onboarding
+    pairing_code: str | None = None
+    try:
+        pairing_code, _ = get_token_manager().create_pairing_code()
+    except Exception:
+        pairing_code = None
+
+    # Print Wi-Fi connection info and terminal QR code
+    try:
+        print(format_startup_banner(host, port, is_ssl=is_ssl, pairing_code=pairing_code))
+    except Exception:
+        proto = "https" if is_ssl else "http"
+        print(f"Hey Luck Mobile URL: {proto}://{host}:{port}/mobile")
 
     uvicorn.run(**uvicorn_kwargs)
 

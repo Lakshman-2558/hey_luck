@@ -58,12 +58,32 @@ class Replanner:
                 reason=f"Maximum replan attempts limit ({self.max_replan_attempts}) reached.",
             )
 
-        # 2. Prevent Auto-Replanning on Permission Rejection
-        if failed_step.error_message and ("Permission" in failed_step.error_message or "Confirmation" in failed_step.error_message):
+        # 2. Prevent Auto-Replanning on Permission Rejections or Genuine Security/Captcha Blockers
+        if failed_step.error_message and any(
+            blocker in failed_step.error_message
+            for blocker in ("Permission", "Confirmation", "CAPTCHA", "BLACKOUT", "security gate", "pre-existing")
+        ):
             return ReplanResult(
                 should_replan=False,
-                reason="Automatic replanning is blocked for permission or user-confirmation rejections.",
+                reason="Automatic replanning is blocked for permission or user-confirmation rejections (or security gate blocks).",
             )
+
+        browser_context = ""
+        try:
+            from backend.browser.session_manager import get_browser_session_manager
+
+            sid = ExecutionContext.get_current_session_id() or "default"
+            owner = str(ctx.get_metadata("owner_id") or "local")
+            b_mgr = get_browser_session_manager()
+            b_state = b_mgr.get_state(session_id=sid, owner_id=owner)
+            if b_state is not None and b_state.has_blocker:
+                return ReplanResult(
+                    should_replan=False,
+                    reason=f"Automatic replanning halted by browser security gate: {b_state.blocker_reason}",
+                )
+            browser_context = b_mgr.format_context_brief(session_id=sid, owner_id=owner)
+        except Exception:
+            pass
 
         # 3. Check for Destructive Action Failure
         is_destructive = ctx.is_destructive_action(failed_step.tool_name, failed_step.arguments)
@@ -83,7 +103,8 @@ class Replanner:
 
         recovery_description = (
             f"{goal.description}{completed_summary} (Note: Previous attempt using '{failed_step.tool_name}' failed "
-            f"or was unverified: '{failed_step.error_message}'. Avoid repeating this failure.{destructive_warning})"
+            f"or was unverified: '{failed_step.error_message}'. Use an alternative selector/container/inspection step; "
+            f"avoid repeating this failure.{destructive_warning})"
         )
 
         recovery_goal = Goal(
@@ -97,9 +118,15 @@ class Replanner:
         )
 
         try:
-            new_plan = self._planner.create_plan(recovery_goal)
+            if browser_context:
+                try:
+                    new_plan = self._planner.create_plan(recovery_goal, context_brief=browser_context)
+                except TypeError:
+                    new_plan = self._planner.create_plan(recovery_goal)
+            else:
+                new_plan = self._planner.create_plan(recovery_goal)
 
-            # 5. Filter out steps from new_plan that match already completed steps (preserve completed work)
+            # 5. Filter out already completed steps and prune dangling dependency IDs cleanly
             filtered_steps: list[PlanStep] = []
             for step in new_plan.steps:
                 already_done = any(
@@ -108,6 +135,11 @@ class Replanner:
                 )
                 if not already_done:
                     filtered_steps.append(step)
+
+            surviving_ids = {s.id for s in filtered_steps}
+            for step in filtered_steps:
+                if step.dependencies:
+                    step.dependencies = [dep for dep in step.dependencies if dep in surviving_ids]
 
             new_plan.steps = filtered_steps
 

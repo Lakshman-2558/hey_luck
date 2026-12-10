@@ -17,6 +17,7 @@ import speech_recognition as sr
 from backend.core.logging import get_logger
 from backend.security.manager import get_security_manager
 from backend.security.types import PrivacyBlackoutError, PrivacyMode
+from backend.voice.audio_lifecycle import get_audio_lifecycle_manager
 
 logger = get_logger(__name__)
 
@@ -35,6 +36,9 @@ class AudioInput:
         self._lock = threading.Lock()
         self._worker_thread: threading.Thread | None = None
         self._microphone: sr.Microphone | None = None
+        self._lifecycle = get_audio_lifecycle_manager()
+        self._consumer_id = f"audio_input_{id(self)}"
+        self._lifecycle.register_consumer(self._consumer_id)
 
         # Subscribe to central privacy mode changes
         try:
@@ -96,18 +100,30 @@ class AudioInput:
         """Stop background microphone capture thread safely and clear pending frames."""
         self._ready_event.clear()
         self._cancel_event.set()
+        worker: threading.Thread | None = None
         with self._lock:
-            if not self._is_listening:
+            worker = self._worker_thread
+            if not self._is_listening and worker is None:
                 return
             self._is_listening = False
             logger.info("AudioInput capture thread stopping...")
             logger.info("[MIC] device_open=False thread_alive=stopping")
 
+        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(timeout=1.5)
         self.clear_queue()
         try:
             get_security_manager().voice_privacy.set_microphone_active(False)
         except Exception:
             pass
+
+    def close(self) -> None:
+        """Release all audio lifecycle resources owned by this AudioInput instance."""
+        self.stop_listening()
+        mic = self._microphone
+        self._microphone = None
+        self._lifecycle.release_microphone(mic)
+        self._lifecycle.unregister_consumer(self._consumer_id)
 
     def wait_ready(self, timeout: float = 0.5) -> bool:
         """Wait until the microphone device stream is successfully opened and capturing."""
@@ -142,8 +158,9 @@ class AudioInput:
                 break
 
             try:
-                mic = sr.Microphone(sample_rate=self._sample_rate)
-                with mic as source:
+                mic = self._lifecycle.create_microphone(sample_rate=self._sample_rate)
+                self._microphone = mic
+                with self._lifecycle.open_microphone(mic) as source:
                     logger.info("AudioInput: Microphone stream opened for full-duplex capture.")
                     logger.info("[MIC] device_open=True (sample_rate=%d)", self._sample_rate)
                     with self._lock:

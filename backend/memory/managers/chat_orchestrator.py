@@ -10,9 +10,18 @@ Manages the complete pipeline flow of a user message:
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from datetime import datetime, timezone
 from functools import lru_cache
-from typing import Any
+import json
+from pathlib import Path
+import time
+from typing import Any, Literal
 
+from pydantic import BaseModel, Field
+
+from backend.agent.task_state import TaskExecutionRecord, TaskState, TaskStateManager, get_task_state_manager
+from backend.core.language_policy import build_turn_language_directive, format_policy_message
 from backend.core.logging import get_logger
 from backend.memory.context.context_manager import ContextManager
 from backend.memory.extraction.classifier import MemoryClassifier
@@ -23,14 +32,39 @@ from backend.memory.models.schemas import (
 )
 from backend.memory.ranking.conflict_resolver import MemoryConflictResolver
 from backend.memory.short_term.session_manager import SessionManager
+from backend.memory.storage.session_repository import SessionRepository
 from backend.memory.storage.storage import MemoryRepository
 from backend.ai import AIProvider, AIProviderError, get_ai_manager
 from backend.memory.retrieval.retriever import MemoryRetrievalService
+from backend.security.token_auth import resolve_auth_device_id, resolve_session_owner
+from backend.tools.execution_context import ExecutionContext
 from backend.tools.tool_executor import ToolExecutor
 from backend.tools.tool_registry import ToolRegistry
 from backend.tools.tools import register_default_tools
 
 logger = get_logger(__name__)
+
+
+class TurnEvaluation(BaseModel):
+    """Structured classification of an assistant turn without tool calls."""
+
+    turn_status: Literal["FINAL_ANSWER", "NEEDS_CONTINUATION", "NEEDS_USER_INPUT"] = Field(
+        default="FINAL_ANSWER",
+        description=(
+            "FINAL_ANSWER if the response directly answers or completes the request; "
+            "NEEDS_CONTINUATION if it only acknowledges/promises work to do next; "
+            "NEEDS_USER_INPUT if it asks the user a clarifying question."
+        ),
+    )
+    acknowledgment_text: str = Field(
+        default="",
+        description="Optional short acknowledgment or progress message to surface before continuing.",
+    )
+    clarification_question: str = Field(
+        default="",
+        description="Clarifying question when turn_status is NEEDS_USER_INPUT.",
+    )
+    reason: str = Field(default="", description="Brief rationale for classification.")
 
 
 class ChatOrchestrator:
@@ -50,6 +84,7 @@ class ChatOrchestrator:
         memory_retriever: MemoryRetrievalService | None = None,
         rag_service: Any | None = None,
         kg_service: Any | None = None,
+        task_state_manager: TaskStateManager | None = None,
     ) -> None:
         self._memories = memory_repository or MemoryRepository()
         self._profiles = ProfileRepository(db_path=getattr(self._memories, "_db_path", None))
@@ -61,7 +96,25 @@ class ChatOrchestrator:
             rag_service=rag_service,
             kg_service=kg_service,
         )
-        self._session_mgr = session_manager or SessionManager()
+        raw_db_path = getattr(self._memories, "_db_path", None)
+        mem_db_path = raw_db_path if isinstance(raw_db_path, (Path, str)) else None
+        if session_manager is not None:
+            cand_repo = getattr(session_manager, "repository", None)
+            self._session_repo: SessionRepository | None = cand_repo if isinstance(cand_repo, SessionRepository) else None
+            self._session_mgr = session_manager
+        else:
+            cand_task_repo = (
+                getattr(task_state_manager, "repository", None)
+                if task_state_manager is not None
+                else None
+            )
+            self._session_repo = (
+                cand_task_repo
+                if isinstance(cand_task_repo, SessionRepository)
+                else SessionRepository(db_path=mem_db_path)
+            )
+            self._session_mgr = SessionManager(session_repository=self._session_repo)
+
         self._conflict_resolver = conflict_resolver or MemoryConflictResolver()
         self._rag_service = rag_service
         self._kg_service = kg_service
@@ -72,10 +125,16 @@ class ChatOrchestrator:
         from backend.agent.agent_orchestrator import AgentOrchestrator
         self._agent_orchestrator = agent_orchestrator or AgentOrchestrator(
             ai_provider=self._provider,
-            executor=None,
+            tool_registry=self._tool_registry,
+            tool_executor=self._tool_executor,
         )
         self._last_tools_executed: list[str] = []
-        self._pending_confirmation: dict[str, Any] | None = None
+        self._tools_by_session: dict[str, list[str]] = {}
+        self._last_session_id: str = "default"
+        self._fallback_pending_confirmations: dict[str, dict[str, Any]] = {}
+        self._task_mgr: TaskStateManager = task_state_manager or TaskStateManager(
+            session_repository=self._session_repo,
+        )
 
         # Fast-Path Router for deterministic commands (< 1ms)
         from backend.voice.fast_path import FastPathRouter
@@ -125,7 +184,21 @@ class ChatOrchestrator:
     @property
     def last_tools_executed(self) -> list[str]:
         """Return tools executed in the most recent turn."""
-        return list(self._last_tools_executed)
+        return list(self._tools_by_session.get(self._last_session_id, self._last_tools_executed))
+
+    def get_last_tools_executed(self, session_id: str | None = None) -> list[str]:
+        """Return tools executed in the most recent turn for ``session_id``."""
+        sid = (session_id or "").strip() or self._last_session_id
+        return list(self._tools_by_session.get(sid, []))
+
+    def _set_tools_executed(self, session_id: str, tools: list[str]) -> None:
+        self._last_tools_executed = list(tools)
+        self._tools_by_session[session_id] = list(tools)
+
+    @property
+    def session_repository(self) -> SessionRepository | None:
+        """Return the underlying SessionRepository when persistent sessions are active."""
+        return self._session_repo
 
     @property
     def session_manager(self) -> SessionManager:
@@ -147,10 +220,142 @@ class ChatOrchestrator:
         """Return the orchestrator's AgentOrchestrator instance."""
         return self._agent_orchestrator
 
+    def _get_pending_confirmation(self, session_id: str, owner_id: str | None = None) -> dict[str, Any] | None:
+        if hasattr(self._session_mgr, "get_pending_confirmation"):
+            try:
+                res = self._session_mgr.get_pending_confirmation(session_id, owner_id=owner_id)
+                if isinstance(res, dict) or res is None:
+                    return res
+            except PermissionError:
+                raise
+            except Exception:
+                pass
+        return self._fallback_pending_confirmations.get(session_id)
+
+    def _set_pending_confirmation(
+        self,
+        session_id: str,
+        value: dict[str, Any] | None,
+        owner_id: str = "local",
+    ) -> None:
+        if hasattr(self._session_mgr, "set_pending_confirmation"):
+            try:
+                self._session_mgr.set_pending_confirmation(session_id, value, owner_id=owner_id)
+                return
+            except Exception:
+                pass
+        if value is None:
+            self._fallback_pending_confirmations.pop(session_id, None)
+        else:
+            self._fallback_pending_confirmations[session_id] = dict(value)
+
     @property
     def pending_confirmation(self) -> dict[str, Any] | None:
         """Return currently pending tool confirmation if any."""
-        return self._pending_confirmation
+        return self._get_pending_confirmation(self._last_session_id)
+
+    @pending_confirmation.setter
+    def pending_confirmation(self, value: dict[str, Any] | None) -> None:
+        sid = str(value.get("session_id") or self._last_session_id) if isinstance(value, dict) else self._last_session_id
+        self._set_pending_confirmation(sid, value)
+
+    @property
+    def _pending_confirmation(self) -> dict[str, Any] | None:
+        return self.pending_confirmation
+
+    @_pending_confirmation.setter
+    def _pending_confirmation(self, value: dict[str, Any] | None) -> None:
+        self.pending_confirmation = value
+
+    def _resolve_session_and_owner(
+        self,
+        session_id: str | None,
+        auth_context: Any | None,
+    ) -> tuple[str, str]:
+        owner_id = resolve_session_owner(auth_context)
+        device_id = resolve_auth_device_id(auth_context)
+        clean_sid = (session_id or "").strip()
+        sid = clean_sid if clean_sid else ("default" if owner_id == "local" else f"default:{owner_id}")
+        if hasattr(self._session_mgr, "ensure_session"):
+            try:
+                try:
+                    self._session_mgr.ensure_session(sid, owner_id=owner_id, device_id=device_id)
+                except TypeError:
+                    self._session_mgr.ensure_session(sid, owner_id=owner_id)
+            except PermissionError:
+                raise
+            except Exception as exc:
+                logger.debug("SessionManager ensure_session skipped cleanly: %s", exc)
+        exec_ctx = ExecutionContext.for_session(sid)
+        exec_ctx.set_metadata("owner_id", owner_id)
+        if not exec_ctx.is_hydrated and hasattr(self._session_mgr, "get_context_snapshot"):
+            try:
+                snap = self._session_mgr.get_context_snapshot(sid, owner_id=owner_id)
+                if isinstance(snap, dict) and snap:
+                    exec_ctx.load_persistent_dict(snap)
+                else:
+                    exec_ctx.mark_hydrated()
+            except PermissionError:
+                raise
+            except Exception:
+                exec_ctx.mark_hydrated()
+        self._last_session_id = sid
+        return sid, owner_id
+
+    def _persist_session_context(self, sid: str, owner_id: str) -> None:
+        if hasattr(self._session_mgr, "save_context_snapshot"):
+            try:
+                snap = ExecutionContext.for_session(sid).to_persistent_dict()
+                self._session_mgr.save_context_snapshot(sid, snap, owner_id=owner_id)
+            except Exception as exc:
+                logger.debug("Skipping context snapshot persistence: %s", exc)
+
+    def _record_user_turn(
+        self,
+        sid: str,
+        cleaned: str,
+        *,
+        owner_id: str,
+        client_message_id: str | None = None,
+    ) -> None:
+        try:
+            self._session_mgr.add_message(
+                "user",
+                cleaned,
+                session_id=sid,
+                owner_id=owner_id,
+                client_message_id=client_message_id,
+            )
+        except TypeError:
+            self._session_mgr.add_message("user", cleaned, session_id=sid)
+
+    def _record_assistant_turn(
+        self,
+        sid: str,
+        content: str,
+        *,
+        owner_id: str,
+        client_message_id: str | None = None,
+        tools_used: list[str] | None = None,
+        clarification_pending: bool = False,
+    ) -> None:
+        meta: dict[str, Any] | None = None
+        if client_message_id:
+            meta = {
+                "reply_to_client_message_id": client_message_id,
+                "tools_used": list(tools_used or []),
+                "clarification_pending": clarification_pending,
+            }
+        try:
+            self._session_mgr.add_message(
+                "assistant",
+                content,
+                session_id=sid,
+                owner_id=owner_id,
+                metadata=meta,
+            )
+        except TypeError:
+            self._session_mgr.add_message("assistant", content, session_id=sid)
 
     def handle(
         self,
@@ -162,9 +367,10 @@ class ChatOrchestrator:
         language: str | None = None,
         on_acknowledgment: Any | None = None,
         fast_path: bool = False,
+        auth_context: Any | None = None,
+        client_message_id: str | None = None,
     ) -> str:
-        """Process turn: classify facts, resolve conflicts, record RAM session, retrieve context, execute tools, call Gemini."""
-        import concurrent.futures
+        """Process turn: classify facts, resolve conflicts, persist session, retrieve context, execute tools."""
         cleaned = (message or "").strip()
         if not cleaned:
             raise AIProviderError("Message cannot be empty.")
@@ -177,81 +383,98 @@ class ChatOrchestrator:
             logger.warning("[ORCH] Turn rejected: Central Security is in BLACKOUT mode.")
             raise PrivacyBlackoutError("Cloud AI queries are blocked in BLACKOUT mode.")
 
-        # Central Sanitization
-        try:
-            cleaned = sec_mgr.sanitizer.sanitize(cleaned)
-        except Exception:
-            pass
+        # Strict Central Sanitization (never silently swallow failures)
+        cleaned = self._sanitize_text_safely(cleaned, sec_mgr=sec_mgr)
 
-        # --- Handle Pending Tool Confirmation (Rule: One approval executes exactly once) ---
-        if self._pending_confirmation:
-            pending = self._pending_confirmation
-            lower_msg = cleaned.lower().strip(" .!?,:;")
+        sid, owner_id = self._resolve_session_and_owner(session_id, auth_context)
+        lock = self._session_mgr.get_session_lock(sid) if hasattr(self._session_mgr, "get_session_lock") else nullcontext()
 
-            affirmative_tokens = (
-                "yes", "yeah", "yep", "sure", "proceed", "continue", "ok", "okay",
-                "confirm", "do it", "go ahead", "start", "allow",
-                "అవును", "సరే", "చెయ్యి", "ముందుకు సాగండి", "హా",
-                "हाँ", "हां", "ठीक है", "शुरू करो", "आगे बढ़ो", "करो"
-            )
-            negative_tokens = (
-                "no", "nope", "cancel", "stop", "dont", "don't", "deny",
-                "వద్దు", "ఆపు", "రద్దు",
-                "नहीं", "रोको", "रद्द करो", "मत करो"
-            )
-
-            is_affirmative = any(tok == lower_msg or lower_msg.startswith(tok + " ") or f" {tok} " in f" {lower_msg} " for tok in affirmative_tokens)
-            is_negative = any(tok == lower_msg or lower_msg.startswith(tok + " ") or f" {tok} " in f" {lower_msg} " for tok in negative_tokens)
-
-            if is_affirmative:
-                self._pending_confirmation = None
-                tool_name = pending["tool_name"]
-                args = pending.get("arguments", {})
-
-                if tool_name == "start_camera":
-                    try:
-                        from backend.tools.tools.camera_tools import get_camera_service
-                        get_camera_service().request_permission(granted_by="user_confirmation")
-                    except Exception:
-                        pass
-
-                from backend.tools.tool_schema import ToolRequest
-                tool_req = ToolRequest(tool_name=tool_name, arguments=args)
-                tool_res = self._tool_executor.execute(tool_req, confirmed=True)
-
-                self._session_mgr.add_message("user", cleaned, session_id=session_id)
-                self._last_tools_executed = [tool_name]
-
-                if tool_res.success:
-                    if tool_name == "start_camera":
-                        reply = "Camera started successfully and is now ACTIVE."
-                    else:
-                        reply = f"Action '{tool_name}' confirmed and completed successfully."
-                else:
-                    reply = f"Action '{tool_name}' failed: {tool_res.error}"
-
-                self._session_mgr.add_message("assistant", reply, session_id=session_id)
+        with lock:
+            with ExecutionContext.bind_session(sid):
+                reply = self._handle_locked(
+                    cleaned=cleaned,
+                    history=history,
+                    session_id=sid,
+                    owner_id=owner_id,
+                    confirmed=confirmed,
+                    language=language,
+                    on_acknowledgment=on_acknowledgment,
+                    fast_path=fast_path,
+                    auth_context=auth_context,
+                    client_message_id=client_message_id,
+                    sec_mgr=sec_mgr,
+                )
+                self._persist_session_context(sid, owner_id)
                 return reply
 
-            elif is_negative:
-                self._pending_confirmation = None
-                tool_name = pending["tool_name"]
-                reply = f"Action '{tool_name}' was cancelled."
-                self._session_mgr.add_message("user", cleaned, session_id=session_id)
-                self._session_mgr.add_message("assistant", reply, session_id=session_id)
-                return reply
-            else:
-                self._pending_confirmation = None
+    def _handle_locked(
+        self,
+        *,
+        cleaned: str,
+        history: list[dict[str, str]] | None,
+        session_id: str,
+        owner_id: str,
+        confirmed: bool,
+        language: str | None,
+        on_acknowledgment: Any | None,
+        fast_path: bool,
+        auth_context: Any | None,
+        client_message_id: str | None,
+        sec_mgr: Any,
+    ) -> str:
+        import concurrent.futures
+
+        if client_message_id and hasattr(self._session_mgr, "check_duplicate_reply"):
+            duplicate = self._session_mgr.check_duplicate_reply(session_id, client_message_id)
+            if duplicate is not None:
+                self._set_tools_executed(session_id, list(duplicate.get("tools_used") or []))
+                return str(duplicate["reply"])
+
+        self._set_tools_executed(session_id, [])
+
+        # --- Handle Pending Tool Confirmation (Rule: Bound to goal_id, target_item, TTL; never execute stale actions) ---
+        pending_reply, pending_handled = self._resolve_pending_confirmation_turn(
+            session_id=session_id,
+            owner_id=owner_id,
+            cleaned=cleaned,
+            auth_context=auth_context,
+            client_message_id=client_message_id,
+        )
+        if pending_handled:
+            return str(pending_reply or "")
+
+        # --- Check Waiting Clarification Task (superseding goal cancels stale task cleanly) ---
+        resumed_task, effective_request, wait_reply = self._resolve_waiting_clarification_turn(
+            session_id=session_id,
+            owner_id=owner_id,
+            cleaned=cleaned,
+            language=language,
+            client_message_id=client_message_id,
+        )
+        if wait_reply is not None:
+            return wait_reply
 
         # --- 1. Deterministic Fast Path (< 1ms execution) ---
-        if fast_path:
-            fast_res = self._fast_path.evaluate(cleaned, language=language)
+        if fast_path and resumed_task is None:
+            fast_res = self._fast_path.evaluate(cleaned, language=language, auth_context=auth_context)
             if fast_res.matched:
                 logger.info("[ORCH] Turn served via Fast Path: tool=%s", fast_res.tool_name)
-                self._last_tools_executed = [fast_res.tool_name] if fast_res.tool_name else []
-                self._session_mgr.add_message("user", cleaned, session_id=session_id)
-                self._session_mgr.add_message("assistant", fast_res.spoken_reply, session_id=session_id)
+                tools_used = [fast_res.tool_name] if fast_res.tool_name else []
+                self._set_tools_executed(session_id, tools_used)
+                self._record_user_turn(session_id, cleaned, owner_id=owner_id, client_message_id=client_message_id)
+                self._record_assistant_turn(
+                    session_id,
+                    fast_res.spoken_reply,
+                    owner_id=owner_id,
+                    client_message_id=client_message_id,
+                    tools_used=tools_used,
+                )
+                task_rec = self._task_mgr.start_task(session_id, cleaned, owner_id=owner_id)
+                self._task_mgr.mark_completed(task_rec.task_id, result=fast_res.spoken_reply)
                 return fast_res.spoken_reply
+
+        task_rec = resumed_task or self._task_mgr.start_task(session_id, cleaned, owner_id=owner_id)
+        self._task_mgr.mark_running(task_rec.task_id)
 
         # --- 2. Memory classification & conflict resolution (Dispatched to background) ---
         mem_fut = self._async_process_memory(cleaned)
@@ -262,7 +485,7 @@ class ChatOrchestrator:
             except concurrent.futures.TimeoutError:
                 pass
 
-        # --- 3. Record User Turn in SessionManager (RAM) ---
+        # --- 3. Record User Turn in SessionManager ---
         try:
             if history and not self._session_mgr.get_history(session_id):
                 for turn in history:
@@ -271,7 +494,7 @@ class ChatOrchestrator:
                     if c:
                         self._session_mgr.add_message(r, c, session_id=session_id)
 
-            self._session_mgr.add_message("user", cleaned, session_id=session_id)
+            self._record_user_turn(session_id, cleaned, owner_id=owner_id, client_message_id=client_message_id)
         except Exception as exc:
             logger.exception("SessionManager failed to add user message: %s", exc)
 
@@ -311,23 +534,8 @@ class ChatOrchestrator:
             logger.warning("Knowledge Graph context retrieval failed: %s", exc)
 
         # Attach per-utterance language guidance
-        if language:
-            lang_norm = language.strip().lower()
-            if lang_norm in ("en", "en-in"):
-                memory_brief += (
-                    "\n\nCURRENT UTTERANCE LANGUAGE: The user spoke English. "
-                    "You MUST reply in clear English. Do NOT use Telugu."
-                )
-            elif lang_norm in ("te", "te-in"):
-                memory_brief += (
-                    "\n\nCURRENT UTTERANCE LANGUAGE: The user spoke Telugu. "
-                    "You MUST reply in natural Telugu script (తెలుగు లిపి). Do NOT translate unless asked."
-                )
-            elif lang_norm in ("mixed", "te-en"):
-                memory_brief += (
-                    "\n\nCURRENT UTTERANCE LANGUAGE: The user spoke mixed Telugu+English. "
-                    "Mirror their mixed Telugu+English naturally without forcing translation."
-                )
+        # Attach authoritative per-utterance language policy (Roman Telugu default for Telugu)
+        memory_brief += "\n\n" + build_turn_language_directive(cleaned, language)
 
         # Attach in-memory camera observation if available
         try:
@@ -340,6 +548,19 @@ class ChatOrchestrator:
                 memory_brief += f"\n\nCURRENT IN-MEMORY CAMERA IMAGE OBSERVATION:\n{cam_desc}{text_info}"
         except Exception as cam_exc:
             logger.debug("Failed attaching camera observation to memory brief: %s", cam_exc)
+
+        try:
+            from backend.browser.session_manager import get_browser_session_manager
+            br_mgr = get_browser_session_manager()
+            br_mgr.update_goal_for_user_turn(cleaned, session_id=session_id, owner_id=owner_id)
+            browser_brief = br_mgr.format_context_brief(
+                session_id=session_id,
+                owner_id=owner_id,
+            )
+            if browser_brief:
+                memory_brief += f"\n\n{browser_brief}"
+        except Exception as br_exc:
+            logger.debug("Failed attaching browser context to memory brief: %s", br_exc)
 
         # Check if user request is an Image -> Text action task (e.g. 'Open Notepad and write the text in the image')
         lower_cleaned = cleaned.lower()
@@ -386,7 +607,13 @@ class ChatOrchestrator:
                 logger.info("[IMAGE_TEXT_TASK] OCR extraction failed or empty; refusing to type fabricated text.")
                 exec_ctx.clear_camera_frame()
                 broadcast_agent_state_sync("SPEAKING")
-                self._session_mgr.add_message("assistant", reply, session_id=session_id)
+                self._record_assistant_turn(
+                    session_id,
+                    reply,
+                    owner_id=owner_id,
+                    client_message_id=client_message_id,
+                )
+                self._task_mgr.mark_failed(task_rec.task_id, reply)
                 return reply
 
             target_app = "Notepad"
@@ -397,18 +624,34 @@ class ChatOrchestrator:
             logger.info("[IMAGE_TEXT_TASK] Delegating to AgentOrchestrator with exact extracted text (%d chars)", len(extracted_text))
             broadcast_agent_state_sync("EXECUTING", {"app": target_app})
 
+            goal_kwargs: dict[str, Any] = {"confirmed": True, "session_id": session_id}
+            if auth_context is not None:
+                goal_kwargs["auth_context"] = auth_context
+            if language is not None:
+                goal_kwargs["language"] = language
             voice_reply, goal, plan = self._agent_orchestrator.process_goal_request(
-                goal_desc, confirmed=True
+                goal_desc, **goal_kwargs
             )
 
             # Clear camera frame from RAM after task completion to prevent leaks into later requests
             exec_ctx.clear_camera_frame()
 
-            if plan and plan.steps:
-                self._last_tools_executed = [s.tool_name for s in plan.steps]
+            tools_used = [s.tool_name for s in plan.steps] if (plan and plan.steps) else []
+            if tools_used:
+                self._set_tools_executed(session_id, tools_used)
 
             broadcast_agent_state_sync("SPEAKING")
-            self._session_mgr.add_message("assistant", voice_reply, session_id=session_id)
+            self._record_assistant_turn(
+                session_id,
+                voice_reply,
+                owner_id=owner_id,
+                client_message_id=client_message_id,
+                tools_used=tools_used,
+            )
+            if str(getattr(goal, "status", "")).upper().endswith("FAILED"):
+                self._task_mgr.mark_failed(task_rec.task_id, voice_reply)
+            else:
+                self._task_mgr.mark_completed(task_rec.task_id, result=voice_reply)
             return voice_reply
 
         # --- 4. AI Provider Generation with Tool Declarations ---
@@ -418,14 +661,14 @@ class ChatOrchestrator:
         except Exception:
             pass
 
-        tool_declarations = self._tool_registry.get_gemini_declarations()
+        tool_declarations = self._get_tool_declarations_for_provider()
         response_text: str | None = None
         function_calls: list[dict[str, Any]] = []
         generation_exc: Exception | None = None
 
         try:
             ai_res = self._provider.generate_reply(
-                cleaned,
+                effective_request,
                 history=recent_history,
                 memory_brief=memory_brief,
                 tools=tool_declarations if tool_declarations else None,
@@ -435,36 +678,967 @@ class ChatOrchestrator:
             else:
                 response_text, function_calls = ai_res, []
         except AIProviderError as exc:
-            generation_exc = exc
-            logger.warning("AI reply generation failed, attempting rule-based agent orchestrator: %s", exc)
+            sanitized_err = self._sanitize_text_safely(str(exc), sec_mgr=sec_mgr)
+            try:
+                exc.args = (sanitized_err,)
+                generation_exc = exc
+            except Exception:
+                generation_exc = type(exc)(sanitized_err)
+            logger.warning("AI reply generation failed, attempting rule-based agent orchestrator: %s", sanitized_err)
 
         # Fallback to AgentOrchestrator if AI provider failed or produced nothing
         if not function_calls and not response_text:
             try:
+                fb_kwargs: dict[str, Any] = {
+                    "confirmed": confirmed,
+                    "context_brief": memory_brief,
+                    "session_id": session_id,
+                }
+                if auth_context is not None:
+                    fb_kwargs["auth_context"] = auth_context
+                if language is not None:
+                    fb_kwargs["language"] = language
                 voice_reply, goal, plan = self._agent_orchestrator.process_goal_request(
-                    cleaned, confirmed=confirmed, context_brief=memory_brief
+                    effective_request, **fb_kwargs
                 )
                 if plan and plan.steps:
-                    self._last_tools_executed = [s.tool_name for s in plan.steps]
-                    self._session_mgr.add_message("assistant", voice_reply, session_id=session_id)
+                    tools_used = [s.tool_name for s in plan.steps]
+                    self._set_tools_executed(session_id, tools_used)
+                    self._record_assistant_turn(
+                        session_id,
+                        voice_reply,
+                        owner_id=owner_id,
+                        client_message_id=client_message_id,
+                        tools_used=tools_used,
+                    )
+                    if getattr(goal, "status", None) == "FAILED":
+                        self._task_mgr.mark_failed(task_rec.task_id, voice_reply)
+                    else:
+                        self._task_mgr.mark_completed(task_rec.task_id, result=voice_reply)
                     return voice_reply
             except Exception as plan_exc:
                 logger.debug("Agent orchestrator fallback plan failed: %s", plan_exc)
+            self._task_mgr.mark_failed(task_rec.task_id, str(generation_exc or "No reply generated"))
             if generation_exc:
                 raise generation_exc
             raise AIProviderError("Could not generate a reply or execute a fallback plan.")
 
-        # --- 5. Iterative Multi-Step Tool Execution Loop (up to 5 iterations) ---
-        max_tool_iterations = 5
+        # Emit acknowledgment immediately when provider returned an opening note alongside tool calls
+        if function_calls and isinstance(response_text, str) and response_text.strip():
+            self._emit_acknowledgment(on_acknowledgment, response_text.strip(), task_rec.task_id)
+
+        # If provider returned text without tool calls, inspect whether it merely acknowledged the task
+        if not function_calls and isinstance(response_text, str) and response_text.strip():
+            eval_res = self._evaluate_turn_continuation(
+                user_request=effective_request,
+                assistant_reply=response_text.strip(),
+            )
+            if eval_res.turn_status == "NEEDS_USER_INPUT":
+                question = (eval_res.clarification_question or response_text).strip()
+                self._task_mgr.mark_waiting_for_input(task_rec.task_id, question)
+                self._set_tools_executed(session_id, [])
+                self._record_assistant_turn(
+                    session_id,
+                    question,
+                    owner_id=owner_id,
+                    client_message_id=client_message_id,
+                    clarification_pending=True,
+                )
+                return question
+            if eval_res.turn_status == "NEEDS_CONTINUATION":
+                ack_text = (eval_res.acknowledgment_text or response_text).strip()
+                self._emit_acknowledgment(on_acknowledgment, ack_text, task_rec.task_id)
+                if self._task_mgr.is_cancelled(task_rec.task_id):
+                    interrupted = "Task was interrupted before execution completed."
+                    self._record_assistant_turn(
+                        session_id,
+                        interrupted,
+                        owner_id=owner_id,
+                        client_message_id=client_message_id,
+                    )
+                    return interrupted
+                cont_text, cont_calls, agent_reply = self._continue_after_acknowledgment(
+                    user_request=effective_request,
+                    acknowledgment_text=ack_text,
+                    history=recent_history,
+                    memory_brief=memory_brief,
+                    tool_declarations=tool_declarations,
+                    confirmed=confirmed,
+                    language=language,
+                    task_id=task_rec.task_id,
+                    session_id=session_id,
+                    auth_context=auth_context,
+                    owner_id=owner_id,
+                    client_message_id=client_message_id,
+                )
+                if agent_reply is not None:
+                    return agent_reply
+                response_text, function_calls = cont_text, cont_calls
+
+        # --- 5. Iterative Multi-Step Tool Execution Loop ---
+        final_reply = self._execute_tool_loop(
+            task_rec=task_rec,
+            user_request=effective_request,
+            initial_text=response_text,
+            initial_function_calls=function_calls,
+            recent_history=recent_history,
+            memory_brief=memory_brief,
+            tool_declarations=tool_declarations,
+            confirmed=confirmed,
+            language=language,
+            session_id=session_id,
+            auth_context=auth_context,
+            on_acknowledgment=on_acknowledgment,
+            owner_id=owner_id,
+            client_message_id=client_message_id,
+        )
+        return final_reply
+
+    def handle_stream(
+        self,
+        message: str,
+        history: list[dict[str, str]] | None = None,
+        *,
+        session_id: str | None = None,
+        language: str | None = None,
+        fast_path: bool = False,
+        auth_context: Any | None = None,
+        client_message_id: str | None = None,
+    ):
+        """Process turn and stream Gemini sentence chunks as they generate."""
+        cleaned = (message or "").strip()
+        if not cleaned:
+            raise AIProviderError("Message cannot be empty.")
+
+        from backend.security.manager import get_security_manager
+        from backend.security.types import PrivacyBlackoutError
+        sec_mgr = get_security_manager()
+        if sec_mgr.is_blackout:
+            logger.warning("[ORCH STREAM] Turn rejected: Central Security is in BLACKOUT mode.")
+            raise PrivacyBlackoutError("Cloud AI queries are blocked in BLACKOUT mode.")
+
+        # Strict Central Sanitization (never silently swallow failures)
+        cleaned = self._sanitize_text_safely(cleaned, sec_mgr=sec_mgr)
+
+        sid, owner_id = self._resolve_session_and_owner(session_id, auth_context)
+        lock = self._session_mgr.get_session_lock(sid) if hasattr(self._session_mgr, "get_session_lock") else nullcontext()
+
+        with ExecutionContext.bind_session(sid):
+            with lock:
+                if client_message_id and hasattr(self._session_mgr, "check_duplicate_reply"):
+                    dup = self._session_mgr.check_duplicate_reply(sid, client_message_id)
+                    if dup is not None:
+                        self._set_tools_executed(session_id=sid, tools=list(dup.get("tools_used") or []))
+                        dup_reply = str(dup["reply"])
+                        dup = None
+                        yield dup_reply
+                        return
+
+                self._set_tools_executed(sid, [])
+
+                pending_reply, pending_handled = self._resolve_pending_confirmation_turn(
+                    session_id=sid,
+                    owner_id=owner_id,
+                    cleaned=cleaned,
+                    auth_context=auth_context,
+                    client_message_id=client_message_id,
+                )
+                if pending_handled:
+                    self._persist_session_context(sid, owner_id)
+                    yield str(pending_reply or "")
+                    return
+
+                resumed_task, effective_request, wait_reply = self._resolve_waiting_clarification_turn(
+                    session_id=sid,
+                    owner_id=owner_id,
+                    cleaned=cleaned,
+                    language=language,
+                    client_message_id=client_message_id,
+                )
+                if wait_reply is not None:
+                    self._persist_session_context(sid, owner_id)
+                    yield wait_reply
+                    return
+
+                # --- 1. Deterministic Fast Path (< 1ms execution) ---
+                if fast_path and resumed_task is None:
+                    fast_res = self._fast_path.evaluate(cleaned, language=language, auth_context=auth_context)
+                    if fast_res.matched:
+                        logger.info("[ORCH STREAM] Turn served via Fast Path: tool=%s", fast_res.tool_name)
+                        tools_used = [fast_res.tool_name] if fast_res.tool_name else []
+                        self._set_tools_executed(sid, tools_used)
+                        self._record_user_turn(sid, cleaned, owner_id=owner_id, client_message_id=client_message_id)
+                        self._record_assistant_turn(
+                            sid,
+                            fast_res.spoken_reply,
+                            owner_id=owner_id,
+                            client_message_id=client_message_id,
+                            tools_used=tools_used,
+                        )
+                        self._persist_session_context(sid, owner_id)
+                        fast_reply = fast_res.spoken_reply
+                    else:
+                        fast_reply = None
+                else:
+                    fast_reply = None
+
+            if fast_reply is not None:
+                yield fast_reply
+                return
+
+            # --- 2. Memory classification & conflict resolution (Dispatched to background) ---
+            mem_fut = self._async_process_memory(cleaned)
+            if mem_fut:
+                try:
+                    mem_fut.result(timeout=0.01)
+                except Exception:
+                    pass
+
+            with lock:
+                # --- 3. Record User Turn in SessionManager ---
+                try:
+                    if history and not self._session_mgr.get_history(sid):
+                        for turn in history:
+                            r = turn.get("role", "user")
+                            c = turn.get("content", "")
+                            if c:
+                                self._session_mgr.add_message(r, c, session_id=sid)
+                    self._record_user_turn(sid, cleaned, owner_id=owner_id, client_message_id=client_message_id)
+                except Exception as exc:
+                    logger.exception("SessionManager failed to add user message: %s", exc)
+
+                try:
+                    recent_history = self._session_mgr.get_recent_history(limit=8, session_id=sid)
+                    if recent_history and recent_history[-1].get("content") == cleaned:
+                        recent_history = recent_history[:-1]
+                except Exception:
+                    recent_history = (history or [])[-8:]
+
+                try:
+                    context_data = self._context_mgr.retrieve_context(cleaned)
+                    retrieved_memories = context_data.get("memories", [])
+                except Exception:
+                    retrieved_memories = []
+
+                profile = self._profiles.get()
+                memory_brief = _format_context_brief(profile, retrieved_memories)
+
+                # Attach authoritative per-utterance language policy (Roman Telugu default for Telugu)
+                memory_brief += "\n\n" + build_turn_language_directive(cleaned, language)
+
+                try:
+                    from backend.browser.session_manager import get_browser_session_manager
+                    br_mgr = get_browser_session_manager()
+                    br_mgr.update_goal_for_user_turn(cleaned, session_id=sid, owner_id=owner_id)
+                    browser_brief = br_mgr.format_context_brief(
+                        session_id=sid,
+                        owner_id=owner_id,
+                    )
+                    if browser_brief:
+                        memory_brief += f"\n\n{browser_brief}"
+                except Exception as br_exc:
+                    logger.debug("Failed attaching browser context to stream memory brief: %s", br_exc)
+
+                task_rec = resumed_task or self._task_mgr.start_task(sid, cleaned, owner_id=owner_id)
+                self._task_mgr.mark_running(task_rec.task_id)
+
+            full_reply_parts: list[str] = []
+            for text_chunk in self._provider.generate_reply_stream(
+                effective_request,
+                history=recent_history,
+                memory_brief=memory_brief,
+            ):
+                full_reply_parts.append(text_chunk)
+                yield text_chunk
+
+            full_text = " ".join(full_reply_parts).strip()
+            post_yield_text: str | None = None
+            with lock:
+                if full_text:
+                    eval_res = self._evaluate_turn_continuation(
+                        user_request=effective_request,
+                        assistant_reply=full_text,
+                    )
+                    if eval_res.turn_status == "NEEDS_USER_INPUT":
+                        question = (eval_res.clarification_question or full_text).strip()
+                        self._task_mgr.mark_waiting_for_input(task_rec.task_id, question)
+                        try:
+                            self._record_assistant_turn(
+                                sid,
+                                question,
+                                owner_id=owner_id,
+                                client_message_id=client_message_id,
+                                clarification_pending=True,
+                            )
+                        except Exception as exc:
+                            logger.exception("SessionManager failed to add assistant question: %s", exc)
+                        self._persist_session_context(sid, owner_id)
+                        return
+                    if eval_res.turn_status == "NEEDS_CONTINUATION":
+                        tool_declarations = self._get_tool_declarations_for_provider()
+                        self._task_mgr.mark_running(task_rec.task_id, acknowledgment=full_text)
+                        cont_text, cont_calls, agent_reply = self._continue_after_acknowledgment(
+                            user_request=effective_request,
+                            acknowledgment_text=full_text,
+                            history=recent_history,
+                            memory_brief=memory_brief,
+                            tool_declarations=tool_declarations,
+                            confirmed=False,
+                            language=language,
+                            task_id=task_rec.task_id,
+                            session_id=sid,
+                            auth_context=auth_context,
+                            owner_id=owner_id,
+                            client_message_id=client_message_id,
+                        )
+                        if agent_reply is not None:
+                            self._persist_session_context(sid, owner_id)
+                            post_yield_text = f"\n{agent_reply}"
+                        else:
+                            continued_reply = self._execute_tool_loop(
+                                task_rec=task_rec,
+                                user_request=effective_request,
+                                initial_text=cont_text,
+                                initial_function_calls=cont_calls,
+                                recent_history=recent_history,
+                                memory_brief=memory_brief,
+                                tool_declarations=tool_declarations,
+                                confirmed=False,
+                                language=language,
+                                session_id=sid,
+                                auth_context=auth_context,
+                                on_acknowledgment=None,
+                                owner_id=owner_id,
+                                client_message_id=client_message_id,
+                            )
+                            self._persist_session_context(sid, owner_id)
+                            if continued_reply and continued_reply.strip() != full_text:
+                                post_yield_text = f"\n{continued_reply}"
+
+                if post_yield_text is None and (
+                    not full_text or eval_res.turn_status not in ("NEEDS_USER_INPUT", "NEEDS_CONTINUATION")
+                ):
+                    self._task_mgr.mark_completed(task_rec.task_id, result=full_text)
+                    try:
+                        self._record_assistant_turn(
+                            sid,
+                            full_text,
+                            owner_id=owner_id,
+                            client_message_id=client_message_id,
+                        )
+                    except Exception as exc:
+                        logger.exception("SessionManager failed to add assistant streaming response: %s", exc)
+                    self._persist_session_context(sid, owner_id)
+
+            if post_yield_text is not None:
+                yield post_yield_text
+
+    @property
+    def task_state_manager(self) -> TaskStateManager:
+        """Expose the TaskStateManager tracking conversation task execution."""
+        return self._task_mgr
+
+    def get_task_state(self, session_id: str | None = None) -> TaskState:
+        """Return the current TaskState for ``session_id``."""
+        return self._task_mgr.get_state(session_id)
+
+    def cancel_active_task(self, session_id: str | None = None) -> bool:
+        """Interrupt any running or waiting task cleanly."""
+        try:
+            from backend.browser.session_manager import get_browser_session_manager
+            sid = (session_id or "").strip() or "default"
+            get_browser_session_manager().mark_cancelled(session_id=sid)
+        except Exception:
+            pass
+        return self._task_mgr.cancel_active_task(session_id)
+
+    def _sanitize_text_safely(self, text: str, *, sec_mgr: Any | None = None) -> str:
+        """Sanitize text strictly via SecurityManager/SecretSanitizer without silently bypassing errors."""
+        if not text:
+            return text
+        from backend.security.sanitizer import SecretSanitizer
+
+        mgr = sec_mgr
+        if mgr is None:
+            from backend.security.manager import get_security_manager
+            mgr = get_security_manager()
+        try:
+            return mgr.sanitizer.sanitize_text(text)
+        except Exception as exc:
+            logger.warning("Primary sanitizer raised an error (%s); applying SecretSanitizer fallback.", exc)
+            return SecretSanitizer.sanitize_text(text)
+
+    def _get_tool_declarations_for_provider(self) -> list[dict[str, Any]]:
+        """Resolve tool declarations matching the active provider schema (or empty if unsupported)."""
+        supports_tools = getattr(self._provider, "supports_tools", True)
+        if supports_tools is False:
+            return []
+        fmt = getattr(self._provider, "tool_schema_format", "gemini")
+        if isinstance(fmt, str) and fmt.strip().lower() == "openai":
+            return self._tool_registry.get_openai_declarations()
+        return self._tool_registry.get_gemini_declarations()
+
+    def _emit_acknowledgment(
+        self,
+        on_acknowledgment: Any | None,
+        text: str,
+        task_id: str,
+    ) -> None:
+        cleaned_ack = (text or "").strip()
+        if not cleaned_ack:
+            return
+        self._task_mgr.mark_running(task_id, acknowledgment=cleaned_ack)
+        try:
+            from backend.api.routes.stream import broadcast_agent_state_sync
+            broadcast_agent_state_sync("EXECUTING", {"acknowledgment": cleaned_ack})
+        except Exception:
+            pass
+        if callable(on_acknowledgment):
+            try:
+                on_acknowledgment(cleaned_ack)
+            except Exception as exc:
+                logger.debug("on_acknowledgment callback failed safely: %s", exc)
+
+    @staticmethod
+    def _is_affirmative_text(lower_msg: str) -> bool:
+        affirmative_tokens = (
+            "yes", "yeah", "yep", "sure", "proceed", "continue", "ok", "okay",
+            "confirm", "do it", "go ahead", "start", "allow",
+            "అవును", "సరే", "చెయ్యి", "ముందుకు సాగండి", "హా",
+            "हाँ", "हां", "ठीक है", "शुरू करो", "आगे बढ़ो", "करो",
+        )
+        return any(
+            tok == lower_msg
+            or lower_msg.startswith(tok + " ")
+            or f" {tok} " in f" {lower_msg} "
+            for tok in affirmative_tokens
+        )
+
+    @staticmethod
+    def _is_negative_text(lower_msg: str) -> bool:
+        negative_tokens = (
+            "no", "nope", "cancel", "stop", "dont", "don't", "deny",
+            "వద్దు", "ఆపు", "రద్దు",
+            "नहीं", "रोको", "रद्द करो", "मत करो",
+        )
+        return any(
+            tok == lower_msg
+            or lower_msg.startswith(tok + " ")
+            or f" {tok} " in f" {lower_msg} "
+            for tok in negative_tokens
+        )
+
+    @staticmethod
+    def _clear_browser_waiting_confirmation(session_id: str, owner_id: str) -> None:
+        try:
+            from backend.browser.session_manager import get_browser_session_manager
+            get_browser_session_manager().set_waiting_confirmation(
+                None,
+                session_id=session_id,
+                owner_id=owner_id,
+            )
+        except Exception:
+            pass
+
+    def _check_pending_confirmation_validity(
+        self,
+        pending: dict[str, Any],
+        *,
+        session_id: str,
+        owner_id: str,
+        user_message: str,
+    ) -> tuple[bool, str]:
+        """Verify pending confirmation is neither expired nor mismatched against current/new goals."""
+        expires_at = pending.get("expires_at")
+        if isinstance(expires_at, (int, float)) and time.time() > float(expires_at):
+            return False, "expired"
+
+        bound_goal_id = str(pending.get("goal_id") or "").strip()
+        active_rec = self._task_mgr.get_session_task(session_id)
+        if bound_goal_id and active_rec and active_rec.task_id != bound_goal_id:
+            return False, "superseded_task"
+
+        tool_name = str(pending.get("tool_name") or "")
+        target_item = str(pending.get("target_item") or "").strip()
+        summary = str(pending.get("summary") or "").strip()
+        goal_text = str(pending.get("goal_text") or "").strip()
+
+        try:
+            from backend.browser.session_manager import (
+                extract_requested_items_from_text,
+                get_browser_session_manager,
+                items_match_request,
+            )
+
+            msg_items = extract_requested_items_from_text(user_message)
+            if msg_items:
+                ref_haystack = " ".join(p for p in (target_item, summary, goal_text) if p).strip()
+                if ref_haystack and not any(items_match_request(it, ref_haystack) for it in msg_items):
+                    return False, "user_changed_goal"
+
+            if tool_name.startswith("browser_"):
+                b_state = get_browser_session_manager().get_state(session_id=session_id, owner_id=owner_id)
+                if b_state is not None:
+                    bound_btask = str(pending.get("browser_task_id") or "").strip()
+                    if bound_btask and b_state.task_id != bound_btask:
+                        return False, "superseded_browser_task"
+                    if b_state.requested_items:
+                        ref_text = " ".join(p for p in (target_item, summary, goal_text) if p).strip()
+                        if ref_text and not any(items_match_request(req, ref_text) for req in b_state.requested_items):
+                            return False, "item_mismatch"
+        except Exception:
+            pass
+
+        return True, ""
+
+    def _resolve_pending_confirmation_turn(
+        self,
+        *,
+        session_id: str,
+        owner_id: str,
+        cleaned: str,
+        auth_context: Any | None,
+        client_message_id: str | None,
+    ) -> tuple[str | None, bool]:
+        """Handle pending confirmation safely; reject/expire stale confirmations instead of executing."""
+        pending = self._get_pending_confirmation(session_id, owner_id=owner_id)
+        if not pending:
+            return None, False
+
+        lower_msg = cleaned.lower().strip(" .!?,:;")
+        is_affirmative = self._is_affirmative_text(lower_msg)
+        is_negative = self._is_negative_text(lower_msg)
+        tool_name = str(pending.get("tool_name") or "")
+
+        if is_affirmative:
+            valid, invalid_reason = self._check_pending_confirmation_validity(
+                pending,
+                session_id=session_id,
+                owner_id=owner_id,
+                user_message=cleaned,
+            )
+            self._set_pending_confirmation(session_id, None, owner_id=owner_id)
+            if not valid:
+                if tool_name.startswith("browser_"):
+                    self._clear_browser_waiting_confirmation(session_id, owner_id)
+                self._task_mgr.cancel_active_task(
+                    session_id,
+                    reason=f"Pending confirmation invalidated ({invalid_reason}).",
+                )
+                if invalid_reason == "user_changed_goal":
+                    # User changed goals (e.g. "proceed with Pav Bhaji") -> fall through cleanly to new goal!
+                    return None, False
+
+                old_label = (
+                    pending.get("summary")
+                    or pending.get("target_item")
+                    or pending.get("goal_text")
+                    or tool_name
+                )
+                reply = (
+                    f"The previous confirmation for '{old_label}' is no longer active "
+                    f"({invalid_reason.replace('_', ' ')}), so I did not execute it. "
+                    "Please tell me explicitly which item or action you want me to handle next."
+                )
+                self._record_user_turn(session_id, cleaned, owner_id=owner_id, client_message_id=client_message_id)
+                self._record_assistant_turn(
+                    session_id,
+                    reply,
+                    owner_id=owner_id,
+                    client_message_id=client_message_id,
+                )
+                return reply, True
+
+            args = pending.get("arguments", {})
+            if tool_name == "start_camera":
+                try:
+                    from backend.tools.tools.camera_tools import get_camera_service
+                    get_camera_service().request_permission(granted_by="user_confirmation")
+                except Exception:
+                    pass
+
+            from backend.tools.tool_schema import ToolRequest
+            tool_req = ToolRequest(tool_name=tool_name, arguments=args)
+            tool_res = self._tool_executor.execute(tool_req, confirmed=True, auth_context=auth_context)
+
+            self._record_user_turn(session_id, cleaned, owner_id=owner_id, client_message_id=client_message_id)
+            self._set_tools_executed(session_id, [tool_name])
+
+            is_verified = bool(getattr(tool_res, "verified", False))
+            if tool_res.success and is_verified:
+                if tool_name == "start_camera":
+                    reply = "Camera started successfully and is now ACTIVE."
+                elif tool_name.startswith("browser_") and tool_res.result:
+                    reply = self._sanitize_text_safely(str(tool_res.result))
+                else:
+                    reply = f"Action '{tool_name}' confirmed and completed successfully."
+            elif tool_res.success and not is_verified:
+                reply = (
+                    f"Action '{tool_name}' ran, but the resulting state could not be verified: "
+                    f"{self._sanitize_text_safely(str(tool_res.result or 'no observable change'))}"
+                )
+            else:
+                reply = f"Action '{tool_name}' failed: {tool_res.error}"
+
+            if tool_name.startswith("browser_"):
+                try:
+                    from backend.browser.session_manager import get_browser_session_manager
+                    mgr = get_browser_session_manager()
+                    if not (tool_res.success and is_verified):
+                        mgr.set_waiting_confirmation(None, session_id=session_id, owner_id=owner_id)
+                        mgr.record_step(
+                            "",
+                            session_id=session_id,
+                            owner_id=owner_id,
+                            error=str(tool_res.error or f"Unverified result from {tool_name}"),
+                        )
+                    elif tool_name != "browser_confirm_submit":
+                        mgr.set_waiting_confirmation(None, session_id=session_id, owner_id=owner_id)
+                except Exception:
+                    pass
+
+            self._record_assistant_turn(
+                session_id,
+                reply,
+                owner_id=owner_id,
+                client_message_id=client_message_id,
+                tools_used=[tool_name],
+            )
+            active_rec = self._task_mgr.get_session_task(session_id)
+            if active_rec and active_rec.state in (TaskState.PENDING, TaskState.RUNNING, TaskState.WAITING_FOR_INPUT):
+                if tool_res.success and is_verified:
+                    self._task_mgr.mark_completed(active_rec.task_id, result=reply)
+                else:
+                    self._task_mgr.mark_failed(active_rec.task_id, reply)
+            return reply, True
+
+        if is_negative:
+            self._set_pending_confirmation(session_id, None, owner_id=owner_id)
+            if tool_name.startswith("browser_"):
+                self._clear_browser_waiting_confirmation(session_id, owner_id)
+            reply = f"Action '{tool_name}' was cancelled."
+            self._record_user_turn(session_id, cleaned, owner_id=owner_id, client_message_id=client_message_id)
+            self._record_assistant_turn(
+                session_id,
+                reply,
+                owner_id=owner_id,
+                client_message_id=client_message_id,
+            )
+            active_rec = self._task_mgr.get_session_task(session_id)
+            if active_rec and active_rec.state in (TaskState.PENDING, TaskState.RUNNING, TaskState.WAITING_FOR_INPUT):
+                self._task_mgr.mark_failed(active_rec.task_id, reply)
+            return reply, True
+
+        # Non-confirmation new request: invalidate stale confirmation & supersede any waiting task!
+        self._set_pending_confirmation(session_id, None, owner_id=owner_id)
+        if tool_name.startswith("browser_"):
+            self._clear_browser_waiting_confirmation(session_id, owner_id)
+        self._task_mgr.cancel_active_task(
+            session_id,
+            reason=f"Pending confirmation superseded by new user request: {cleaned[:100]}",
+        )
+        return None, False
+
+    def _resolve_waiting_clarification_turn(
+        self,
+        *,
+        session_id: str,
+        owner_id: str,
+        cleaned: str,
+        language: str | None,
+        client_message_id: str | None,
+    ) -> tuple[TaskExecutionRecord | None, str, str | None]:
+        """Resolve WAITING_FOR_INPUT task: resume clarifications, cancel on stop, or supersede on new goal."""
+        resumed_task: TaskExecutionRecord | None = self._task_mgr.get_waiting_task(session_id)
+        if resumed_task is None:
+            return None, cleaned, None
+
+        lower_follow = cleaned.lower().strip(" .!?,:;")
+        if lower_follow in ("cancel", "stop", "abort", "never mind", "forget it"):
+            self._task_mgr.cancel_active_task(session_id, reason="Cancelled by user.")
+            try:
+                from backend.browser.session_manager import get_browser_session_manager
+                get_browser_session_manager().mark_cancelled(
+                    reason="Cancelled by user.",
+                    session_id=session_id,
+                    owner_id=owner_id,
+                )
+            except Exception:
+                pass
+            reply = format_policy_message("task_cancelled", user_message=cleaned, detected_language=language)
+            self._record_user_turn(session_id, cleaned, owner_id=owner_id, client_message_id=client_message_id)
+            self._record_assistant_turn(
+                session_id,
+                reply,
+                owner_id=owner_id,
+                client_message_id=client_message_id,
+            )
+            return None, cleaned, reply
+
+        # Distinguish a superseding new goal (e.g. "Order Pav Bhaji") from a genuine clarification answer
+        supersedes = False
+        try:
+            from backend.browser.session_manager import (
+                extract_requested_items_from_text,
+                items_match_request,
+            )
+
+            new_items = extract_requested_items_from_text(cleaned)
+            prior_req = str(resumed_task.user_request or "")
+            if new_items and not any(items_match_request(it, prior_req) for it in new_items):
+                supersedes = True
+            elif any(
+                lower_follow.startswith(pfx)
+                for pfx in ("actually ", "instead ", "forget that", "new order", "switch to ", "change to ")
+            ):
+                supersedes = True
+        except Exception:
+            pass
+
+        if supersedes:
+            self._task_mgr.cancel_active_task(
+                session_id,
+                reason=f"Superseded by new goal: {cleaned[:100]}",
+            )
+            return None, cleaned, None
+
+        resumed = self._task_mgr.resume_task(resumed_task.task_id)
+        if resumed is not None:
+            resumed_task = resumed
+            q_ctx = f" (Asked: '{resumed_task.clarification_question}')" if resumed_task.clarification_question else ""
+            effective_request = (
+                f"Original request: {resumed_task.user_request}{q_ctx}\n"
+                f"User clarification: {cleaned}"
+            )
+            return resumed_task, effective_request, None
+        return None, cleaned, None
+
+    def _evaluate_turn_continuation(
+        self,
+        *,
+        user_request: str,
+        assistant_reply: str,
+    ) -> TurnEvaluation:
+        """Use provider-agnostic structured output to distinguish final answers vs bare promises."""
+        if not hasattr(self._provider, "generate_structured"):
+            return TurnEvaluation(turn_status="FINAL_ANSWER")
+
+        eval_prompt = (
+            "Determine whether the assistant's response completes the user's request or leaves work undone.\n"
+            "Classify turn_status strictly as one of:\n"
+            "- FINAL_ANSWER: Directly answers the question, greets/chats casually, or reports completed results.\n"
+            "- NEEDS_CONTINUATION: Only acknowledges or promises future work (e.g., says it will look into it, check, search, research, or take a moment) without actually doing the task or giving the answer.\n"
+            "- NEEDS_USER_INPUT: Explicitly asks the user a clarifying question or requests missing details required to proceed.\n\n"
+            f"User request: {user_request}\n"
+            f"Assistant response: {assistant_reply}\n"
+        )
+        try:
+            raw_json = self._provider.generate_structured(eval_prompt, TurnEvaluation)
+            if not isinstance(raw_json, str) or not raw_json.strip():
+                return TurnEvaluation(turn_status="FINAL_ANSWER")
+            return TurnEvaluation.model_validate_json(raw_json)
+        except Exception as exc:
+            logger.debug("Turn continuation classification fallback to FINAL_ANSWER: %s", exc)
+            return TurnEvaluation(turn_status="FINAL_ANSWER")
+
+    def _continue_after_acknowledgment(
+        self,
+        *,
+        user_request: str,
+        acknowledgment_text: str,
+        history: list[dict[str, str]],
+        memory_brief: str,
+        tool_declarations: list[dict[str, Any]],
+        confirmed: bool,
+        language: str | None,
+        task_id: str,
+        session_id: str | None,
+        auth_context: Any | None = None,
+        owner_id: str = "local",
+        client_message_id: str | None = None,
+    ) -> tuple[str | None, list[dict[str, Any]], str | None]:
+        """Automatically continue execution when the initial turn only emitted an acknowledgment."""
+        lang_note = "\n" + build_turn_language_directive(user_request, language, concise_followup=True).strip()
+
+        continuation_prompt = (
+            f"Original user request: '{user_request}'.\n"
+            f"You just acknowledged this request with: '{acknowledgment_text}'.\n"
+            "Do NOT output another acknowledgment or promise. "
+            "Execute the required tool(s) now, OR if no tool applies, deliver the complete direct answer immediately."
+            f"{lang_note}"
+        )
+
+        cont_text: str | None = None
+        cont_calls: list[dict[str, Any]] = []
+        try:
+            res = self._provider.generate_reply(
+                continuation_prompt,
+                history=history,
+                memory_brief=memory_brief,
+                tools=tool_declarations if tool_declarations else None,
+            )
+            if isinstance(res, tuple):
+                cont_text, cont_calls = res
+            else:
+                cont_text, cont_calls = res, []
+        except AIProviderError as exc:
+            logger.warning("Continuation generate_reply failed: %s", exc)
+
+        if cont_calls:
+            return cont_text, cont_calls, None
+
+        # Check whether the continuation produced a real substantive reply or remained stuck
+        if isinstance(cont_text, str) and cont_text.strip():
+            re_eval = self._evaluate_turn_continuation(
+                user_request=user_request,
+                assistant_reply=cont_text.strip(),
+            )
+            if re_eval.turn_status == "NEEDS_USER_INPUT":
+                question = (re_eval.clarification_question or cont_text).strip()
+                self._task_mgr.mark_waiting_for_input(task_id, question)
+                self._record_assistant_turn(
+                    session_id or "default",
+                    question,
+                    owner_id=owner_id,
+                    client_message_id=client_message_id,
+                    clarification_pending=True,
+                )
+                return None, [], question
+            if re_eval.turn_status != "NEEDS_CONTINUATION":
+                return cont_text, [], None
+
+        # Fallback to AgentOrchestrator planner/executor when provider still didn't act
+        try:
+            agent_kwargs: dict[str, Any] = {
+                "confirmed": confirmed,
+                "context_brief": memory_brief,
+                "session_id": session_id,
+            }
+            if auth_context is not None:
+                agent_kwargs["auth_context"] = auth_context
+            if language is not None:
+                agent_kwargs["language"] = language
+            voice_reply, goal, plan = self._agent_orchestrator.process_goal_request(
+                user_request, **agent_kwargs
+            )
+            if plan and plan.steps:
+                tools_used = [s.tool_name for s in plan.steps]
+                self._set_tools_executed(session_id or "default", tools_used)
+                for step in plan.steps:
+                    self._task_mgr.add_progress(task_id, f"Planned step: {step.tool_name}", tool_name=step.tool_name)
+                self._record_assistant_turn(
+                    session_id or "default",
+                    voice_reply,
+                    owner_id=owner_id,
+                    client_message_id=client_message_id,
+                    tools_used=tools_used,
+                )
+                if getattr(goal, "status", None) == "FAILED":
+                    self._task_mgr.mark_failed(task_id, voice_reply)
+                else:
+                    self._task_mgr.mark_completed(task_id, result=voice_reply)
+                return None, [], voice_reply
+        except Exception as plan_exc:
+            logger.warning("AgentOrchestrator continuation fallback failed: %s", plan_exc)
+
+        if cont_text and cont_text.strip() and cont_text.strip() != acknowledgment_text:
+            return cont_text, [], None
+
+        failure_msg = format_policy_message(
+            "ack_uncompleted",
+            user_message=user_request,
+            detected_language=language,
+            req=user_request,
+        )
+        self._task_mgr.mark_failed(task_id, failure_msg)
+        self._set_tools_executed(session_id or "default", [])
+        self._record_assistant_turn(
+            session_id or "default",
+            failure_msg,
+            owner_id=owner_id,
+            client_message_id=client_message_id,
+        )
+        return None, [], failure_msg
+
+    def _execute_tool_loop(
+        self,
+        *,
+        task_rec: TaskExecutionRecord,
+        user_request: str,
+        initial_text: str | None,
+        initial_function_calls: list[dict[str, Any]],
+        recent_history: list[dict[str, str]],
+        memory_brief: str,
+        tool_declarations: list[dict[str, Any]],
+        confirmed: bool,
+        language: str | None,
+        session_id: str | None,
+        auth_context: Any | None,
+        on_acknowledgment: Any | None,
+        owner_id: str = "local",
+        client_message_id: str | None = None,
+    ) -> str:
+        """Execute multi-step tool loop with cancellation checks, progress updates, and truthful verification."""
+        sid = (session_id or "").strip() or "default"
+        has_browser_activity = any(
+            isinstance(fc, dict) and str(fc.get("name", "")).startswith("browser_")
+            for fc in (initial_function_calls or [])
+        )
+        if not has_browser_activity:
+            try:
+                from backend.browser.session_manager import get_browser_session_manager
+                has_browser_activity = get_browser_session_manager().has_active_session(
+                    session_id=sid,
+                    owner_id=owner_id,
+                )
+            except Exception:
+                pass
+        max_tool_iterations = 10 if has_browser_activity else 5
         iteration = 0
         all_tools_executed: list[str] = []
         cumulative_tool_results: list[str] = []
-
+        response_text = initial_text
+        function_calls = initial_function_calls
+        any_tool_failed = False
+        all_tools_failed = True
+        unrecovered_issue: str | None = None
+        last_issue_is_blocker = False
+        failed_call_sigs: set[str] = set()
+        recovery_turns = 0
+        max_recovery_turns = 2
         while function_calls and iteration < max_tool_iterations:
+            if self._task_mgr.is_cancelled(task_rec.task_id):
+                interrupted = format_policy_message(
+                    "task_interrupted", user_message=user_request, detected_language=language
+                )
+                self._set_tools_executed(sid, all_tools_executed)
+                self._record_assistant_turn(
+                    sid,
+                    interrupted,
+                    owner_id=owner_id,
+                    client_message_id=client_message_id,
+                    tools_used=all_tools_executed,
+                )
+                return interrupted
+
             iteration += 1
             from backend.tools.tool_schema import ToolRequest
 
             for fc in function_calls:
+                if self._task_mgr.is_cancelled(task_rec.task_id):
+                    interrupted = format_policy_message(
+                        "task_interrupted", user_message=user_request, detected_language=language
+                    )
+                    self._set_tools_executed(sid, all_tools_executed)
+                    self._record_assistant_turn(
+                        sid,
+                        interrupted,
+                        owner_id=owner_id,
+                        client_message_id=client_message_id,
+                        tools_used=all_tools_executed,
+                    )
+                    return interrupted
+
                 tool_name = fc.get("name", "")
                 args = fc.get("args", {})
                 logger.info("Executing tool call request [iter %d]: %s(%s)", iteration, tool_name, args)
@@ -475,51 +1649,158 @@ class ChatOrchestrator:
                 except Exception:
                     pass
 
-                tool_req = ToolRequest(tool_name=tool_name, arguments=args)
-                tool_res = self._tool_executor.execute(tool_req, confirmed=confirmed)
+                call_sig = ""
+                try:
+                    call_sig = f"{tool_name}:{json.dumps(args, sort_keys=True, default=str)}"
+                except Exception:
+                    call_sig = f"{tool_name}:{str(args)}"
+
+                if call_sig in failed_call_sigs and tool_name.startswith("browser_"):
+                    from backend.tools.tool_schema import ToolResult
+                    tool_res = ToolResult(
+                        success=False,
+                        tool_name=tool_name,
+                        error=(
+                            f"Refused blind repeat of previously failing action '{tool_name}' "
+                            f"with identical arguments {args}. Try inspecting the page or using a different selector/container."
+                        ),
+                        verified=False,
+                    )
+                else:
+                    tool_req = ToolRequest(tool_name=tool_name, arguments=args)
+                    tool_res = self._tool_executor.execute(tool_req, confirmed=confirmed, auth_context=auth_context)
 
                 if tool_res.metadata.get("needs_confirmation"):
                     prompt_text = tool_res.metadata.get(
                         "confirmation_prompt",
                         f"Action '{tool_name}' requires your confirmation. Proceed?",
                     )
-                    self._pending_confirmation = {
-                        "tool_name": tool_name,
-                        "arguments": args,
-                        "session_id": session_id,
-                    }
-                    self._session_mgr.add_message("assistant", prompt_text, session_id=session_id)
-                    self._last_tools_executed = all_tools_executed
+                    browser_task_id = ""
+                    target_item = str(tool_res.metadata.get("resolved_label") or args.get("summary") or args.get("target") or "")
+                    if tool_name.startswith("browser_"):
+                        try:
+                            from backend.browser.session_manager import get_browser_session_manager
+                            b_mgr = get_browser_session_manager()
+                            b_st = b_mgr.get_state(session_id=sid, owner_id=owner_id)
+                            if b_st is not None:
+                                browser_task_id = b_st.task_id
+                                if b_st.requested_items and not args.get("summary"):
+                                    target_item = ", ".join(b_st.requested_items)
+                            b_mgr.set_waiting_confirmation(
+                                {
+                                    "tool_name": tool_name,
+                                    "arguments": args,
+                                    "prompt": prompt_text,
+                                    "summary": str(args.get("summary") or target_item or args.get("target") or ""),
+                                    "goal_id": task_rec.task_id,
+                                    "browser_task_id": browser_task_id,
+                                    "target_item": target_item,
+                                },
+                                session_id=sid,
+                                owner_id=owner_id,
+                            )
+                        except Exception:
+                            pass
+
+                    self._set_pending_confirmation(
+                        sid,
+                        {
+                            "tool_name": tool_name,
+                            "arguments": args,
+                            "session_id": sid,
+                            "goal_id": task_rec.task_id,
+                            "goal_text": task_rec.user_request,
+                            "browser_task_id": browser_task_id,
+                            "target_item": target_item,
+                            "summary": str(args.get("summary") or target_item or ""),
+                            "confirmation_prompt": prompt_text,
+                            "created_at": datetime.now(timezone.utc).isoformat(),
+                            "expires_at": time.time() + 600.0,
+                        },
+                        owner_id=owner_id,
+                    )
+                    self._task_mgr.mark_waiting_for_input(task_rec.task_id, prompt_text)
+                    self._set_tools_executed(sid, all_tools_executed)
+                    self._record_assistant_turn(
+                        sid,
+                        prompt_text,
+                        owner_id=owner_id,
+                        client_message_id=client_message_id,
+                        tools_used=all_tools_executed,
+                        clarification_pending=True,
+                    )
                     return prompt_text
 
-                status_str = "SUCCESS" if tool_res.success else "FAILED"
-                payload_str = str(tool_res.result) if tool_res.success else str(tool_res.error)
-                cumulative_tool_results.append(
-                    f"Step {len(cumulative_tool_results)+1} - Tool '{tool_name}' [{status_str}]: {payload_str}"
+                verified_flag = bool(getattr(tool_res, "verified", False))
+                if tool_res.success and verified_flag:
+                    all_tools_failed = False
+                    if tool_name not in ("browser_inspect", "browser_screenshot", "browser_tabs"):
+                        unrecovered_issue = None
+                        last_issue_is_blocker = False
+                    status_str = "SUCCESS"
+                elif tool_res.success and not verified_flag:
+                    all_tools_failed = False
+                    any_tool_failed = True
+                    failed_call_sigs.add(call_sig)
+                    unrecovered_issue = (
+                        f"Tool '{tool_name}' completed without verified DOM/state change: "
+                        f"{tool_res.result or ''}"
+                    )
+                    last_issue_is_blocker = False
+                    status_str = "UNVERIFIED"
+                else:
+                    any_tool_failed = True
+                    failed_call_sigs.add(call_sig)
+                    err_txt = str(tool_res.error or f"Tool '{tool_name}' failed.")
+                    unrecovered_issue = err_txt
+                    err_low = err_txt.lower()
+                    last_issue_is_blocker = any(
+                        blk in err_low
+                        for blk in ("blackout", "captcha", "security gate", "permission", "confirmation", "pre-existing", "voice identity")
+                    )
+                    status_str = "FAILED"
+
+                raw_payload = str(tool_res.result) if tool_res.success else str(tool_res.error)
+                payload_str = self._sanitize_text_safely(raw_payload)
+                step_line = f"Step {len(cumulative_tool_results)+1} - Tool '{tool_name}' [{status_str}]: {payload_str}"
+                cumulative_tool_results.append(step_line)
+                self._task_mgr.add_progress(
+                    task_rec.task_id,
+                    step_line,
+                    tool_name=tool_name,
+                    step_record={
+                        "tool": tool_name,
+                        "success": bool(tool_res.success),
+                        "verified": verified_flag,
+                    },
                 )
 
-            # Pass tool results back to Gemini to allow chaining subsequent actions (e.g. open -> focus -> type)
-            tool_context = memory_brief + "\n\nExecuted Tool Progress:\n" + "\n".join(cumulative_tool_results)
-            lang_inst = ""
-            if language:
-                ln = language.strip().lower()
-                if ln in ("en", "en-in"):
-                    lang_inst = "- Respond in clear English matching the user's utterance.\n"
-                elif ln in ("te", "te-in"):
-                    lang_inst = "- Respond in Telugu script (తెలుగు లిపి) matching the user's utterance.\n"
-                elif ln in ("mixed", "te-en"):
-                    lang_inst = "- Respond in mixed Telugu+English matching the user's utterance.\n"
+            tool_context = memory_brief
+            try:
+                from backend.browser.session_manager import get_browser_session_manager
+                live_browser_brief = get_browser_session_manager().format_context_brief(
+                    session_id=sid,
+                    owner_id=owner_id,
+                )
+                if live_browser_brief:
+                    tool_context = f"{tool_context}\n\n{live_browser_brief}"
+            except Exception:
+                pass
+            tool_context = tool_context + "\n\nExecuted Tool Progress:\n" + "\n".join(cumulative_tool_results)
+            lang_inst = build_turn_language_directive(user_request, language, concise_followup=True)
 
             followup_prompt = (
-                f"User request: '{cleaned}'.\n"
+                f"User request: '{user_request}'.\n"
                 f"Executed tool actions:\n" + "\n".join(cumulative_tool_results) + "\n\n"
                 "Instructions:\n"
-                "- If the user's intent is NOT yet completely fulfilled (for example: you opened an app and need to type text into it, or you need to focus, click, or play), call the next tool now.\n"
-                "- If all required actions have been performed and verified, summarize the outcome in a natural, friendly reply without calling any more tools.\n"
+                "- If the user's intent is NOT yet completely fulfilled (for example: you searched/opened a site and still need to select a result, update the page, or complete the requested step), call the next tool now.\n"
+                "- For multi-step browser tasks or any task on the user's connected Edge browser, ALWAYS continue using persistent browser tools on the selected tab rather than fire-and-forget external openers.\n"
+                "- Distinguish food delivery/ordering from dining table reservations, and NEVER invent preferences (dishes, cuisines, dates, quantities, passenger info) not provided by the user—ask clearly if essential choices are missing.\n"
+                "- If a step failed or returned UNVERIFIED and no security blocker exists, inspect the live page or adapt your selector/container and continue executing—do NOT stop with an apology.\n"
+                "- If all required actions have been performed and verified, summarize the outcome in a natural, truthful reply without calling any more tools.\n"
                 f"{lang_inst}"
             )
 
-            # Pass tools only if more iterations remain
             pass_tools = tool_declarations if (tool_declarations and iteration < max_tool_iterations) else None
             followup_res = self._provider.generate_reply(
                 followup_prompt,
@@ -532,10 +1813,89 @@ class ChatOrchestrator:
             else:
                 response_text, function_calls = followup_res, []
 
-        self._last_tools_executed = all_tools_executed
+            # Intelligent recovery continuation when a recoverable browser error leaves LLM promising instead of acting
+            is_browser_task = has_browser_activity or any(str(t).startswith("browser_") for t in all_tools_executed)
+            if (
+                not function_calls
+                and is_browser_task
+                and unrecovered_issue is not None
+                and not last_issue_is_blocker
+                and recovery_turns < max_recovery_turns
+                and iteration < max_tool_iterations
+                and pass_tools
+            ):
+                txt_clean = str(response_text or "").strip()
+                txt_low = txt_clean.lower()
+                is_promise_or_apology = any(
+                    p in txt_low
+                    for p in ("i'll ", "i will ", "let me ", "going to ", "try again", "fix that", "next step", "recheck")
+                )
+                if not is_promise_or_apology and txt_clean:
+                    cont_eval = self._evaluate_turn_continuation(
+                        user_request=user_request,
+                        assistant_reply=txt_clean,
+                    )
+                    is_promise_or_apology = cont_eval.turn_status == "NEEDS_CONTINUATION"
+                if is_promise_or_apology:
+                    recovery_turns += 1
+                    iteration += 1
+                    self._emit_acknowledgment(on_acknowledgment, txt_clean, task_rec.task_id)
+                    recovery_prompt = (
+                        f"User request: '{user_request}'.\n"
+                        f"Executed tool actions:\n" + "\n".join(cumulative_tool_results) + "\n\n"
+                        f"Recoverable issue detected: {unrecovered_issue}\n"
+                        "Do NOT stop with another acknowledgment or apology. Call an adaptive recovery tool now "
+                        "(such as browser_inspect, browser_scroll, container-scoped browser_click, or alternative selector) "
+                        "without repeating the exact failed tool arguments."
+                    )
+                    rec_res = self._provider.generate_reply(
+                        recovery_prompt,
+                        history=recent_history,
+                        memory_brief=tool_context,
+                        tools=pass_tools,
+                    )
+                    if isinstance(rec_res, tuple):
+                        response_text, function_calls = rec_res
+                    else:
+                        response_text, function_calls = rec_res, []
 
-        if not response_text:
-            response_text = "Action completed."
+            if function_calls and isinstance(response_text, str) and response_text.strip():
+                self._emit_acknowledgment(on_acknowledgment, response_text.strip(), task_rec.task_id)
+
+        self._set_tools_executed(sid, all_tools_executed)
+
+        if function_calls:
+            partial = "; ".join(cumulative_tool_results) if cumulative_tool_results else "No steps completed."
+            response_text = format_policy_message(
+                "max_steps_stopped",
+                user_message=user_request,
+                detected_language=language,
+                steps=max_tool_iterations,
+                progress=partial,
+            )
+            self._task_mgr.mark_failed(task_rec.task_id, response_text)
+        else:
+            if not response_text or not str(response_text).strip():
+                if cumulative_tool_results:
+                    if any_tool_failed:
+                        response_text = format_policy_message(
+                            "task_error",
+                            user_message=user_request,
+                            detected_language=language,
+                            details="; ".join(cumulative_tool_results),
+                        )
+                    else:
+                        response_text = "Completed actions: " + "; ".join(cumulative_tool_results)
+                else:
+                    response_text = "Task could not be completed."
+
+            if (all_tools_executed and all_tools_failed) or (
+                unrecovered_issue is not None
+                and (has_browser_activity or any(str(t).startswith("browser_") for t in all_tools_executed))
+            ):
+                self._task_mgr.mark_failed(task_rec.task_id, str(unrecovered_issue or response_text))
+            else:
+                self._task_mgr.mark_completed(task_rec.task_id, result=str(response_text))
 
         try:
             from backend.api.routes.stream import broadcast_agent_state_sync
@@ -543,108 +1903,29 @@ class ChatOrchestrator:
         except Exception:
             pass
 
-        # --- 6. Record Assistant Reply in SessionManager (RAM) ---
         try:
-            self._session_mgr.add_message("assistant", response_text, session_id=session_id)
+            self._record_assistant_turn(
+                sid,
+                str(response_text),
+                owner_id=owner_id,
+                client_message_id=client_message_id,
+                tools_used=all_tools_executed,
+            )
         except Exception as exc:
             logger.exception("SessionManager failed to add assistant response: %s", exc)
 
-        return response_text
+        return str(response_text)
 
-    def handle_stream(
-        self,
-        message: str,
-        history: list[dict[str, str]] | None = None,
-        *,
-        session_id: str | None = None,
-        language: str | None = None,
-        fast_path: bool = False,
-    ):
-        """Process turn and stream Gemini sentence chunks as they generate."""
-        cleaned = (message or "").strip()
-        if not cleaned:
-            raise AIProviderError("Message cannot be empty.")
-
-        # --- 1. Deterministic Fast Path (< 1ms execution) ---
-        if fast_path:
-            fast_res = self._fast_path.evaluate(cleaned, language=language)
-            if fast_res.matched:
-                logger.info("[ORCH STREAM] Turn served via Fast Path: tool=%s", fast_res.tool_name)
-                self._last_tools_executed = [fast_res.tool_name] if fast_res.tool_name else []
-                self._session_mgr.add_message("user", cleaned, session_id=session_id)
-                self._session_mgr.add_message("assistant", fast_res.spoken_reply, session_id=session_id)
-                yield fast_res.spoken_reply
-                return
-
-        # --- 2. Memory classification & conflict resolution (Dispatched to background) ---
-        mem_fut = self._async_process_memory(cleaned)
-        if mem_fut:
-            try:
-                mem_fut.result(timeout=0.01)
-            except concurrent.futures.TimeoutError:
-                pass
-
-        # --- 3. Record User Turn in SessionManager (RAM) ---
+    def clear_session(self, session_id: str | None = None, *, owner_id: str | None = None) -> None:
+        """Clear active conversation history without deleting SQLite long-term memories."""
+        sid = (session_id or "").strip() or "default"
         try:
-            if history and not self._session_mgr.get_history(session_id):
-                for turn in history:
-                    r = turn.get("role", "user")
-                    c = turn.get("content", "")
-                    if c:
-                        self._session_mgr.add_message(r, c, session_id=session_id)
-            self._session_mgr.add_message("user", cleaned, session_id=session_id)
-        except Exception as exc:
-            logger.exception("SessionManager failed to add user message: %s", exc)
-
-        try:
-            recent_history = self._session_mgr.get_recent_history(limit=8, session_id=session_id)
-            if recent_history and recent_history[-1].get("content") == cleaned:
-                recent_history = recent_history[:-1]
-        except Exception as exc:
-            recent_history = (history or [])[-8:]
-
-        try:
-            context_data = self._context_mgr.retrieve_context(cleaned)
-            retrieved_memories = context_data.get("memories", [])
-        except Exception as exc:
-            retrieved_memories = []
-
-        profile = self._profiles.get()
-        memory_brief = _format_context_brief(profile, retrieved_memories)
-
-        if language:
-            lang_norm = language.strip().lower()
-            if lang_norm in ("en", "en-in"):
-                memory_brief += (
-                    "\n\nCURRENT UTTERANCE LANGUAGE: The user spoke English. "
-                    "You MUST reply in clear English. Do NOT use Telugu."
-                )
-            elif lang_norm in ("te", "te-in"):
-                memory_brief += (
-                    "\n\nCURRENT UTTERANCE LANGUAGE: The user spoke Telugu. "
-                    "You MUST reply in natural Telugu script (తెలుగు లిపి). Do NOT translate unless asked."
-                )
-            elif lang_norm in ("mixed", "te-en"):
-                memory_brief += (
-                    "\n\nCURRENT UTTERANCE LANGUAGE: The user spoke mixed Telugu+English. "
-                    "Mirror their mixed Telugu+English naturally without forcing translation."
-                )
-
-        full_reply_parts: list[str] = []
-        for text_chunk in self._provider.generate_reply_stream(cleaned, history=recent_history, memory_brief=memory_brief):
-            full_reply_parts.append(text_chunk)
-            yield text_chunk
-
-        full_text = " ".join(full_reply_parts)
-        try:
-            self._session_mgr.add_message("assistant", full_text, session_id=session_id)
-        except Exception as exc:
-            logger.exception("SessionManager failed to add assistant streaming response: %s", exc)
-
-    def clear_session(self, session_id: str | None = None) -> None:
-        """Clear active RAM conversation history without deleting SQLite memories."""
-        self._pending_confirmation = None
-        self._session_mgr.clear_session(session_id)
+            self._set_pending_confirmation(sid, None, owner_id=owner_id or "local")
+        except PermissionError:
+            raise
+        except Exception:
+            pass
+        self._session_mgr.clear_session(sid)
 
     def _persist_memory(self, classification: ClassificationResult, user_utterance: str) -> None:
         """Resolve conflict rules before mutating SQLite database tables."""

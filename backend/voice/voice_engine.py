@@ -10,6 +10,7 @@ import threading
 from typing import Any, Callable
 
 from backend.agent.agent_orchestrator import AgentOrchestrator
+from backend.agent.task_state import TaskState, TaskStateManager, get_task_state_manager
 from backend.core.logging import get_logger
 from backend.memory.managers.chat_orchestrator import ChatOrchestrator
 from backend.voice.acknowledgment import get_in_progress_acknowledgment
@@ -40,8 +41,19 @@ class RealTimeVoiceEngine:
         on_state_change: Callable[[VoiceState, str], None] | None = None,
         on_audio_level: Callable[[float], None] | None = None,
         tts_service: Any | None = None,
+        task_state_manager: TaskStateManager | None = None,
     ) -> None:
         self._orchestrator = orchestrator or ChatOrchestrator()
+        orch_task_mgr = getattr(self._orchestrator, "task_state_manager", None)
+        if isinstance(task_state_manager, TaskStateManager):
+            self._task_mgr = task_state_manager
+        elif isinstance(orch_task_mgr, TaskStateManager):
+            self._task_mgr = orch_task_mgr
+            if orchestrator is None:
+                self._task_mgr.reconcile_interrupted_tasks()
+        else:
+            self._task_mgr = get_task_state_manager()
+            self._task_mgr.reconcile_interrupted_tasks()
         self._agent_orchestrator = agent_orchestrator or AgentOrchestrator(
             ai_provider=getattr(self._orchestrator, "_provider", getattr(self._orchestrator, "_gemini", None)),
         )
@@ -104,6 +116,16 @@ class RealTimeVoiceEngine:
     def is_active_listening(self) -> bool:
         """Return True if engine is in active conversation mode."""
         return self._is_active_listening
+
+    @property
+    def task_state(self) -> TaskState:
+        """Return the active TaskState tracked separately from conversation state."""
+        return self._task_mgr.get_state()
+
+    @property
+    def has_active_task(self) -> bool:
+        """Return True while a multi-step task is PENDING or RUNNING."""
+        return self._task_mgr.has_active_task()
 
     def set_tts_service(self, tts_service: Any) -> None:
         """Bind active TTSService instance to voice engine for direct playback cancellation."""
@@ -168,6 +190,7 @@ class RealTimeVoiceEngine:
         with self._lock:
             self._barge_in_triggered = True
 
+        self._task_mgr.cancel_active_task(reason="Interrupted by user.")
         logger.info("[BARGE-IN] clearing queue")
         self._vad.reset()
 
@@ -204,16 +227,28 @@ class RealTimeVoiceEngine:
             )
 
         # BARGE-IN DETECTION: User speech detected while assistant is speaking
-        if speech_detected and (self.state == VoiceState.SPEAKING or is_playing):
+        if speech_detected and (self.state == VoiceState.SPEAKING or is_playing) and self.state != VoiceState.INTERRUPTED:
             logger.info("[BARGE] triggered ([VAD] speech=True during SPEAKING rms=%.1f)", rms)
             self.interrupt_playback()
 
-    def speak(self, text: str, *, bg: bool = True, language: str | None = None) -> None:
+    def speak(
+        self,
+        text: str,
+        *,
+        bg: bool = True,
+        language: str | None = None,
+        wait_for_task: bool = False,
+    ) -> None:
         """Authoritative text-to-speech output: Speaks response while enabling full-duplex barge-in monitoring."""
+        def _finish_speak_state() -> None:
+            if wait_for_task or self.has_active_task:
+                self.set_state(VoiceState.PERFORMING_TASK, "Continuing task execution...")
+            elif self.state in (VoiceState.SPEAKING, VoiceState.INTERRUPTED) or not self._tts_service:
+                self.set_state(VoiceState.LISTENING, "Speak naturally, I'm always here.")
+
         cleaned = (text or "").strip()
         if not cleaned:
-            if self.state != VoiceState.LISTENING:
-                self.set_state(VoiceState.LISTENING, "Speak naturally, I'm always here.")
+            _finish_speak_state()
             return
 
         if self._tts_service:
@@ -233,8 +268,7 @@ class RealTimeVoiceEngine:
                         logger.warning("[TTS] error in background speak: %s", exc)
                     finally:
                         logger.info("[TTS] end")
-                        if self.state in (VoiceState.SPEAKING, VoiceState.INTERRUPTED):
-                            self.set_state(VoiceState.LISTENING, "Speak naturally, I'm always here.")
+                        _finish_speak_state()
 
                 threading.Thread(target=_bg_speak, daemon=True).start()
             else:
@@ -244,10 +278,9 @@ class RealTimeVoiceEngine:
                     logger.warning("[TTS] error in synchronous speak: %s", exc)
                 finally:
                     logger.info("[TTS] end")
-                    if self.state in (VoiceState.SPEAKING, VoiceState.INTERRUPTED):
-                        self.set_state(VoiceState.LISTENING, "Speak naturally, I'm always here.")
+                    _finish_speak_state()
         else:
-            self.set_state(VoiceState.LISTENING, "Speak naturally, I'm always here.")
+            _finish_speak_state()
 
     def process_turn_with_wake_word(
         self,
@@ -413,7 +446,10 @@ class RealTimeVoiceEngine:
             response_parts.append(full_resp)
 
         final_response_text = " ".join(response_parts)
-        self.set_state(VoiceState.LISTENING, "Turn completed, auto-listening")
+        if self._task_mgr.has_active_task(session_id):
+            self.set_state(VoiceState.PERFORMING_TASK, "Task still active; awaiting completion")
+        else:
+            self.set_state(VoiceState.LISTENING, "Turn completed, auto-listening")
 
         return {
             "user_text": cleaned,

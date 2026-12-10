@@ -1,24 +1,47 @@
-# Backend — API brain
+# Core Backend — API, Configuration & Validation
 fastapi>=0.115.0
 uvicorn[standard]>=0.32.0
+pydantic>=2.6.0
 pydantic-settings>=2.6.0
+python-dotenv>=1.0.0
+cryptography>=42.0.0
+qrcode>=7.4.0
+PyYAML>=6.0.0
+
+# AI Providers & HTTP Clients
 google-genai>=1.0.0
-
-# Frontend — HTTP client to local API
 httpx>=0.27.0
+requests>=2.31.0
 
-# Speech
+# Speech & Audio
 SpeechRecognition>=3.10.0
 pyttsx3>=2.90
 edge-tts>=6.1.0
 pygame>=2.5.0
-# PyAudio: on Windows, if pip fails, install a wheel matching your Python version
-# Example: pip install pipwin && pipwin install pyaudio
+# PyAudio: on Windows, install a wheel matching your Python version if pip build fails
 PyAudio>=0.2.14
 
-# GUI
+# Desktop GUI & Vision
 customtkinter>=5.2.0
-
-# Vision & Camera
 opencv-python>=4.8.0
 pillow>=10.0.0
+numpy>=1.26.0
+
+# Desktop Automation Tools
+PyAutoGUI>=0.9.54
+PyGetWindow>=0.0.9
+pyperclip>=1.8.0
+playwright>=1.50.0
+
+# Windows Platform Integration (skipped automatically on non-Windows hosts)
+pywin32>=306; sys_platform == "win32"
+
+# Google Workspace Integrations (Gmail / Calendar)
+google-api-python-client>=2.100.0
+google-auth>=2.20.0
+
+# Optional / Enhanced Document & OCR Extras (code already includes graceful fallbacks):
+# pypdf>=4.0.0
+# pytesseract>=0.3.10
+# psutil>=5.9.0
+# pytest>=8.0.0

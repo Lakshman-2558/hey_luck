@@ -1,0 +1,258 @@
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import App from "../App";
+import type { DesktopAPIClient } from "../services/apiClient";
+import type { VisualizationSpec } from "../types/assistant";
+
+function createMockClient(overrides: Partial<DesktopAPIClient> = {}): DesktopAPIClient {
+  return {
+    getBaseUrl: vi.fn().mockReturnValue("http://127.0.0.1:8000"),
+    getClientId: vi.fn().mockReturnValue("win_test_1"),
+    resolveRuntimeUrl: vi.fn().mockResolvedValue("http://127.0.0.1:8000"),
+    getHealth: vi.fn().mockResolvedValue({ status: "ok", privacy_mode: "NORMAL" }),
+    ensureToken: vi.fn().mockResolvedValue("hlk.mock.token"),
+    listSessions: vi.fn().mockResolvedValue([]),
+    listArchivedSessions: vi.fn().mockResolvedValue([]),
+    createSession: vi.fn().mockResolvedValue({
+      session_id: "sess-1",
+      owner_id: "local",
+      title: "Desktop Session",
+      status: "active",
+      started_at: new Date().toISOString(),
+      last_activity_at: new Date().toISOString(),
+      has_pending_confirmation: false,
+      updated_at: new Date().toISOString(),
+    }),
+    getVoiceStatus: vi.fn().mockResolvedValue({
+      active: false,
+      paused: false,
+      mic_capturing: false,
+      state: "IDLE",
+      message: "Standby",
+      audio_level: 0,
+      seq: 1,
+    }),
+    sendHeartbeat: vi.fn().mockResolvedValue(undefined),
+    heartbeatVoice: vi.fn().mockResolvedValue({
+      active: true,
+      paused: false,
+      mic_capturing: true,
+      state: "LISTENING",
+      message: "Listening...",
+      audio_level: 0.1,
+    }),
+    chatStream: vi.fn().mockImplementation(async (_params, onChunk) => {
+      onChunk("Here is ", "Here is ");
+      onChunk("your answer.", "Here is your answer.");
+      return { fullText: "Here is your answer.", sessionId: "sess-1" };
+    }),
+    detectVisualization: vi.fn().mockResolvedValue({
+      requested: false,
+      kind: "none",
+      reason: "Standard reply",
+      confidence: 0,
+    }),
+    generateVisualization: vi.fn(),
+    startVoice: vi.fn().mockResolvedValue({
+      active: true,
+      paused: false,
+      mic_capturing: true,
+      state: "LISTENING",
+      message: "Listening...",
+      voice_session_id: "vs_1",
+      seq: 2,
+      audio_level: 0.2,
+    }),
+    stopVoice: vi.fn().mockResolvedValue({
+      active: false,
+      paused: false,
+      mic_capturing: false,
+      state: "IDLE",
+      message: "Standby",
+      seq: 3,
+      audio_level: 0,
+    }),
+    stopVoiceKeepalive: vi.fn(),
+    setPrivacyMode: vi.fn().mockResolvedValue({ privacy_mode: "PRIVATE" }),
+    listDevices: vi.fn().mockResolvedValue([]),
+    getBrowserState: vi.fn().mockResolvedValue({ active: false, browser_state: null }),
+    closeBrowserSession: vi.fn().mockResolvedValue({ closed: true, session_id: "sess-1" }),
+    ...overrides,
+  } as unknown as DesktopAPIClient;
+}
+
+describe("Hey Luck Desktop UI & Lifecycle", () => {
+  it("renders two-panel layout with Standby status and Mic Off when idle", async () => {
+    const client = createMockClient();
+    render(<App client={client} disableWebSocket />);
+
+    expect(await screen.findByTestId("orb-stage")).toBeInTheDocument();
+    expect(screen.getByTestId("conversation-panel")).toBeInTheDocument();
+    expect(await screen.findByTestId("assistant-status-pill")).toHaveTextContent("Standby");
+    expect(screen.getByTestId("mic-status-pill")).toHaveTextContent("Mic Off");
+  });
+
+  it("streams assistant response progressively and stays in Standby without faking Listening", async () => {
+    const client = createMockClient();
+    render(<App client={client} disableWebSocket />);
+
+    const input = await screen.findByLabelText("Message Hey Luck");
+    fireEvent.change(input, { target: { value: "Hello Hey Luck" } });
+    fireEvent.click(screen.getByLabelText("Send message"));
+
+    expect(await screen.findByText("Hello Hey Luck")).toBeInTheDocument();
+    expect(await screen.findByText("Here is your answer.")).toBeInTheDocument();
+
+    // Must return to Standby (not falsely Listening) when mic is off
+    expect(screen.getByTestId("assistant-status-pill")).toHaveTextContent("Standby");
+    expect(screen.getByTestId("mic-status-pill")).toHaveTextContent("Mic Off");
+  });
+
+  it("shows Disconnected state when backend is unreachable instead of falsely showing Listening", async () => {
+    const client = createMockClient({
+      getHealth: vi.fn().mockRejectedValue(new Error("ECONNREFUSED")),
+    });
+    render(<App client={client} disableWebSocket />);
+
+    expect(await screen.findByTestId("connection-badge")).toHaveTextContent("Disconnected");
+    expect(screen.getByTestId("assistant-status-pill")).toHaveTextContent("Disconnected");
+    expect(screen.getByTestId("mic-status-pill")).toHaveTextContent("Backend Offline");
+    expect(screen.getByTestId("conversation-subtitle")).toHaveTextContent("Backend disconnected");
+  });
+
+  it("transitions Orb to Visualization Workspace (including steps view) and restores Orb on close", async () => {
+    const stepsSpec: VisualizationSpec = {
+      id: "viz_steps_1",
+      title: "How DNS Works",
+      subtitle: "Step-by-step lookup",
+      type: "steps",
+      kind: "visual_explanation",
+      steps: [
+        { step_number: 1, title: "Local Cache", description: "Checks browser cache.", tag: "Local" },
+        { step_number: 2, title: "Resolver", description: "Queries recursive resolver.", tag: "DNS" },
+      ],
+      summary: "DNS translates domain names to IP addresses.",
+    };
+
+    const client = createMockClient({
+      detectVisualization: vi.fn().mockResolvedValue({
+        requested: true,
+        kind: "visual_explanation",
+        reason: "Matched visual explanation",
+        confidence: 0.95,
+      }),
+      generateVisualization: vi.fn().mockResolvedValue(stepsSpec),
+    });
+
+    render(<App client={client} disableWebSocket />);
+
+    const input = await screen.findByLabelText("Message Hey Luck");
+    fireEvent.change(input, { target: { value: "Explain how DNS works visually" } });
+    fireEvent.click(screen.getByLabelText("Send message"));
+
+    expect(await screen.findByTestId("visualization-workspace")).toBeInTheDocument();
+    expect(await screen.findByTestId("steps-visual-container")).toBeInTheDocument();
+    expect(screen.getByTestId("conversation-panel")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByLabelText("Close visualization"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("visualization-workspace")).not.toBeInTheDocument();
+      expect(screen.getByTestId("orb-stage")).toBeInTheDocument();
+    });
+  });
+
+  it("starts and stops real backend mic session and triggers keepalive stop on window close", async () => {
+    const client = createMockClient();
+    render(<App client={client} disableWebSocket />);
+
+    const micBtn = await screen.findByLabelText("Start microphone");
+    fireEvent.click(micBtn);
+
+    await waitFor(() => {
+      expect(client.startVoice).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("assistant-status-pill")).toHaveTextContent("Listening");
+      expect(screen.getByTestId("mic-status-pill")).toHaveTextContent("Mic Capturing");
+    });
+
+    // Simulate frontend window close (pagehide) while mic is active
+    act(() => {
+      window.dispatchEvent(new Event("pagehide"));
+    });
+    expect(client.stopVoiceKeepalive).toHaveBeenCalledTimes(1);
+
+    // Explicit mic off stops voice cleanly
+    fireEvent.click(screen.getByLabelText("Mute microphone"));
+    await waitFor(() => {
+      expect(client.stopVoice).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("assistant-status-pill")).toHaveTextContent("Mic Off");
+      expect(screen.getByTestId("mic-status-pill")).toHaveTextContent("Mic Off");
+    });
+  });
+
+  it("renders persistent browser task state, confirmation controls, and closes cleanly", async () => {
+    const client = createMockClient({
+      getBrowserState: vi.fn().mockResolvedValue({
+        active: true,
+        browser_state: {
+          task_id: "btask_1",
+          session_id: "sess-1",
+          owner_id: "local",
+          original_goal: "Order chicken fried rice",
+          plan_steps: ["Search", "Select", "Checkout"],
+          current_step_index: 2,
+          completed_steps: ["Opened Golden Dragon", "Added Chicken Fried Rice"],
+          pending_steps: ["Confirm"],
+          current_url: "http://127.0.0.1:9000/checkout",
+          current_title: "Checkout — Golden Dragon",
+          active_tab_id: "tab_1",
+          tabs: [
+            {
+              tab_id: "tab_1",
+              url: "http://127.0.0.1:9000/checkout",
+              title: "Checkout — Golden Dragon",
+              is_active: true,
+              created_at: new Date().toISOString(),
+            },
+          ],
+          last_search_query: "fried rice",
+          search_results: [],
+          selected_options: { restaurant: "Golden Dragon", item: "Chicken Fried Rice" },
+          cart_or_form_state: { items: ["Chicken Fried Rice x1"], total: "$14.50" },
+          status: "waiting_confirmation",
+          errors: [],
+          recovery_attempts: 0,
+          pending_confirmation: {
+            tool_name: "browser_confirm_submit",
+            prompt: "Confirm placing your $14.50 order at Golden Dragon?",
+            summary: "Chicken Fried Rice x1 — $14.50",
+          },
+          final_outcome: null,
+          last_screenshot_b64: null,
+          has_blocker: false,
+          blocker_reason: "",
+          updated_at: new Date().toISOString(),
+        },
+      }),
+    });
+
+    render(<App client={client} disableWebSocket />);
+
+    expect(await screen.findByTestId("browser-task-panel")).toBeInTheDocument();
+    expect(screen.getByText(/Order chicken fried rice/i)).toBeInTheDocument();
+    expect(screen.getByTestId("browser-confirmation-banner")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText("Approve & Execute"));
+    await waitFor(() => {
+      expect(client.chatStream).toHaveBeenCalledWith(
+        expect.objectContaining({ message: "Yes, confirm and proceed" }),
+        expect.any(Function)
+      );
+    });
+
+    fireEvent.click(screen.getByLabelText("Close browser session"));
+    await waitFor(() => {
+      expect(client.closeBrowserSession).toHaveBeenCalledWith("sess-1");
+      expect(screen.queryByTestId("browser-task-panel")).not.toBeInTheDocument();
+    });
+  });
+});

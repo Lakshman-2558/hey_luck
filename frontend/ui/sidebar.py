@@ -15,6 +15,7 @@ class SidebarRail(ctk.CTkFrame):
         ("Chat", "💬", "Live Conversation"),
         ("Memory", "🧊", "Structured Memory"),
         ("History", "🕒", "Session History"),
+        ("Devices", "📱", "Registered Devices"),
     ]
 
     def __init__(self, master: Any, on_nav_select: Callable[[str], None] | None = None, **kwargs: Any) -> None:
@@ -87,7 +88,8 @@ class SidebarRail(ctk.CTkFrame):
         settings_btn.grid(row=len(self.NAV_ITEMS) + 3, column=0, pady=(0, 20))
         self._buttons["Settings"] = settings_btn
 
-    def _select_tab(self, tab_name: str) -> None:
+    def set_active_tab(self, tab_name: str) -> None:
+        """Update visual active highlight in sidebar without triggering navigation callback."""
         self._active_tab = tab_name
         for label, btn in self._buttons.items():
             if label == tab_name:
@@ -95,5 +97,7 @@ class SidebarRail(ctk.CTkFrame):
             else:
                 btn.configure(fg_color="transparent", text_color="#64748B")
 
+    def _select_tab(self, tab_name: str) -> None:
+        self.set_active_tab(tab_name)
         if self._on_nav_select:
             self._on_nav_select(tab_name)

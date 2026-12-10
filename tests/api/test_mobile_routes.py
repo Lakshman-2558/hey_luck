@@ -20,16 +20,32 @@ from backend.core.network import (
 from backend.main import app
 from backend.platform.manager import get_platform_manager, reset_platform_manager
 from backend.platform.types import PlatformType
-from backend.security import PrivacyMode, get_security_manager, reset_security_manager
+from backend.security import (
+    PrivacyMode,
+    get_security_manager,
+    get_token_manager,
+    reset_rate_limiter,
+    reset_security_manager,
+    reset_token_manager,
+)
 
 
 @pytest.fixture(autouse=True)
 def clean_state():
     reset_platform_manager()
     reset_security_manager()
+    reset_token_manager()
+    reset_rate_limiter()
     yield
     reset_platform_manager()
     reset_security_manager()
+    reset_token_manager()
+    reset_rate_limiter()
+
+
+def _auth_client() -> TestClient:
+    token, _ = get_token_manager().issue_token(subject="test-mobile", scope="mobile")
+    return TestClient(app, headers={"Authorization": f"Bearer {token}"})
 
 
 class TestMobileNetworkAndConfig:
@@ -97,7 +113,7 @@ class TestMobileCameraVision:
         return base64.b64encode(buf.getvalue()).decode("ascii")
 
     def test_mobile_camera_analyze_valid_frame(self):
-        client = TestClient(app)
+        client = _auth_client()
         b64_frame = self._create_sample_jpeg_base64(width=32, height=32, color="green")
 
         with patch("backend.ai.get_ai_manager") as mock_ai:
@@ -118,7 +134,7 @@ class TestMobileCameraVision:
         sec = get_security_manager()
         sec.set_privacy_mode(PrivacyMode.BLACKOUT)
 
-        client = TestClient(app)
+        client = _auth_client()
         b64_frame = self._create_sample_jpeg_base64()
 
         resp = client.post(
@@ -131,7 +147,7 @@ class TestMobileCameraVision:
         assert "disabled in blackout" in data["description"].lower()
 
     def test_mobile_camera_analyze_oversized_rejection(self):
-        client = TestClient(app)
+        client = _auth_client()
         # 2.5 MB of dummy base64 data
         oversized = base64.b64encode(b"x" * (2500 * 1024)).decode("ascii")
 
@@ -143,7 +159,7 @@ class TestMobileCameraVision:
         assert "exceeds the 2mb limit" in resp.json()["detail"].lower()
 
     def test_mobile_camera_analyze_invalid_payload(self):
-        client = TestClient(app)
+        client = _auth_client()
         resp = client.post(
             "/api/v1/mobile/camera/analyze",
             json={"frame": "not_a_valid_image_base64_string_here"},
@@ -156,20 +172,23 @@ class TestMobileTTSAndVoice:
         sec = get_security_manager()
         sec.set_privacy_mode(PrivacyMode.BLACKOUT)
 
-        client = TestClient(app)
+        client = _auth_client()
         resp = client.post("/api/v1/mobile/tts", json={"text": "Hello there"})
         assert resp.status_code == 403
         assert "blackout" in resp.json()["detail"].lower()
 
     def test_mobile_tts_synthesis_success(self):
-        client = TestClient(app)
+        client = _auth_client()
         # Mock communicate in edge_tts to return synthetic MP3 audio bytes
         mock_chunk = {"type": "audio", "data": b"ID3\x03\x00\x00\x00synthetic_mp3_audio_frame"}
 
         async def _mock_stream():
             yield mock_chunk
 
-        with patch("edge_tts.Communicate") as mock_comm:
+        mock_settings = MagicMock(tts_engine="edge")
+        with patch("backend.core.config.get_settings", return_value=mock_settings), patch(
+            "edge_tts.Communicate"
+        ) as mock_comm:
             instance = MagicMock()
             instance.stream = _mock_stream
             mock_comm.return_value = instance
@@ -179,10 +198,34 @@ class TestMobileTTSAndVoice:
             assert resp.headers["content-type"] == "audio/mpeg"
             assert resp.content == mock_chunk["data"]
 
+    def test_mobile_tts_elevenlabs_primary_when_configured(self):
+        client = _auth_client()
+        mock_settings = MagicMock(tts_engine="elevenlabs")
+        with patch("backend.core.config.get_settings", return_value=mock_settings), patch(
+            "backend.voice.streaming_tts.ElevenLabsStreamingTTS.stream_text",
+            return_value=iter([b"ID3_ELEVEN_CHUNK"]),
+        ):
+            resp = client.post("/api/v1/mobile/tts", json={"text": "Hello from ElevenLabs"})
+            assert resp.status_code == 200
+            assert resp.headers["content-type"] == "audio/mpeg"
+            assert resp.content == b"ID3_ELEVEN_CHUNK"
+
+    def test_mobile_tts_gemini_primary_when_configured(self):
+        client = _auth_client()
+        mock_settings = MagicMock(tts_engine="gemini")
+        with patch("backend.core.config.get_settings", return_value=mock_settings), patch(
+            "backend.voice.gemini_tts.GeminiTTSService.synthesize_bytes",
+            return_value=(b"RIFF\x24\x00\x00\x00WAVE", "audio/wav"),
+        ):
+            resp = client.post("/api/v1/mobile/tts", json={"text": "Hello from Gemini Fola"})
+            assert resp.status_code == 200
+            assert resp.headers["content-type"] == "audio/wav"
+            assert resp.content.startswith(b"RIFF")
+
 
 class TestMobileStreamWebSocket:
     def test_stream_websocket_handshake(self):
-        client = TestClient(app)
+        client = _auth_client()
         with client.websocket_connect("/api/v1/stream") as ws:
             init_data = ws.receive_json()
             assert init_data["type"] == "privacy_mode"
@@ -198,7 +241,7 @@ class TestMobileStreamWebSocket:
         pm = get_platform_manager()
         pm.set_platform_type(PlatformType.MOBILE)
 
-        client = TestClient(app)
+        client = _auth_client()
         with client.websocket_connect("/api/v1/stream") as ws:
             _ = ws.receive_json()  # init event
 
@@ -244,9 +287,7 @@ class TestMobileSSLAndVoiceTranscription:
         assert key2 == key_file
 
     def test_mobile_voice_transcribe_endpoint(self):
-        from backend.main import app
-
-        client = TestClient(app)
+        client = _auth_client()
         # Create a mock 100-byte audio payload
         dummy_audio = b"RIFF" + b"\x00" * 96
         b64_audio = base64.b64encode(dummy_audio).decode("ascii")
@@ -275,7 +316,7 @@ class TestMobileSSLAndVoiceTranscription:
         original_mode = sec.privacy_mode
         try:
             sec.set_privacy_mode(PrivacyMode.BLACKOUT)
-            client = TestClient(app)
+            client = _auth_client()
             dummy_audio = b"RIFF" + b"\x00" * 96
             b64_audio = base64.b64encode(dummy_audio).decode("ascii")
 

@@ -34,7 +34,9 @@ from frontend.services.api_client import APIClient, APIClientError
 from frontend.services.stt_service import STTService, STTServiceCancelled, STTServiceError
 from frontend.services.tts_service import TTSService, TTSServiceError
 from frontend.ui.ai_orb import AIOrbWidget
+from frontend.ui.devices_panel import DevicesPanel
 from frontend.ui.live_conversation import LiveConversationPanel
+from frontend.ui.session_history_panel import SessionHistoryPanel
 from frontend.ui.sidebar import SidebarRail
 
 logger = get_logger(__name__)
@@ -81,10 +83,14 @@ class MainWindow(ctk.CTk):
         self._stt = stt_service or STTService(auto_initialize=False)
         self._tts = tts_service or TTSService()
         self._history: list[dict[str, str]] = []
+        self._session_id: str | None = None
+        self._viewing_archived_session_id: str | None = None
         settings = get_settings()
         self._assistant_name = settings.assistant_name
         self._loop_active = True
         self._mic_paused = False
+        self._closing = False
+        self._quit_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._mic_resume_event = threading.Event()
         self._mic_resume_event.set()
@@ -108,8 +114,9 @@ class MainWindow(ctk.CTk):
             tts_service=self._tts,
         )
 
-        # Build user interface
+        # Build user interface and bind clean window-close handler
         self._build_layout()
+        self.protocol("WM_DELETE_WINDOW", self._on_quit)
 
         # Subscribe to SecurityManager privacy mode changes
         try:
@@ -353,9 +360,40 @@ class MainWindow(ctk.CTk):
             text_color="#64748B",
         ).pack(side="right")
 
-        # 3. Right Floating Live Conversation Panel (Secondary & Subtle)
-        self._conversation_panel = LiveConversationPanel(self)
+        # 3. Right Floating Live Conversation Panel & Session History Panel (toggled cleanly)
+        self._conversation_panel = LiveConversationPanel(
+            self,
+            on_unarchive_current=self._desktop_unarchive_viewed_session,
+            on_open_history=lambda: self._on_nav_select("History"),
+        )
         self._conversation_panel.grid(row=0, column=2, sticky="nsew", padx=(0, 16), pady=16)
+
+        self._history_panel = SessionHistoryPanel(
+            self,
+            on_open_active=self._desktop_open_active_session,
+            on_open_archived=self._desktop_open_archived_session,
+            on_new_session=self._desktop_new_session,
+            on_rename_session=self._desktop_rename_session,
+            on_archive_session=self._desktop_archive_session,
+            on_unarchive_session=self._desktop_unarchive_session,
+            on_delete_session=self._desktop_delete_session,
+            on_refresh=self._refresh_sessions_async,
+            on_close=lambda: self._on_nav_select("Chat"),
+        )
+        self._history_panel.grid(row=0, column=2, sticky="nsew", padx=(0, 16), pady=16)
+        self._history_panel.grid_remove()
+
+        self._devices_panel = DevicesPanel(
+            self,
+            on_pair_device=self._api.create_pairing_code,
+            on_rename_device=self._desktop_rename_device,
+            on_revoke_device=self._desktop_revoke_device,
+            on_remove_device=self._desktop_remove_device,
+            on_refresh=self._refresh_devices_async,
+            on_close=lambda: self._on_nav_select("Chat"),
+        )
+        self._devices_panel.grid(row=0, column=2, sticky="nsew", padx=(0, 16), pady=16)
+        self._devices_panel.grid_remove()
 
     # -------------------------------------------------------------------------
     # Camera Control & Lifecycle Methods
@@ -704,6 +742,35 @@ class MainWindow(ctk.CTk):
 
     def _continuous_voice_worker(self) -> None:
         """Autonomous Hands-Free Voice Loop: Startup Greeting ➔ Auto-Listening ➔ Turn Loop."""
+        # Register desktop device identity & start presence heartbeat
+        try:
+            self._api.start_heartbeat()
+        except Exception as exc:
+            logger.debug("Desktop device heartbeat startup notice: %s", exc)
+
+        # 0. Attach or Resume Persistent Backend Session
+        try:
+            active_sessions = self._api.list_sessions(status="active", include_archived=False, limit=1)
+            if active_sessions:
+                detail = self._api.resume_session(active_sessions[0]["session_id"])
+            else:
+                detail = self._api.create_session(title="Desktop Session")
+            self._session_id = detail.get("session_id")
+            for turn in (detail.get("history") or [])[-20:]:
+                role = str(turn.get("role") or "user")
+                content = str(turn.get("content") or "")
+                if not content:
+                    continue
+                self._history.append({"role": role, "content": content})
+                speaker = "You" if role == "user" else self._assistant_name
+                is_user = role == "user"
+                self._ui(lambda s=speaker, c=content, u=is_user: self._conversation_panel.add_turn(s, c, is_user=u))
+            if detail.get("needs_reconciliation"):
+                note = "Note: A task from the previous run was interrupted before completion was verified."
+                self._ui(lambda n=note: self._conversation_panel.add_turn(self._assistant_name, n, is_user=False))
+        except Exception as exc:
+            logger.debug("Desktop persistent session initialization skipped: %s", exc)
+
         # 1. Startup Spoken Greeting
         name_part = self._get_user_name_part()
         welcome = WELCOME_MESSAGE.format(
@@ -748,8 +815,8 @@ class MainWindow(ctk.CTk):
                 detected_lang = getattr(self._stt, "last_detected_language", None)
                 turn_tracker.record_stt(time.perf_counter() - t_stt_start)
 
-                # If assistant was speaking, trigger barge-in interruption immediately
-                if self._voice_engine.state == VoiceState.SPEAKING:
+                # If assistant was speaking or performing a task, trigger barge-in interruption immediately
+                if self._voice_engine.state == VoiceState.SPEAKING or getattr(self._voice_engine, "has_active_task", False):
                     t_barge_start = time.perf_counter()
                     self._voice_engine.interrupt_playback()
                     turn_tracker.record_bargein(time.perf_counter() - t_barge_start)
@@ -764,7 +831,10 @@ class MainWindow(ctk.CTk):
                     user_text,
                     history=history_snapshot,
                     language=detected_lang,
+                    session_id=self._session_id,
                 )
+                if getattr(self._api, "session_id", None):
+                    self._session_id = self._api.session_id
                 turn_tracker.record_llm(time.perf_counter() - t_llm_start)
 
                 if tools_used:
@@ -798,7 +868,7 @@ class MainWindow(ctk.CTk):
                 self._voice_engine.set_state(VoiceState.ERROR, str(exc))
                 self._stop_event.wait(timeout=0.5)
             finally:
-                if self._loop_active and not self._mic_paused:
+                if self._loop_active and not self._mic_paused and not getattr(self._voice_engine, "has_active_task", False):
                     self._voice_engine.set_state(VoiceState.LISTENING, "Speak naturally, I'm always here.")
 
     def _toggle_mic(self) -> None:
@@ -838,19 +908,336 @@ class MainWindow(ctk.CTk):
 
     def _on_nav_select(self, tab_name: str) -> None:
         logger.info("Navigation selected tab: %s", tab_name)
+        self._sidebar.set_active_tab(tab_name)
+        if tab_name == "History":
+            self._conversation_panel.grid_remove()
+            self._devices_panel.grid_remove()
+            self._history_panel.grid()
+            self._history_panel.set_loading(True)
+            self._refresh_sessions_async(self._history_panel.current_tab)
+        elif tab_name == "Devices":
+            self._conversation_panel.grid_remove()
+            self._history_panel.grid_remove()
+            self._devices_panel.grid()
+            self._devices_panel.set_loading(True)
+            self._refresh_devices_async()
+        else:
+            self._history_panel.grid_remove()
+            self._devices_panel.grid_remove()
+            self._conversation_panel.grid()
+
+    def _refresh_devices_async(self) -> None:
+        def _worker() -> None:
+            try:
+                items = self._api.list_devices(include_revoked=True)
+                self._ui(lambda: self._devices_panel.set_devices(items))
+            except Exception as exc:
+                msg = str(exc)
+                self._ui(lambda: self._devices_panel.set_devices(None))
+                self._ui(lambda m=msg: self._devices_panel.set_status(m, is_error=True))
+
+        self._run_session_bg(_worker)
+
+    def _desktop_rename_device(self, device_id: str, new_name: str) -> None:
+        self._devices_panel.set_busy(True, "Renaming device…")
+
+        def _worker() -> None:
+            try:
+                self._api.rename_device(device_id, new_name)
+                self._refresh_devices_async()
+                self._ui(lambda: self._devices_panel.set_status("Device renamed.", is_error=False))
+            except Exception as exc:
+                msg = str(exc)
+                self._ui(lambda: self._devices_panel.set_busy(False))
+                self._ui(lambda m=msg: self._devices_panel.set_status(m, is_error=True))
+
+        self._run_session_bg(_worker)
+
+    def _desktop_revoke_device(self, device_id: str) -> None:
+        self._devices_panel.set_busy(True, "Revoking device access…")
+
+        def _worker() -> None:
+            try:
+                self._api.revoke_device(device_id)
+                self._refresh_devices_async()
+                self._ui(lambda: self._devices_panel.set_status("Device access revoked.", is_error=False))
+            except Exception as exc:
+                msg = str(exc)
+                self._ui(lambda: self._devices_panel.set_busy(False))
+                self._ui(lambda m=msg: self._devices_panel.set_status(m, is_error=True))
+
+        self._run_session_bg(_worker)
+
+    def _desktop_remove_device(self, device_id: str) -> None:
+        self._devices_panel.set_busy(True, "Removing device…")
+
+        def _worker() -> None:
+            try:
+                self._api.remove_device(device_id)
+                self._refresh_devices_async()
+                self._ui(lambda: self._devices_panel.set_status("Device removed from registry.", is_error=False))
+            except Exception as exc:
+                msg = str(exc)
+                self._ui(lambda: self._devices_panel.set_busy(False))
+                self._ui(lambda m=msg: self._devices_panel.set_status(m, is_error=True))
+
+        self._run_session_bg(_worker)
+
+    def _run_session_bg(self, fn: Callable[[], None]) -> None:
+        threading.Thread(target=fn, daemon=True).start()
+
+    def _refresh_sessions_async(self, _tab: str = "active") -> None:
+        def _worker() -> None:
+            try:
+                active = self._api.list_sessions(limit=50)
+                archived = self._api.list_archived_sessions(limit=50)
+                self._ui(
+                    lambda: self._history_panel.set_sessions(
+                        active=active,
+                        archived=archived,
+                        current_session_id=self._session_id,
+                    )
+                )
+            except Exception as exc:
+                msg = str(exc)
+                self._ui(lambda m=msg: self._history_panel.set_sessions(active=None, archived=None))
+                self._ui(lambda m=msg: self._history_panel.set_status(m, is_error=True))
+
+        self._run_session_bg(_worker)
+
+    def _render_session_detail_to_panel(self, detail: dict[str, Any], *, read_only: bool = False) -> None:
+        title = str(detail.get("title") or "").strip() or "Today"
+        self._conversation_panel.clear_turns()
+        self._conversation_panel.set_header_title(title)
+        self._conversation_panel.set_archived_mode(read_only)
+        turns = list(detail.get("history") or [])
+        if read_only:
+            self._viewing_archived_session_id = detail.get("session_id")
+        else:
+            self._viewing_archived_session_id = None
+            self._session_id = detail.get("session_id")
+            self._history = [
+                {"role": str(t.get("role") or "user"), "content": str(t.get("content") or "")}
+                for t in turns
+                if t.get("content")
+            ]
+        for turn in turns:
+            role = str(turn.get("role") or "user")
+            content = str(turn.get("content") or "")
+            if not content:
+                continue
+            speaker = "You" if role == "user" else self._assistant_name
+            self._conversation_panel.add_turn(speaker, content, is_user=(role == "user"))
+        self._sidebar.set_active_tab("Chat")
+        self._history_panel.grid_remove()
+        self._devices_panel.grid_remove()
+        self._conversation_panel.grid()
+
+    def _desktop_open_active_session(self, session_id: str) -> None:
+        self._history_panel.set_busy(True, "Opening conversation…")
+
+        def _worker() -> None:
+            try:
+                detail = self._api.resume_session(session_id)
+                self._ui(lambda: self._history_panel.set_busy(False))
+                self._ui(lambda d=detail: self._render_session_detail_to_panel(d, read_only=False))
+            except Exception as exc:
+                msg = str(exc)
+                self._ui(lambda: self._history_panel.set_busy(False))
+                self._ui(lambda m=msg: self._history_panel.set_status(m, is_error=True))
+
+        self._run_session_bg(_worker)
+
+    def _desktop_open_archived_session(self, session_id: str) -> None:
+        self._history_panel.set_busy(True, "Loading archived conversation…")
+
+        def _worker() -> None:
+            try:
+                detail = self._api.get_session(session_id)
+                self._ui(lambda: self._history_panel.set_busy(False))
+                self._ui(lambda d=detail: self._render_session_detail_to_panel(d, read_only=True))
+            except Exception as exc:
+                msg = str(exc)
+                self._ui(lambda: self._history_panel.set_busy(False))
+                self._ui(lambda m=msg: self._history_panel.set_status(m, is_error=True))
+
+        self._run_session_bg(_worker)
+
+    def _desktop_unarchive_viewed_session(self) -> None:
+        sid = self._viewing_archived_session_id
+        if not sid:
+            return
+
+        def _worker() -> None:
+            try:
+                self._api.unarchive_session(sid)
+                detail = self._api.resume_session(sid)
+                self._ui(lambda d=detail: self._render_session_detail_to_panel(d, read_only=False))
+            except Exception as exc:
+                msg = str(exc)
+                self._ui(lambda m=msg: self._history_panel.set_status(m, is_error=True))
+
+        self._run_session_bg(_worker)
+
+    def _desktop_new_session(self) -> None:
+        self._history_panel.set_busy(True, "Creating new conversation…")
+
+        def _worker() -> None:
+            try:
+                created = self._api.create_session(title="Desktop Session")
+                detail = self._api.get_session(created["session_id"])
+                self._ui(lambda: self._history_panel.set_busy(False))
+                self._ui(lambda d=detail: self._render_session_detail_to_panel(d, read_only=False))
+            except Exception as exc:
+                msg = str(exc)
+                self._ui(lambda: self._history_panel.set_busy(False))
+                self._ui(lambda m=msg: self._history_panel.set_status(m, is_error=True))
+
+        self._run_session_bg(_worker)
+
+    def _desktop_rename_session(self, session_id: str, new_title: str) -> None:
+        self._history_panel.set_busy(True, "Renaming…")
+
+        def _worker() -> None:
+            try:
+                self._api.rename_session(session_id, new_title)
+                self._refresh_sessions_async(self._history_panel.current_tab)
+                self._ui(lambda: self._history_panel.set_status("Conversation renamed.", is_error=False))
+            except Exception as exc:
+                msg = str(exc)
+                self._ui(lambda: self._history_panel.set_busy(False))
+                self._ui(lambda m=msg: self._history_panel.set_status(m, is_error=True))
+
+        self._run_session_bg(_worker)
+
+    def _desktop_archive_session(self, session_id: str) -> None:
+        self._history_panel.set_busy(True, "Archiving…")
+
+        def _worker() -> None:
+            try:
+                self._api.archive_session(session_id)
+                if self._session_id == session_id:
+                    self._session_id = None
+                    self._history = []
+                    self._ui(self._conversation_panel.clear_turns)
+                    self._ui(lambda: self._conversation_panel.set_header_title("Today"))
+                self._refresh_sessions_async(self._history_panel.current_tab)
+                self._ui(lambda: self._history_panel.set_status("Conversation archived.", is_error=False))
+            except Exception as exc:
+                msg = str(exc)
+                self._ui(lambda: self._history_panel.set_busy(False))
+                self._ui(lambda m=msg: self._history_panel.set_status(m, is_error=True))
+
+        self._run_session_bg(_worker)
+
+    def _desktop_unarchive_session(self, session_id: str) -> None:
+        self._history_panel.set_busy(True, "Restoring…")
+
+        def _worker() -> None:
+            try:
+                self._api.unarchive_session(session_id)
+                if self._viewing_archived_session_id == session_id:
+                    self._viewing_archived_session_id = None
+                    self._ui(lambda: self._conversation_panel.set_archived_mode(False))
+                self._refresh_sessions_async(self._history_panel.current_tab)
+                self._ui(lambda: self._history_panel.set_status("Conversation restored to Active.", is_error=False))
+            except Exception as exc:
+                msg = str(exc)
+                self._ui(lambda: self._history_panel.set_busy(False))
+                self._ui(lambda m=msg: self._history_panel.set_status(m, is_error=True))
+
+        self._run_session_bg(_worker)
+
+    def _desktop_delete_session(self, session_id: str) -> None:
+        self._history_panel.set_busy(True, "Deleting permanently…")
+
+        def _worker() -> None:
+            try:
+                self._api.delete_session(session_id)
+                if self._session_id == session_id:
+                    self._session_id = None
+                    self._history = []
+                    self._ui(self._conversation_panel.clear_turns)
+                    self._ui(lambda: self._conversation_panel.set_header_title("Today"))
+                if self._viewing_archived_session_id == session_id:
+                    self._viewing_archived_session_id = None
+                    self._ui(self._conversation_panel.clear_turns)
+                    self._ui(lambda: self._conversation_panel.set_archived_mode(False))
+                    self._ui(lambda: self._conversation_panel.set_header_title("Today"))
+                self._refresh_sessions_async(self._history_panel.current_tab)
+                self._ui(lambda: self._history_panel.set_status("Conversation permanently deleted.", is_error=False))
+            except Exception as exc:
+                msg = str(exc)
+                self._ui(lambda: self._history_panel.set_busy(False))
+                self._ui(lambda m=msg: self._history_panel.set_status(m, is_error=True))
+
+        self._run_session_bg(_worker)
 
     def _on_quit(self) -> None:
+        """Idempotent shutdown handler stopping UI workers, audio/STT/TTS, and camera cleanly."""
+        with self._quit_lock:
+            if self._closing:
+                return
+            self._closing = True
+
         self._loop_active = False
         self._stop_event.set()
         self._mic_resume_event.set()
-        self._hide_camera_preview()
+
+        # Cancel & release voice/STT/TTS hardware resources safely
+        try:
+            self._stt.cancel()
+        except Exception:
+            pass
+        try:
+            self._voice_engine.interrupt_playback()
+        except Exception:
+            pass
+        try:
+            self._voice_engine.stop_full_duplex()
+        except Exception:
+            pass
+        try:
+            self._tts.stop()
+        except Exception:
+            pass
+        try:
+            if hasattr(self._stt, "shutdown"):
+                self._stt.shutdown()
+        except Exception:
+            pass
+
+        # Stop camera preview & camera hardware
+        try:
+            self._hide_camera_preview()
+        except Exception:
+            pass
         try:
             self._camera_service.stop()
         except Exception:
             pass
-        self._voice_engine.stop_full_duplex()
-        self._tts.stop()
-        self.destroy()
+
+        # Wait briefly for UI-owned background threads
+        current = threading.current_thread()
+        for thread_attr in ("_worker_thread", "_preview_thread"):
+            th = getattr(self, thread_attr, None)
+            if th is not None and th.is_alive() and th is not current:
+                try:
+                    th.join(timeout=1.0)
+                except Exception:
+                    pass
+
+        # Close API/HTTP client handles if owned
+        try:
+            if hasattr(self._api, "close"):
+                self._api.close()
+        except Exception:
+            pass
+
+        try:
+            self.destroy()
+        except Exception:
+            pass
 
     def _ui(self, callback: Callable[[], None]) -> None:
         """Marshal UI updates onto the Tk main thread."""

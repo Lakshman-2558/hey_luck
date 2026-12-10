@@ -6,21 +6,37 @@ from fastapi.testclient import TestClient
 from backend.main import app
 from backend.platform.manager import get_platform_manager, reset_platform_manager
 from backend.platform.types import PlatformType
-from backend.security import PrivacyMode, get_security_manager, reset_security_manager
+from backend.security import (
+    PrivacyMode,
+    get_security_manager,
+    get_token_manager,
+    reset_rate_limiter,
+    reset_security_manager,
+    reset_token_manager,
+)
 
 
 @pytest.fixture(autouse=True)
 def clean_state():
     reset_platform_manager()
     reset_security_manager()
+    reset_token_manager()
+    reset_rate_limiter()
     yield
     reset_platform_manager()
     reset_security_manager()
+    reset_token_manager()
+    reset_rate_limiter()
+
+
+def _auth_client() -> TestClient:
+    token, _ = get_token_manager().issue_token(subject="test-platform", scope="mobile")
+    return TestClient(app, headers={"Authorization": f"Bearer {token}"})
 
 
 class TestPlatformRoutes:
     def test_get_platform_status(self):
-        client = TestClient(app)
+        client = _auth_client()
         resp = client.get("/api/v1/platform/status")
         assert resp.status_code == 200
         data = resp.json()
@@ -33,7 +49,7 @@ class TestPlatformRoutes:
         pm = get_platform_manager()
         pm.set_platform_type(PlatformType.MOBILE)
 
-        client = TestClient(app)
+        client = _auth_client()
         payload = {
             "battery_level": 0.77,
             "is_charging": False,
@@ -61,7 +77,7 @@ class TestPlatformRoutes:
         pm = get_platform_manager()
         pm.set_platform_type(PlatformType.MOBILE)
 
-        client = TestClient(app)
+        client = _auth_client()
         payload = {
             "contacts": [
                 {"id": "1", "name": "Dave Grohl", "phone_numbers": ["123-456"], "emails": ["dave@foos.com"]}
@@ -77,7 +93,7 @@ class TestPlatformRoutes:
         assert len(search_res) == 1
 
     def test_security_privacy_mode_endpoint(self):
-        client = TestClient(app)
+        client = _auth_client()
         resp = client.post("/api/v1/security/privacy-mode", json={"mode": "BLACKOUT"})
         assert resp.status_code == 200
         assert resp.json() == {"privacy_mode": "BLACKOUT"}

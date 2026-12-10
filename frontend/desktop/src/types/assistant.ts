@@ -1,0 +1,334 @@
+export type VoiceState =
+  | "IDLE"
+  | "STARTING"
+  | "LISTENING"
+  | "PROCESSING"
+  | "ACTING"
+  | "PERFORMING_TASK"
+  | "SPEAKING"
+  | "INTERRUPTED"
+  | "STOPPING"
+  | "ERROR";
+
+export type OrbVisualState = "idle" | "listening" | "thinking" | "speaking";
+
+export type PrivacyMode = "NORMAL" | "PRIVATE" | "BLACKOUT";
+
+export type ConnectionState = "connecting" | "connected" | "reconnecting" | "offline";
+
+export type VisualizationKind =
+  | "diagram"
+  | "flowchart"
+  | "architecture"
+  | "sequence"
+  | "mindmap"
+  | "chart"
+  | "visual_explanation"
+  | "image"
+  | "none";
+
+export type VisualizationRenderType = "mermaid" | "chart" | "svg" | "image" | "steps";
+
+export interface VisualizationStep {
+  step_number: number;
+  title: string;
+  description: string;
+  tag?: string | null;
+}
+
+export interface VisualizationIntent {
+  requested: boolean;
+  kind: VisualizationKind;
+  reason: string;
+  confidence: number;
+}
+
+export interface ChartSeriesItem {
+  key: string;
+  label: string;
+  color: string;
+}
+
+export interface VisualizationSpec {
+  id: string;
+  title: string;
+  subtitle: string;
+  type: VisualizationRenderType;
+  kind: string;
+  mermaid_code?: string | null;
+  chart_type?: "bar" | "line" | "area" | "pie" | null;
+  chart_data?: Array<Record<string, string | number>> | null;
+  chart_x_key?: string | null;
+  chart_series?: ChartSeriesItem[] | null;
+  chart_unit?: string | null;
+  svg_markup?: string | null;
+  image_url?: string | null;
+  steps?: VisualizationStep[] | null;
+  summary?: string;
+  source?: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  timestamp: string;
+  toolsUsed?: string[];
+  streaming?: boolean;
+  visualizationId?: string;
+}
+
+export interface ChatResponse {
+  reply: string;
+  tools_used: string[];
+  metadata?: Record<string, unknown> | null;
+  task_state: string;
+  session_id: string;
+  clarification_pending: boolean;
+  needs_reconciliation: boolean;
+  visualization_intent?: VisualizationIntent | null;
+}
+
+export interface VoiceStatus {
+  active: boolean;
+  paused: boolean;
+  mic_capturing?: boolean;
+  state: VoiceState;
+  message: string;
+  session_id?: string | null;
+  owner_client_id?: string | null;
+  voice_session_id?: string | null;
+  seq?: number;
+  audio_level: number;
+  last_error?: string | null;
+}
+
+export interface SessionSummary {
+  session_id: string;
+  owner_id: string;
+  device_id?: string | null;
+  title?: string | null;
+  status: string;
+  started_at: string;
+  ended_at?: string | null;
+  last_activity_at: string;
+  summary?: string | null;
+  has_pending_confirmation: boolean;
+  updated_at: string;
+}
+
+export interface SessionDetail extends SessionSummary {
+  history: Array<{
+    role: "user" | "assistant";
+    content: string;
+    session_id?: string | null;
+    timestamp: string;
+  }>;
+  needs_reconciliation: boolean;
+}
+
+export interface DeviceSummary {
+  device_id: string;
+  owner_id: string;
+  device_name: string;
+  device_type: string;
+  platform_os: string;
+  status: string;
+  connection_status: string;
+  is_online: boolean;
+  is_current_device: boolean;
+  last_seen_at: string;
+}
+
+export type BrowserTaskStatus =
+  | "idle"
+  | "planning"
+  | "executing"
+  | "paused"
+  | "waiting_for_user"
+  | "waiting_confirmation"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "blocked";
+
+export type BrowserConnectionState =
+  | "disconnected"
+  | "detecting_browser"
+  | "awaiting_authorization"
+  | "connected"
+  | "tab_selected"
+  | "controlling"
+  | "paused"
+  | "reconnecting"
+  | "disconnected_after_failure";
+
+export type BrowserConnectionMode = "user_edge_cdp" | "managed_profile";
+
+export interface EdgeDetectionStatus {
+  cdp_reachable: boolean;
+  edge_running: boolean;
+  cdp_url: string;
+  browser_version?: string;
+  discovered_tabs: BrowserTabInfo[];
+  message: string;
+  setup_instructions?: string;
+}
+
+export interface BrowserTabInfo {
+  tab_id: string;
+  url: string;
+  title: string;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface BrowserSearchResultItem {
+  index: number;
+  title: string;
+  subtitle: string;
+  url: string;
+  element_ref: string;
+  price: string;
+  rating: string;
+}
+
+export interface BrowserTaskState {
+  task_id: string;
+  session_id: string;
+  owner_id: string;
+  task_category?: string;
+  original_goal: string;
+  latest_instruction?: string;
+  requested_items?: string[];
+  baseline_cart_items?: string[];
+  newly_added_items?: string[];
+  restaurant_context?: string;
+  cart_baseline_captured?: boolean;
+  plan_steps: string[];
+  current_step_index: number;
+  completed_steps: string[];
+  pending_steps: string[];
+  current_url: string;
+  current_title: string;
+  active_tab_id?: string | null;
+  tabs: BrowserTabInfo[];
+  last_search_query: string;
+  search_results: BrowserSearchResultItem[];
+  selected_options: Record<string, unknown>;
+  cart_or_form_state: Record<string, unknown>;
+  status: BrowserTaskStatus;
+  connection_state?: BrowserConnectionState;
+  connection_mode?: BrowserConnectionMode;
+  browser_authorized?: boolean;
+  control_active?: boolean;
+  controlled_tab_id?: string | null;
+  controller_role?: "user" | "hey_luck" | string;
+  connection_message?: string;
+  cdp_endpoint?: string;
+  paused_reason?: string;
+  needs_reconciliation?: boolean;
+  errors: string[];
+  recovery_attempts: number;
+  pending_confirmation?: {
+    tool_name?: string;
+    prompt?: string;
+    summary?: string;
+    arguments?: Record<string, unknown>;
+  } | null;
+  final_outcome?: string | null;
+  last_screenshot_b64?: string | null;
+  has_blocker: boolean;
+  blocker_reason: string;
+  updated_at: string;
+}
+
+export type WsServerEvent =
+  | { type: "privacy_mode"; mode: PrivacyMode; platform?: string }
+  | {
+      type: "voice_state";
+      state: VoiceState;
+      seq?: number;
+      voice_session_id?: string | null;
+      owner_client_id?: string | null;
+      details?: {
+        message?: string;
+        active?: boolean;
+        paused?: boolean;
+        mic_capturing?: boolean;
+      };
+    }
+  | { type: "audio_level"; level: number; seq?: number; voice_session_id?: string | null }
+  | { type: "transcript_user"; text: string; language?: string | null; session_id?: string }
+  | {
+      type: "assistant_reply";
+      text: string;
+      tools_used?: string[];
+      session_id?: string;
+      user_text?: string;
+      visualization_intent?: VisualizationIntent | null;
+    }
+  | { type: "notification"; title: string; message: string }
+  | {
+      type: "browser_state";
+      browser_state: BrowserTaskState | null;
+      session_id?: string;
+      owner_id?: string;
+      closed?: boolean;
+    }
+  | { type: "server_pong"; timestamp: number }
+  | { type: "error"; message: string; code?: string };
+
+export type AuthoritativeUIState =
+  | "Standby"
+  | "Listening"
+  | "Thinking"
+  | "Speaking"
+  | "Mic Off"
+  | "Connecting"
+  | "Disconnected"
+  | "Error";
+
+export function deriveAuthoritativeUIState(params: {
+  connectionState: ConnectionState;
+  voiceState: VoiceState;
+  micCapturing: boolean;
+  micExplicitlyOff: boolean;
+  isStreamingText: boolean;
+}): AuthoritativeUIState {
+  const { connectionState, voiceState, micCapturing, micExplicitlyOff, isStreamingText } = params;
+
+  if (connectionState === "offline") return "Disconnected";
+  if (connectionState === "connecting" || connectionState === "reconnecting") return "Connecting";
+  if (voiceState === "ERROR") return "Error";
+  if (voiceState === "SPEAKING") return "Speaking";
+  if (
+    voiceState === "PROCESSING" ||
+    voiceState === "ACTING" ||
+    voiceState === "PERFORMING_TASK" ||
+    isStreamingText
+  ) {
+    return "Thinking";
+  }
+  if (micCapturing && (voiceState === "LISTENING" || voiceState === "STARTING" || voiceState === "INTERRUPTED")) {
+    return "Listening";
+  }
+  if (micExplicitlyOff) return "Mic Off";
+  return "Standby";
+}
+
+export function mapUIStateToOrb(uiState: AuthoritativeUIState): OrbVisualState {
+  if (uiState === "Speaking") return "speaking";
+  if (uiState === "Thinking") return "thinking";
+  if (uiState === "Listening") return "listening";
+  return "idle";
+}
+
+export function mapVoiceStateToOrb(state: VoiceState, isStreamingText = false): OrbVisualState {
+  if (state === "SPEAKING") return "speaking";
+  if (state === "PROCESSING" || state === "ACTING" || state === "PERFORMING_TASK" || isStreamingText) {
+    return "thinking";
+  }
+  if (state === "LISTENING" || state === "STARTING") return "listening";
+  return "idle";
+}

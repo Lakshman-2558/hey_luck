@@ -32,6 +32,9 @@ SENSITIVE_KEY_PATTERNS = {
     "rapidapi_key",
     "rapidapi",
     "x-rapidapi-key",
+    "pairing_code",
+    "local_api_key",
+    "mobile_api_key",
 }
 
 # Regex patterns for scanning unstructured text
@@ -44,8 +47,14 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\b[0-9a-f]{10,}msh[0-9a-zA-Z]{30,}\b"), "[REDACTED_RAPIDAPI_KEY]"),
     # JWT tokens: eyJ...
     (re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+"), "[REDACTED_JWT_TOKEN]"),
+    # Hey Luck signed API tokens: hlk.<payload>.<sig>
+    (re.compile(r"\bhlk\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}\b"), "[REDACTED_API_TOKEN]"),
     # Bearer authorization tokens
     (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9_\-\.]{12,}"), "Bearer [REDACTED_TOKEN]"),
+    # WebSocket bearer subprotocol tokens: bearer.<token>
+    (re.compile(r"(?i)\bbearer\.[A-Za-z0-9_\-\.]{12,}"), "bearer.[REDACTED_TOKEN]"),
+    # URL query token/pairing parameters
+    (re.compile(r"(?i)([?&](?:token|pair)=)[A-Za-z0-9_\-\.]+"), r"\1[REDACTED]"),
     # Authorization header lines
     (re.compile(r"(?i)\bAuthorization\s*:\s*(?:Bearer|Basic|Token)?\s*['\"]?[A-Za-z0-9_\-\.\+/=]{10,}['\"]?"), "Authorization: [REDACTED_AUTH]"),
     # Key-value secret assignments: api_key=..., secret="...", password = '...'

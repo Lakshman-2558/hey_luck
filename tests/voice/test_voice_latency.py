@@ -84,7 +84,7 @@ class TestFastPathRouting(unittest.TestCase):
         res = self.router.evaluate("సమయం ఎంత", language="te")
         self.assertTrue(res.matched)
         self.assertEqual(res.tool_name, "get_time")
-        self.assertIn("ఇప్పుడు", res.spoken_reply)
+        self.assertIn("ippudu", res.spoken_reply.lower())
 
     def test_fast_path_media_volume_control(self) -> None:
         with patch.object(self.router._executor, "execute") as mock_exec:
@@ -176,46 +176,52 @@ class TestBackgroundMemoryExtraction(unittest.TestCase):
     """Test offloading memory extraction off the conversational critical path."""
 
     def test_background_memory_dispatch(self) -> None:
+        import tempfile
+        from pathlib import Path
+
         mock_gemini = MagicMock(spec=GeminiService)
         mock_gemini.generate_reply.return_value = "Nice to meet you, Alice!"
         mock_gemini.generate_reply_stream.side_effect = lambda *a, **kw: iter(["Nice to meet you, Alice!"])
 
-        mock_repo = MagicMock(spec=MemoryRepository)
-        mock_context_mgr = MagicMock(spec=ContextManager)
-        mock_context_mgr.retrieve_context.return_value = {"memories": []}
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+            temp_db = Path(tmp_dir) / "latency_test.db"
+            mock_repo = MagicMock(spec=MemoryRepository)
+            mock_repo._db_path = temp_db
+            mock_context_mgr = MagicMock(spec=ContextManager)
+            mock_context_mgr.retrieve_context.return_value = {"memories": []}
 
-        orchestrator = ChatOrchestrator(
-            gemini_service=mock_gemini,
-            memory_repository=mock_repo,
-            context_manager=mock_context_mgr,
-        )
+            orchestrator = ChatOrchestrator(
+                gemini_service=mock_gemini,
+                memory_repository=mock_repo,
+                context_manager=mock_context_mgr,
+            )
 
-        classification_started = False
-        classification_done = False
+            classification_started = False
+            classification_done = False
 
-        def slow_classify(text):
-            nonlocal classification_started, classification_done
-            classification_started = True
-            time.sleep(0.20)
-            classification_done = True
-            mock_res = MagicMock()
-            mock_res.should_save = False
-            return mock_res
+            def slow_classify(text):
+                nonlocal classification_started, classification_done
+                classification_started = True
+                time.sleep(0.20)
+                classification_done = True
+                mock_res = MagicMock()
+                mock_res.should_save = False
+                return mock_res
 
-        orchestrator._classifier.classify_utterance = slow_classify
+            orchestrator._classifier.classify_utterance = slow_classify
 
-        t0 = time.perf_counter()
-        reply = orchestrator.handle("My name is Alice")
-        t1 = time.perf_counter()
+            t0 = time.perf_counter()
+            reply = orchestrator.handle("My name is Alice")
+            t1 = time.perf_counter()
 
-        self.assertEqual(reply, "Nice to meet you, Alice!")
-        # Critical response completed quickly without waiting for the slow memory extraction
-        self.assertLess(t1 - t0, 0.12)
-        self.assertFalse(classification_done)
+            self.assertEqual(reply, "Nice to meet you, Alice!")
+            # Critical response completed quickly without waiting for the slow memory extraction
+            self.assertLess(t1 - t0, 0.12)
+            self.assertFalse(classification_done)
 
-        # Wait for background memory worker to complete
-        orchestrator.flush_memory_workers(timeout=1.0)
-        self.assertTrue(classification_done)
+            # Wait for background memory worker to complete
+            orchestrator.flush_memory_workers(timeout=1.0)
+            self.assertTrue(classification_done)
 
 
 class TestSentenceClauseBuffering(unittest.TestCase):

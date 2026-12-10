@@ -176,11 +176,33 @@ _manager_lock = threading.Lock()
 
 
 def get_security_manager() -> SecurityManager:
-    """Return the global SecurityManager instance."""
+    """Return the global SecurityManager instance, initialized from Settings."""
     global _global_security_manager
     with _manager_lock:
         if _global_security_manager is None:
-            _global_security_manager = SecurityManager()
+            privacy_mode: PrivacyMode | str = PrivacyMode.NORMAL
+            allow_recording = False
+            req_high_risk = False
+            pin_hash_str = ""
+            try:
+                from backend.core.config import get_settings
+                settings = get_settings()
+                privacy_mode = getattr(settings, "privacy_mode", "NORMAL")
+                allow_recording = bool(getattr(settings, "allow_voice_recording", False))
+                req_high_risk = bool(getattr(settings, "device_auth_required_for_high_risk", False))
+                pin_hash_str = str(getattr(settings, "device_auth_pin_hash", "") or "")
+            except Exception as exc:
+                logger.debug("SecurityManager using defaults (settings unavailable): %s", exc)
+
+            authenticator = DeviceAuthenticator(required_for_high_risk=req_high_risk)
+            if pin_hash_str:
+                authenticator.load_pin_hash_str(pin_hash_str)
+            voice_privacy = VoicePrivacyController(allow_voice_recording=allow_recording)
+            _global_security_manager = SecurityManager(
+                privacy_mode=privacy_mode,
+                authenticator=authenticator,
+                voice_privacy=voice_privacy,
+            )
         return _global_security_manager
 
 

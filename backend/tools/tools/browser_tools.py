@@ -375,6 +375,88 @@ def search_amazon_handler(query: str, domain: str = "amazon.in") -> ToolResult:
         )
 
 
+def research_web_handler(query: str, max_results: int = 5) -> ToolResult:
+    """Fetch lightweight web research snippets over HTTPS without launching a browser window."""
+    import html as html_lib
+    import json as json_lib
+    import re
+    import urllib.request
+
+    cleaned = (query or "").strip()
+    if not cleaned:
+        return ToolResult(
+            success=False,
+            tool_name="research_web",
+            error="Research query cannot be empty.",
+            verified=False,
+        )
+
+    limit = max(1, min(8, int(max_results or 5)))
+    encoded = urllib.parse.quote_plus(cleaned)
+    snippets: list[str] = []
+
+    try:
+        api_url = f"https://api.duckduckgo.com/?q={encoded}&format=json&no_html=1&skip_disambig=1"
+        req = urllib.request.Request(api_url, headers={"User-Agent": "HeyLuckAssistant/1.0"})
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            payload = json_lib.loads(resp.read().decode("utf-8", errors="ignore"))
+
+        abstract = (payload.get("AbstractText") or "").strip()
+        abstract_url = (payload.get("AbstractURL") or "").strip()
+        if abstract:
+            snippets.append(f"Summary ({abstract_url}): {abstract}" if abstract_url else abstract)
+
+        for item in payload.get("RelatedTopics") or []:
+            if isinstance(item, dict) and item.get("Text"):
+                snippets.append(item["Text"].strip())
+            elif isinstance(item, dict) and isinstance(item.get("Topics"), list):
+                for sub in item["Topics"]:
+                    if isinstance(sub, dict) and sub.get("Text"):
+                        snippets.append(sub["Text"].strip())
+            if len(snippets) >= limit:
+                break
+
+        if not snippets:
+            html_url = f"https://html.duckduckgo.com/html/?q={encoded}"
+            req_html = urllib.request.Request(html_url, headers={"User-Agent": "HeyLuckAssistant/1.0"})
+            with urllib.request.urlopen(req_html, timeout=5.0) as resp_html:
+                raw_html = resp_html.read().decode("utf-8", errors="ignore")
+            raw_snips = re.findall(
+                r'class="result__snippet"[^>]*>(.*?)</(?:a|div|span)>',
+                raw_html,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            for s in raw_snips[:limit]:
+                text = re.sub(r"<[^>]+>", " ", s)
+                text = html_lib.unescape(re.sub(r"\s+", " ", text)).strip()
+                if text:
+                    snippets.append(text)
+    except Exception as exc:
+        return ToolResult(
+            success=False,
+            tool_name="research_web",
+            error=f"Web research lookup failed for '{cleaned}': {exc}",
+            verified=False,
+        )
+
+    if not snippets:
+        return ToolResult(
+            success=False,
+            tool_name="research_web",
+            error=f"No verifiable web research results returned for '{cleaned}'.",
+            verified=False,
+        )
+
+    summary_text = "\n".join(f"- {s}" for s in snippets[:limit])[:2000]
+    return ToolResult(
+        success=True,
+        tool_name="research_web",
+        result=summary_text,
+        verified=True,
+        metadata={"query": cleaned, "result_count": min(len(snippets), limit)},
+    )
+
+
 # --- Tool Schemas ---
 
 OPEN_WEBSITE_SCHEMA = ToolSchema(
@@ -402,6 +484,27 @@ SEARCH_WEB_SCHEMA = ToolSchema(
             description="Query string to search for",
             required=True,
         )
+    ],
+)
+
+RESEARCH_WEB_SCHEMA = ToolSchema(
+    name="research_web",
+    description="Look up factual web research summaries and snippets for a topic and return them for synthesis",
+    permission_level=PermissionLevel.LOW_RISK,
+    parameters=[
+        ToolParameter(
+            name="query",
+            type="string",
+            description="Research topic or search query",
+            required=True,
+        ),
+        ToolParameter(
+            name="max_results",
+            type="integer",
+            description="Maximum number of summary snippets to retrieve (default: 5)",
+            required=False,
+            default=5,
+        ),
     ],
 )
 

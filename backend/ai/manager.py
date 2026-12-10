@@ -128,8 +128,8 @@ class AIProviderManager(AIProvider):
             return primary, fallback
 
         # AUTO mode:
-        # Complex tool calls, multi-step planning, or multimodal vision prefer CLOUD if available
-        is_complex = bool(tools) or operation in ("plan", "vision")
+        # Complex tool calls, multi-step planning, multimodal vision or audio transcription prefer CLOUD if available
+        is_complex = bool(tools) or operation in ("plan", "vision", "audio")
         if is_complex:
             if cloud_avail:
                 return self._cloud, (self._local if local_avail else None)
@@ -392,3 +392,73 @@ class AIProviderManager(AIProvider):
                 raise
 
         raise ProviderUnavailableError("All vision providers failed.")
+
+    def transcribe_audio(
+        self,
+        audio_bytes: bytes,
+        *,
+        mime_type: str = "audio/wav",
+        language: str | None = None,
+    ) -> str:
+        """Transcribe audio through a capability-checked AIProvider, respecting BLACKOUT & mode."""
+        try:
+            from backend.security.manager import get_security_manager
+            from backend.security.types import PrivacyBlackoutError
+            if get_security_manager().is_blackout:
+                raise PrivacyBlackoutError("Audio transcription via cloud AI is prohibited in BLACKOUT mode.")
+        except ImportError:
+            pass
+
+        primary, fallback = self._select_primary_and_fallback(operation="audio")
+        if not primary and not fallback:
+            raise ProviderUnavailableError("No AI provider is configured or available for audio transcription.")
+
+        candidates: list[tuple[AIProvider, bool]] = []
+        if primary:
+            candidates.append((primary, False))
+        if fallback and fallback is not primary:
+            candidates.append((fallback, True))
+
+        unsupported_only = True
+        last_exc: Exception | None = None
+
+        for provider, is_fb in candidates:
+            if not getattr(provider, "supports_audio_transcription", False):
+                logger.info(
+                    "Provider '%s' does not support audio transcription; evaluating fallback.",
+                    getattr(provider, "provider_name", "unknown"),
+                )
+                continue
+
+            unsupported_only = False
+            t0 = time.perf_counter()
+            try:
+                transcript = provider.transcribe_audio(
+                    audio_bytes, mime_type=mime_type, language=language
+                )
+                latency = time.perf_counter() - t0
+                self._last_metadata = provider.get_metadata(
+                    latency=latency, fallback_used=is_fb, success=True
+                )
+                return transcript
+            except NotImplementedError as exc:
+                logger.warning("Provider '%s' raised NotImplementedError on audio transcription.", provider.provider_name)
+                last_exc = exc
+                unsupported_only = True
+            except Exception as exc:
+                latency = time.perf_counter() - t0
+                self._last_metadata = provider.get_metadata(
+                    latency=latency, fallback_used=is_fb, success=False, error=str(exc)
+                )
+                logger.warning(
+                    "Audio transcription failed on provider '%s': %s",
+                    provider.provider_name,
+                    exc,
+                )
+                last_exc = exc
+
+        if unsupported_only and last_exc is None:
+            raise NotImplementedError("Selected AI provider(s) do not support audio transcription.")
+        if last_exc is not None:
+            raise last_exc
+        raise ProviderUnavailableError("No supported AI provider succeeded for audio transcription.")

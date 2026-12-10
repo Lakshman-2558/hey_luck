@@ -9,6 +9,7 @@ from backend.memory.storage.database import init_db
 from backend.rag.service import RAGService
 from backend.rag.storage import RAGRepository
 from backend.rag.vector_index import RAGVectorIndex
+from backend.tools.tool_validator import ToolValidator
 
 
 class TestRAGFallback(unittest.TestCase):
@@ -23,7 +24,8 @@ class TestRAGFallback(unittest.TestCase):
         doc_file = self.temp_path / "manual.txt"
         doc_file.write_text("Deployment manual for microservices and cloud infrastructure.", encoding="utf-8")
 
-        self.service = RAGService(repository=self.repo, auto_sync=False)
+        self.validator = ToolValidator(workspace_dir=self.temp_path)
+        self.service = RAGService(repository=self.repo, validator=self.validator, auto_sync=False)
         self.service.ingest_file(doc_file)
 
     def tearDown(self) -> None:

@@ -3,14 +3,28 @@
 from __future__ import annotations
 
 from typing import Any
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 
 from backend.platform.manager import get_platform_manager
 from backend.platform.types import PlatformType
-from backend.security import get_security_manager
+from backend.security import get_security_manager, rate_limit_dependency, require_api_auth
 
-router = APIRouter(prefix="/api/v1/platform", tags=["platform"])
+router = APIRouter(
+    prefix="/api/v1/platform",
+    tags=["platform"],
+    dependencies=[
+        Depends(require_api_auth),
+        Depends(
+            rate_limit_dependency(
+                "platform",
+                setting_attr="rate_limit_mobile_per_minute",
+                default_limit=120,
+                window_seconds=60.0,
+            )
+        ),
+    ],
+)
 
 
 class PlatformStatusResponse(BaseModel):

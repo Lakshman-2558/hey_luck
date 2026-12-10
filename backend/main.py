@@ -9,10 +9,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend.api.routes import chat, health, mobile, platform, security_routes, stream
+from backend.api.routes import auth, browser, chat, devices, health, mobile, platform, security_routes, sessions, stream, visualizations, voice
 from backend.core.config import get_settings
 from backend.core.logging import get_logger, setup_logging
 from backend.core.network import get_wifi_ip
+from backend.memory.managers.chat_orchestrator import get_chat_orchestrator
 from backend.services.reminder_service import ReminderService
 
 setup_logging()
@@ -29,6 +30,26 @@ async def lifespan(app: FastAPI):
             logger.info("[STARTUP] Recovered %d missed reminders from offline downtime.", len(missed))
     except Exception as exc:
         logger.error("[STARTUP] Failed during reminder startup recovery: %s", exc)
+    try:
+        orchestrator = get_chat_orchestrator()
+        reconciled = orchestrator.task_state_manager.reconcile_interrupted_tasks()
+        if reconciled:
+            logger.warning(
+                "[STARTUP] Marked %d interrupted task(s) from prior run as failed (needs reconciliation).",
+                len(reconciled),
+            )
+    except Exception as exc:
+        logger.error("[STARTUP] Failed during task crash reconciliation: %s", exc)
+    try:
+        from backend.browser.session_manager import get_browser_session_manager
+        br_reconciled = get_browser_session_manager().reconcile_interrupted_tasks()
+        if br_reconciled:
+            logger.info(
+                "[STARTUP] Safely reconciled %d persisted browser session(s) for restart recovery.",
+                len(br_reconciled),
+            )
+    except Exception as exc:
+        logger.error("[STARTUP] Failed during browser session startup reconciliation: %s", exc)
     yield
     try:
         service = ReminderService.get_instance()
@@ -52,8 +73,13 @@ wifi_ip = get_wifi_ip()
 allowed_origins = [
     "http://localhost",
     "http://localhost:8000",
+    "http://localhost:5173",
     "http://127.0.0.1",
     "http://127.0.0.1:8000",
+    "http://127.0.0.1:5173",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+    "tauri://localhost",
 ]
 if wifi_ip and wifi_ip != "127.0.0.1":
     allowed_origins.extend([
@@ -89,11 +115,56 @@ app.add_middleware(
 # API Routers
 # -----------------------------------------------------------------------------
 app.include_router(health.router)
+app.include_router(auth.router)
+app.include_router(browser.router)
+app.include_router(devices.router)
 app.include_router(chat.router)
+app.include_router(sessions.router)
 app.include_router(platform.router)
 app.include_router(mobile.router)
 app.include_router(security_routes.router)
 app.include_router(stream.router)
+app.include_router(visualizations.router)
+app.include_router(voice.router)
+
+# -----------------------------------------------------------------------------
+# Desktop Web UI Bundle Mounting (served when frontend/desktop/dist is built)
+# -----------------------------------------------------------------------------
+DESKTOP_DIST_DIR = Path(__file__).resolve().parents[1] / "frontend" / "desktop" / "dist"
+app.mount(
+    "/assets",
+    StaticFiles(directory=str(DESKTOP_DIST_DIR / "assets"), check_dir=False),
+    name="desktop_assets",
+)
+
+
+@app.get("/desktop")
+@app.get("/desktop/")
+async def get_desktop_page():
+    """Serves the compiled Hey Luck React desktop frontend when built."""
+    index_path = DESKTOP_DIST_DIR / "index.html"
+    if index_path.exists():
+        return FileResponse(
+            str(index_path),
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
+    return JSONResponse(
+        {"status": "error", "message": "Desktop frontend build not found. Run npm run build in frontend/desktop."},
+        status_code=404,
+    )
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def get_favicon():
+    """Serve desktop icon if present to avoid 404 noise in browser logs."""
+    ico_path = Path(__file__).resolve().parents[1] / "frontend" / "desktop" / "src-tauri" / "icons" / "icon.ico"
+    if ico_path.exists():
+        return FileResponse(str(ico_path), media_type="image/x-icon")
+    return JSONResponse({"status": "not_found"}, status_code=404)
 
 # -----------------------------------------------------------------------------
 # Mobile Client Web App Mounting

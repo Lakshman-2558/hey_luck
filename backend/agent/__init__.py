@@ -11,6 +11,7 @@ from backend.agent.plan_model import Plan, PlanStep, StepStatus
 from backend.agent.plan_validator import PlanValidationResult, PlanValidator
 from backend.agent.planner import Planner, PlannerError
 from backend.agent.replanner import ReplanResult, Replanner
+from backend.agent.task_state import TaskExecutionRecord, TaskState, TaskStateManager, get_task_state_manager
 
 __all__ = [
     "AgentExecutionSummary",
@@ -28,4 +29,8 @@ __all__ = [
     "ReplanResult",
     "Replanner",
     "StepStatus",
+    "TaskExecutionRecord",
+    "TaskState",
+    "TaskStateManager",
+    "get_task_state_manager",
 ]

@@ -19,25 +19,53 @@ def get_current_location_handler(**kwargs: Any) -> ToolResult:
     """Retrieves current mobile location via PlatformManager."""
     pm = get_platform_manager()
     if not pm.has_capability(PlatformCapability.MOBILE_SENSORS):
-        return ToolResult.fail("Location sensor capability is not available on this platform.")
+        return ToolResult(
+            success=False,
+            tool_name="get_current_location",
+            error="Location sensor capability is not available on this platform.",
+            verified=False,
+        )
 
     mobile = pm.get_mobile_capabilities()
     if not mobile:
-        return ToolResult.fail("Mobile capabilities adapter not initialized.")
+        return ToolResult(
+            success=False,
+            tool_name="get_current_location",
+            error="Mobile capabilities adapter not initialized.",
+            verified=False,
+        )
 
-    loc = mobile.get_location()
+    try:
+        loc = mobile.get_location()
+    except Exception as exc:
+        return ToolResult(
+            success=False,
+            tool_name="get_current_location",
+            error=f"Failed to retrieve device location: {exc}",
+            verified=False,
+        )
+
     if not loc:
-        return ToolResult.fail("Current device location is unavailable or permissions are not granted.")
+        return ToolResult(
+            success=False,
+            tool_name="get_current_location",
+            error="Current device location is unavailable or permissions are not granted.",
+            verified=False,
+        )
 
-    return ToolResult.ok(
-        data={
-            "latitude": loc.latitude,
-            "longitude": loc.longitude,
-            "accuracy_meters": loc.accuracy_meters,
-            "altitude": loc.altitude,
-            "timestamp": loc.timestamp,
-        },
-        message=f"Current location: {loc.latitude:.4f}, {loc.longitude:.4f}",
+    location_data = {
+        "latitude": loc.latitude,
+        "longitude": loc.longitude,
+        "accuracy_meters": loc.accuracy_meters,
+        "altitude": loc.altitude,
+        "timestamp": loc.timestamp,
+    }
+    return ToolResult(
+        success=True,
+        tool_name="get_current_location",
+        result=location_data,
+        verified=True,
+        metadata={"message": f"Current location: {loc.latitude:.4f}, {loc.longitude:.4f}"},
     )
 
 
@@ -58,19 +86,50 @@ SEARCH_CONTACTS_SCHEMA = ToolSchema(
 
 def search_contacts_handler(query: str, **kwargs: Any) -> ToolResult:
     """Searches contacts via MobileCapabilities."""
+    cleaned_query = (query or "").strip()
+    if not cleaned_query:
+        return ToolResult(
+            success=False,
+            tool_name="search_contacts",
+            error="Contact search query cannot be empty.",
+            verified=False,
+        )
+
     pm = get_platform_manager()
     if not pm.has_capability(PlatformCapability.MOBILE_CONTACTS):
-        return ToolResult.fail("Contacts capability is not available on this platform.")
+        return ToolResult(
+            success=False,
+            tool_name="search_contacts",
+            error="Contacts capability is not available on this platform.",
+            verified=False,
+        )
 
     mobile = pm.get_mobile_capabilities()
     if not mobile:
-        return ToolResult.fail("Mobile capabilities adapter not initialized.")
+        return ToolResult(
+            success=False,
+            tool_name="search_contacts",
+            error="Mobile capabilities adapter not initialized.",
+            verified=False,
+        )
 
-    results = mobile.search_contacts(query)
-    contacts_data = [c.model_dump() for c in results]
-    return ToolResult.ok(
-        data={"contacts": contacts_data, "count": len(contacts_data)},
-        message=f"Found {len(contacts_data)} contact(s) matching '{query}'.",
+    try:
+        results = mobile.search_contacts(cleaned_query)
+    except Exception as exc:
+        return ToolResult(
+            success=False,
+            tool_name="search_contacts",
+            error=f"Contact search failed: {exc}",
+            verified=False,
+        )
+
+    contacts_data = [c.model_dump() if hasattr(c, "model_dump") else dict(c) for c in (results or [])]
+    return ToolResult(
+        success=True,
+        tool_name="search_contacts",
+        result={"contacts": contacts_data, "count": len(contacts_data)},
+        verified=True,
+        metadata={"message": f"Found {len(contacts_data)} contact(s) matching '{cleaned_query}'."},
     )
 
 
@@ -97,12 +156,47 @@ SEND_MOBILE_NOTIFICATION_SCHEMA = ToolSchema(
 
 def send_mobile_notification_handler(title: str, message: str, **kwargs: Any) -> ToolResult:
     """Sends notification to mobile client."""
+    cleaned_title = (title or "").strip()
+    cleaned_msg = (message or "").strip()
+    if not cleaned_title or not cleaned_msg:
+        return ToolResult(
+            success=False,
+            tool_name="send_mobile_notification",
+            error="Notification title and message cannot be empty.",
+            verified=False,
+        )
+
     pm = get_platform_manager()
     notif = pm.get_notification_platform()
     if not notif:
-        return ToolResult.fail("Notification platform not available.")
+        return ToolResult(
+            success=False,
+            tool_name="send_mobile_notification",
+            error="Notification platform not available.",
+            verified=False,
+        )
 
-    success = notif.show_notification(title=title, message=message)
+    try:
+        success = notif.show_notification(title=cleaned_title, message=cleaned_msg)
+    except Exception as exc:
+        return ToolResult(
+            success=False,
+            tool_name="send_mobile_notification",
+            error=f"Notification dispatch failed: {exc}",
+            verified=False,
+        )
+
     if success:
-        return ToolResult.ok(message=f"Notification '{title}' sent successfully.")
-    return ToolResult.fail("Failed to deliver notification to client.")
+        return ToolResult(
+            success=True,
+            tool_name="send_mobile_notification",
+            result=f"Notification '{cleaned_title}' sent successfully.",
+            verified=True,
+            metadata={"title": cleaned_title},
+        )
+    return ToolResult(
+        success=False,
+        tool_name="send_mobile_notification",
+        error="Failed to deliver notification to client.",
+        verified=False,
+    )

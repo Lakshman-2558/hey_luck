@@ -7,6 +7,7 @@ from pathlib import Path
 from backend.memory.storage.database import init_db
 from backend.rag.service import RAGService
 from backend.rag.storage import RAGRepository
+from backend.tools.tool_validator import ToolValidator
 
 
 class TestRetrievalAndRanking(unittest.TestCase):
@@ -16,7 +17,8 @@ class TestRetrievalAndRanking(unittest.TestCase):
         self.db_path = self.temp_path / "test_retrieval.db"
         init_db(self.db_path)
         self.repo = RAGRepository(self.db_path)
-        self.service = RAGService(repository=self.repo, auto_sync=False)
+        self.validator = ToolValidator(workspace_dir=self.temp_path)
+        self.service = RAGService(repository=self.repo, validator=self.validator, auto_sync=False)
 
         # Ingest test docs
         doc1_path = self.temp_path / "architecture.md"

@@ -21,6 +21,59 @@
   let isConnected = false;
   let privacyMode = "NORMAL";
   let ttsEnabled = true;
+  const AUTH_TOKEN_STORAGE_KEY = "hey_luck_auth_token";
+  const SESSION_ID_STORAGE_KEY = "hey_luck_session_id";
+  const DEVICE_ID_STORAGE_KEY = "hey_luck_device_id";
+  const DEVICE_HEARTBEAT_INTERVAL_MS = 30000;
+  let authToken = "";
+  let currentSessionId = "";
+  let hydratedSessionId = "";
+  let localDeviceId = "";
+  let deviceTokenBound = false;
+  let deviceHeartbeatTimer = null;
+
+  function generateUuid4() {
+    if (window.crypto && typeof window.crypto.randomUUID === "function") {
+      return window.crypto.randomUUID();
+    }
+    const bytes = new Uint8Array(16);
+    if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+      window.crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+
+  function detectDeviceInfo() {
+    const ua = navigator.userAgent || "";
+    let os = "Mobile Web";
+    if (/Android/i.test(ua)) os = "Android";
+    else if (/iPhone|iPad|iPod/i.test(ua)) os = "iOS";
+    else if (/Windows/i.test(ua)) os = "Windows";
+    else if (/Mac OS/i.test(ua)) os = "macOS";
+    else if (/Linux/i.test(ua)) os = "Linux";
+
+    const isTablet = /iPad|Tablet/i.test(ua) || (Math.min(window.screen.width, window.screen.height) >= 700 && /Mobile|Android/i.test(ua));
+    const deviceType = isTablet ? "tablet" : "mobile";
+    const defaultName = `${os} ${isTablet ? "Tablet" : "Phone"}`;
+    return { os, deviceType, defaultName };
+  }
+
+  try {
+    authToken = localStorage.getItem(AUTH_TOKEN_STORAGE_KEY) || "";
+    currentSessionId = localStorage.getItem(SESSION_ID_STORAGE_KEY) || "";
+    localDeviceId = localStorage.getItem(DEVICE_ID_STORAGE_KEY) || "";
+    if (!localDeviceId) {
+      localDeviceId = generateUuid4();
+      localStorage.setItem(DEVICE_ID_STORAGE_KEY, localDeviceId);
+    }
+  } catch (e) {
+    if (!localDeviceId) localDeviceId = generateUuid4();
+  }
 
   // History buffer for multi-turn context
   const conversationHistory = [];
@@ -46,7 +99,54 @@
   const settingsDrawer = document.getElementById("settingsDrawer");
   const btnToggleSettings = document.getElementById("btnToggleSettings");
   const btnCloseSettings = document.getElementById("btnCloseSettings");
+  const sessionsDrawer = document.getElementById("sessionsDrawer");
+  const btnToggleSessions = document.getElementById("btnToggleSessions");
+  const btnCloseSessions = document.getElementById("btnCloseSessions");
+  const btnNewSession = document.getElementById("btnNewSession");
+  const tabActiveSessions = document.getElementById("tabActiveSessions");
+  const tabArchivedSessions = document.getElementById("tabArchivedSessions");
+  const sessionsList = document.getElementById("sessionsList");
+  const sessionsMessage = document.getElementById("sessionsMessage");
+  const archivedViewBanner = document.getElementById("archivedViewBanner");
+  const btnBannerUnarchive = document.getElementById("btnBannerUnarchive");
+  const renameSessionModal = document.getElementById("renameSessionModal");
+  const renameSessionInput = document.getElementById("renameSessionInput");
+  const renameSessionError = document.getElementById("renameSessionError");
+  const btnCancelRename = document.getElementById("btnCancelRename");
+  const btnConfirmRename = document.getElementById("btnConfirmRename");
+  const deleteSessionModal = document.getElementById("deleteSessionModal");
+  const deleteSessionPrompt = document.getElementById("deleteSessionPrompt");
+  const btnCancelDelete = document.getElementById("btnCancelDelete");
+  const btnConfirmDelete = document.getElementById("btnConfirmDelete");
+  const devicesDrawer = document.getElementById("devicesDrawer");
+  const btnToggleDevices = document.getElementById("btnToggleDevices");
+  const btnCloseDevices = document.getElementById("btnCloseDevices");
+  const btnRefreshDevices = document.getElementById("btnRefreshDevices");
+  const btnPairAnotherDevice = document.getElementById("btnPairAnotherDevice");
+  const devicesSummary = document.getElementById("devicesSummary");
+  const devicesMessage = document.getElementById("devicesMessage");
+  const devicesList = document.getElementById("devicesList");
+  const pairDeviceModal = document.getElementById("pairDeviceModal");
+  const pairCodeDisplay = document.getElementById("pairCodeDisplay");
+  const pairUrlDisplay = document.getElementById("pairUrlDisplay");
+  const pairCodeStatus = document.getElementById("pairCodeStatus");
+  const btnCopyPairCode = document.getElementById("btnCopyPairCode");
+  const btnRefreshPairCode = document.getElementById("btnRefreshPairCode");
+  const btnClosePairModal = document.getElementById("btnClosePairModal");
+  const renameDeviceModal = document.getElementById("renameDeviceModal");
+  const renameDeviceInput = document.getElementById("renameDeviceInput");
+  const renameDeviceError = document.getElementById("renameDeviceError");
+  const btnCancelDeviceRename = document.getElementById("btnCancelDeviceRename");
+  const btnConfirmDeviceRename = document.getElementById("btnConfirmDeviceRename");
+  const confirmDeviceModal = document.getElementById("confirmDeviceModal");
+  const confirmDeviceTitle = document.getElementById("confirmDeviceTitle");
+  const confirmDevicePrompt = document.getElementById("confirmDevicePrompt");
+  const btnCancelDeviceAction = document.getElementById("btnCancelDeviceAction");
+  const btnConfirmDeviceAction = document.getElementById("btnConfirmDeviceAction");
+  const systemWelcome = document.querySelector(".system-welcome");
+  const inputWrapper = document.querySelector(".input-wrapper");
   const backendUrlInput = document.getElementById("backendUrlInput");
+  const authCredentialInput = document.getElementById("authCredentialInput");
   const btnConnect = document.getElementById("btnConnect");
   const btnTestHealth = document.getElementById("btnTestHealth");
   const settingsMessage = document.getElementById("settingsMessage");
@@ -154,21 +254,231 @@
     return false;
   }
 
+  function getAuthHeaders(extraHeaders = {}) {
+    const headers = Object.assign({}, extraHeaders);
+    if (authToken) {
+      headers["Authorization"] = `Bearer ${authToken}`;
+    }
+    if (deviceTokenBound && localDeviceId) {
+      headers["X-Device-Id"] = localDeviceId;
+    }
+    return headers;
+  }
+
+  function saveAuthToken(token, isDeviceBound = false) {
+    authToken = (token || "").trim();
+    deviceTokenBound = Boolean(authToken && isDeviceBound);
+    try {
+      if (authToken) {
+        localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, authToken);
+      } else {
+        localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+      }
+    } catch (e) { }
+  }
+
+  function stopDeviceHeartbeat(sendOffline = false) {
+    if (deviceHeartbeatTimer) {
+      clearInterval(deviceHeartbeatTimer);
+      deviceHeartbeatTimer = null;
+    }
+    if (sendOffline && authToken && deviceTokenBound && localDeviceId) {
+      try {
+        fetch(backendUrl + `/api/v1/devices/${encodeURIComponent(localDeviceId)}/heartbeat`, {
+          method: "POST",
+          headers: getAuthHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ connection_status: "offline" }),
+          keepalive: true,
+        }).catch(() => { });
+      } catch (e) { }
+    }
+  }
+
+  function startDeviceHeartbeat() {
+    stopDeviceHeartbeat(false);
+    if (!authToken || !localDeviceId) return;
+    deviceHeartbeatTimer = setInterval(async function () {
+      if (!authToken || !localDeviceId) {
+        stopDeviceHeartbeat(false);
+        return;
+      }
+      if (document.visibilityState === "hidden") return;
+      try {
+        const resp = await fetch(
+          backendUrl + `/api/v1/devices/${encodeURIComponent(localDeviceId)}/heartbeat`,
+          {
+            method: "POST",
+            headers: getAuthHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ connection_status: "online" }),
+          }
+        );
+        if (resp.status === 401) {
+          stopDeviceHeartbeat(false);
+          handleUnauthorized("This device has been revoked. Open ⚙️ Settings to re-pair.");
+        }
+      } catch (e) { }
+    }, DEVICE_HEARTBEAT_INTERVAL_MS);
+  }
+
+  async function ensureDeviceRegistered(targetUrl) {
+    if (!authToken || !localDeviceId) return;
+    const url = normalizeUrl(targetUrl || backendUrl);
+    try {
+      const verifyResp = await fetch(url + "/api/v1/auth/verify", {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (verifyResp.status === 401) {
+        handleUnauthorized("Device credential expired or revoked. Open ⚙️ Settings to re-pair.");
+        return;
+      }
+      if (verifyResp.ok) {
+        const vData = await verifyResp.json();
+        if (vData && vData.device_id === localDeviceId) {
+          deviceTokenBound = true;
+          return;
+        }
+      }
+      const info = detectDeviceInfo();
+      const regResp = await fetch(url + "/api/v1/devices/register", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          device_id: localDeviceId,
+          device_name: info.defaultName,
+          device_type: info.deviceType,
+          platform_os: info.os,
+          app_version: "0.2.0",
+          capabilities: ["voice", "chat", "tts", "camera"],
+        }),
+      });
+      if (regResp.ok) {
+        const regData = await regResp.json();
+        if (regData && regData.token) {
+          saveAuthToken(regData.token, true);
+        }
+      }
+    } catch (e) {
+      console.debug("[DEVICE] Auto-registration deferred:", e);
+    }
+  }
+
+  function handleUnauthorized(reasonText) {
+    stopDeviceHeartbeat(false);
+    saveAuthToken("", false);
+    setConnectionStatus("error", "Auth Required");
+    if (errorBanner && errorMessage) {
+      errorBanner.classList.remove("hidden");
+      errorMessage.textContent = reasonText || "Authentication required. Open ⚙️ Settings to pair.";
+    }
+    if (settingsMessage) {
+      settingsMessage.textContent = "🔑 Enter pairing code, PIN, or API token to connect.";
+      settingsMessage.style.color = "var(--status-error)";
+    }
+  }
+
+  async function verifyBearerToken(targetUrl, candidateToken) {
+    const url = normalizeUrl(targetUrl);
+    const resp = await fetch(url + "/api/v1/auth/verify", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${candidateToken}` },
+    });
+    return resp.ok;
+  }
+
+  async function pairWithCredential(targetUrl, rawCredential) {
+    const url = normalizeUrl(targetUrl);
+    const cred = (rawCredential || "").trim();
+    if (!cred) {
+      return { ok: false, error: "Please enter a pairing code, PIN, or token." };
+    }
+
+    // 1. Already a signed hlk. token -> verify directly
+    if (cred.startsWith("hlk.")) {
+      try {
+        const valid = await verifyBearerToken(url, cred);
+        if (valid) {
+          saveAuthToken(cred);
+          return { ok: true };
+        }
+        return { ok: false, error: "Token is invalid or expired." };
+      } catch (e) {
+        return { ok: false, error: "Cannot reach backend to verify token." };
+      }
+    }
+
+    const info = detectDeviceInfo();
+    // 2. Numeric 4-12 digits -> try PIN exchange first, then pairing code
+    const baseFields = {
+      device_id: localDeviceId,
+      device_name: info.defaultName,
+      device_type: info.deviceType,
+      platform_os: info.os,
+      app_version: "0.2.0",
+      capabilities: ["voice", "chat", "tts", "camera"],
+    };
+    const body = /^\d{4,12}$/.test(cred)
+      ? Object.assign({ pin: cred }, baseFields)
+      : Object.assign({ pairing_code: cred }, baseFields);
+
+    try {
+      const resp = await fetch(url + "/api/v1/auth/pair", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data && data.token) {
+          if (data.device_id) {
+            localDeviceId = data.device_id;
+            try { localStorage.setItem(DEVICE_ID_STORAGE_KEY, localDeviceId); } catch (e) { }
+          }
+          saveAuthToken(data.token, Boolean(data.device_id));
+          return { ok: true };
+        }
+      }
+
+      // 3. Fallback: user pasted a configured static API key directly
+      if (await verifyBearerToken(url, cred)) {
+        saveAuthToken(cred);
+        return { ok: true };
+      }
+
+      let errMsg = "Invalid pairing code, PIN, or token.";
+      try {
+        const errData = await resp.json();
+        if (errData && errData.detail) errMsg = errData.detail;
+      } catch (e) { }
+      return { ok: false, error: errMsg };
+    } catch (err) {
+      return { ok: false, error: "Pairing request failed. Check Wi-Fi connection." };
+    }
+  }
+
   function connectWebSocket() {
     if (ws) {
       try {
         ws.close();
-      } catch (e) {}
+      } catch (e) { }
       ws = null;
     }
     clearInterval(wsPingInterval);
+
+    if (!authToken) {
+      handleUnauthorized("Pairing required. Scan QR code or enter token in ⚙️ Settings.");
+      return;
+    }
 
     const wsProto = backendUrl.startsWith("https:") ? "wss:" : "ws:";
     const hostPart = backendUrl.replace(/^https?:\/\//, "");
     const wsUrl = `${wsProto}//${hostPart}/api/v1/stream`;
 
     try {
-      ws = new WebSocket(wsUrl);
+      // Authenticate via Sec-WebSocket-Protocol so tokens do not appear in URL logs
+      ws = new WebSocket(wsUrl, ["hey-luck-v1", `bearer.${authToken}`]);
 
       ws.onopen = function () {
         console.log("[WS] Connected to", wsUrl);
@@ -196,9 +506,14 @@
         console.warn("[WS] Error:", err);
       };
 
-      ws.onclose = function () {
-        console.log("[WS] Closed. Scheduling reconnect...");
+      ws.onclose = function (evt) {
         clearInterval(wsPingInterval);
+        if (evt && evt.code === 1008) {
+          console.warn("[WS] Rejected (1008 Unauthorized). Stopping reconnect until re-paired.");
+          handleUnauthorized("Session expired or unauthorized. Open ⚙️ Settings to re-pair.");
+          return;
+        }
+        console.log("[WS] Closed. Scheduling reconnect...");
         scheduleReconnect();
       };
     } catch (e) {
@@ -208,6 +523,9 @@
   }
 
   function scheduleReconnect() {
+    if (!authToken) {
+      return;
+    }
     clearTimeout(reconnectTimer);
     reconnectAttempts++;
     const delay = Math.min(1000 * Math.pow(1.5, reconnectAttempts), MAX_RECONNECT_DELAY);
@@ -215,7 +533,6 @@
       console.log(`[RECONNECT] Attempt ${reconnectAttempts}...`);
       const alive = await checkHealth(backendUrl);
       if (alive) {
-        setConnectionStatus("connected", "Connected");
         connectWebSocket();
       } else {
         setConnectionStatus("error", "Unreachable");
@@ -229,11 +546,819 @@
     setConnectionStatus("connecting", "Checking backend…");
 
     const alive = await checkHealth(backendUrl);
-    if (alive) {
-      setConnectionStatus("connected", "Connected");
-      connectWebSocket();
-    } else {
+    if (!alive) {
       setConnectionStatus("error", "Unreachable");
+      return;
+    }
+
+    if (!authToken) {
+      handleUnauthorized("Pairing required. Scan QR code or enter token in ⚙️ Settings.");
+      return;
+    }
+
+    await ensureDeviceRegistered(backendUrl);
+    if (!authToken) return;
+    startDeviceHeartbeat();
+    await syncPersistentSession();
+    connectWebSocket();
+  }
+
+  function saveSessionId(sessionId) {
+    currentSessionId = (sessionId || "").trim();
+    try {
+      if (currentSessionId) {
+        localStorage.setItem(SESSION_ID_STORAGE_KEY, currentSessionId);
+      } else {
+        localStorage.removeItem(SESSION_ID_STORAGE_KEY);
+      }
+    } catch (e) { }
+  }
+
+  function generateClientMessageId() {
+    if (window.crypto && typeof window.crypto.randomUUID === "function") {
+      return window.crypto.randomUUID();
+    }
+    return `msg-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+  }
+
+  async function syncPersistentSession() {
+    if (!authToken) return;
+    try {
+      let detail = null;
+      if (currentSessionId) {
+        const res = await fetch(
+          backendUrl + `/api/v1/sessions/${encodeURIComponent(currentSessionId)}/resume`,
+          { method: "POST", headers: getAuthHeaders() }
+        );
+        if (res.ok) {
+          detail = await res.json();
+        } else if (res.status === 404 || res.status === 403) {
+          saveSessionId("");
+        }
+      }
+      if (!detail) {
+        const listRes = await fetch(
+          backendUrl + "/api/v1/sessions?status=active&include_archived=false&limit=1",
+          { headers: getAuthHeaders() }
+        );
+        if (listRes.ok) {
+          const sessions = await listRes.json();
+          if (Array.isArray(sessions) && sessions.length > 0 && sessions[0].session_id) {
+            const resumeRes = await fetch(
+              backendUrl + `/api/v1/sessions/${encodeURIComponent(sessions[0].session_id)}/resume`,
+              { method: "POST", headers: getAuthHeaders() }
+            );
+            if (resumeRes.ok) {
+              detail = await resumeRes.json();
+            }
+          }
+        }
+      }
+      if (!detail) {
+        const createRes = await fetch(backendUrl + "/api/v1/sessions", {
+          method: "POST",
+          headers: getAuthHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({}),
+        });
+        if (createRes.ok) {
+          detail = await createRes.json();
+        }
+      }
+      if (detail && detail.session_id) {
+        saveSessionId(detail.session_id);
+        void syncBrowserState();
+        const turns = Array.isArray(detail.history) ? detail.history : [];
+        if (hydratedSessionId !== detail.session_id && turns.length > 0) {
+          hydratedSessionId = detail.session_id;
+          messagesList.innerHTML = "";
+          conversationHistory.length = 0;
+          turns.forEach(function (t) {
+            if (t && t.content) {
+              addMessage(t.role === "user" ? "user" : "assistant", t.content);
+            }
+          });
+          if (detail.needs_reconciliation) {
+            addMessage(
+              "assistant",
+              "⚠️ An earlier task was interrupted before completion could be verified."
+            );
+          }
+          updateArchivedBanner("", false);
+          updateWelcomeVisibility();
+        }
+      }
+    } catch (e) {
+      console.warn("[SESSION] Failed synchronizing persistent session:", e);
+    }
+  }
+
+  let currentSessionsTab = "active";
+  let viewingArchivedSessionId = "";
+  let pendingRenameSessionId = "";
+  let pendingDeleteSessionId = "";
+  let sessionActionInFlight = false;
+
+  function updateWelcomeVisibility() {
+    if (!systemWelcome) return;
+    const hasMessages = messagesList && messagesList.children.length > 0;
+    if (hasMessages) {
+      systemWelcome.classList.add("hidden");
+    } else {
+      systemWelcome.classList.remove("hidden");
+    }
+  }
+
+  function formatSessionTime(rawIso) {
+    if (!rawIso) return "";
+    const parsed = new Date(rawIso);
+    if (Number.isNaN(parsed.getTime())) {
+      return String(rawIso).slice(0, 16).replace("T", " ");
+    }
+    const now = new Date();
+    const sameDay = parsed.toDateString() === now.toDateString();
+    if (sameDay) {
+      return `Today, ${parsed.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
+    }
+    return parsed.toLocaleDateString([], { month: "short", day: "numeric" }) +
+      ", " + parsed.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  }
+
+  function setSessionsStatus(msg, isError = false) {
+    if (!sessionsMessage) return;
+    sessionsMessage.textContent = msg || "";
+    sessionsMessage.style.color = isError ? "var(--status-error)" : "var(--status-connected)";
+  }
+
+  function updateArchivedBanner(sessionId, isArchived) {
+    viewingArchivedSessionId = isArchived ? sessionId : "";
+    if (archivedViewBanner) {
+      if (isArchived) {
+        archivedViewBanner.classList.remove("hidden");
+      } else {
+        archivedViewBanner.classList.add("hidden");
+      }
+    }
+    if (chatInput) {
+      chatInput.disabled = isArchived;
+      chatInput.placeholder = isArchived
+        ? "Archived conversation (read-only) — click Unarchive to reply"
+        : "Type a message or speak…";
+    }
+    if (btnSend) btnSend.disabled = isArchived;
+    if (btnToggleMic) btnToggleMic.disabled = isArchived;
+    if (inputWrapper) {
+      if (isArchived) {
+        inputWrapper.classList.add("input-disabled");
+      } else {
+        inputWrapper.classList.remove("input-disabled");
+      }
+    }
+  }
+
+  function renderSessionTurns(detail, isArchivedReadOnly = false) {
+    messagesList.innerHTML = "";
+    conversationHistory.length = 0;
+    const turns = Array.isArray(detail.history) ? detail.history : [];
+    turns.forEach(function (t) {
+      if (t && t.content) {
+        addMessage(t.role === "user" ? "user" : "assistant", t.content);
+      }
+    });
+    if (isArchivedReadOnly) {
+      updateArchivedBanner(detail.session_id, true);
+    } else {
+      updateArchivedBanner("", false);
+      saveSessionId(detail.session_id);
+      hydratedSessionId = detail.session_id;
+    }
+    updateWelcomeVisibility();
+  }
+
+  async function refreshSessionsDrawer() {
+    if (!authToken || !sessionsList) return;
+    setSessionsStatus("");
+    sessionsList.innerHTML = "<div class='sessions-empty-box'><div class='sessions-empty-sub'>Loading conversations…</div></div>";
+    try {
+      const [activeResp, archivedResp] = await Promise.all([
+        fetch(backendUrl + "/api/v1/sessions", { headers: getAuthHeaders() }),
+        fetch(backendUrl + "/api/v1/sessions/archived", { headers: getAuthHeaders() }),
+      ]);
+      if (!activeResp.ok || !archivedResp.ok) {
+        setSessionsStatus("Failed to load conversations.", true);
+        sessionsList.innerHTML = "";
+        return;
+      }
+      const activeItems = await activeResp.json();
+      const archivedItems = await archivedResp.json();
+      if (tabActiveSessions && Array.isArray(activeItems)) {
+        tabActiveSessions.textContent = `Active (${activeItems.length})`;
+      }
+      if (tabArchivedSessions && Array.isArray(archivedItems)) {
+        tabArchivedSessions.textContent = `Archived (${archivedItems.length})`;
+      }
+
+      const items = currentSessionsTab === "archived" ? archivedItems : activeItems;
+      sessionsList.innerHTML = "";
+      if (!Array.isArray(items) || items.length === 0) {
+        const emptyTitle = currentSessionsTab === "archived"
+          ? "No archived conversations"
+          : "No active conversations yet";
+        const emptySub = currentSessionsTab === "archived"
+          ? "Archived chats remain safely stored without modifying long-term memories."
+          : "Tap + New or send a message to start a conversation.";
+        sessionsList.innerHTML =
+          `<div class='sessions-empty-box'><div class='sessions-empty-title'>${emptyTitle}</div><div class='sessions-empty-sub'>${emptySub}</div></div>`;
+        return;
+      }
+
+      items.forEach(function (item) {
+        const sid = String(item.session_id || "");
+        const title = (item.title || "").trim() || "Untitled Conversation";
+        const ts = formatSessionTime(item.last_activity_at || item.started_at);
+        const isCurrent = sid === currentSessionId && currentSessionsTab === "active";
+
+        const card = document.createElement("div");
+        card.className = "session-card" + (isCurrent ? " current" : "");
+
+        const headEl = document.createElement("div");
+        headEl.className = "session-card-head";
+
+        const titleEl = document.createElement("div");
+        titleEl.className = "session-card-title";
+        titleEl.textContent = title;
+        headEl.appendChild(titleEl);
+
+        if (isCurrent) {
+          const pill = document.createElement("span");
+          pill.className = "session-pill active";
+          pill.textContent = "Current";
+          headEl.appendChild(pill);
+        } else if (currentSessionsTab === "archived") {
+          const pill = document.createElement("span");
+          pill.className = "session-pill archived";
+          pill.textContent = "Archived";
+          headEl.appendChild(pill);
+        }
+        card.appendChild(headEl);
+
+        const metaEl = document.createElement("div");
+        metaEl.className = "session-card-meta";
+        metaEl.textContent = ts || sid.slice(0, 12);
+        card.appendChild(metaEl);
+
+        const actionsEl = document.createElement("div");
+        actionsEl.className = "session-card-actions";
+
+        if (currentSessionsTab === "active") {
+          const openBtn = document.createElement("button");
+          openBtn.className = "session-action-btn primary";
+          openBtn.textContent = "Open";
+          openBtn.disabled = sessionActionInFlight;
+          openBtn.addEventListener("click", () => openActiveConversation(sid));
+          actionsEl.appendChild(openBtn);
+
+          const renameBtn = document.createElement("button");
+          renameBtn.className = "session-action-btn";
+          renameBtn.textContent = "Rename";
+          renameBtn.disabled = sessionActionInFlight;
+          renameBtn.addEventListener("click", () => promptRenameConversation(sid, title));
+          actionsEl.appendChild(renameBtn);
+
+          const archiveBtn = document.createElement("button");
+          archiveBtn.className = "session-action-btn";
+          archiveBtn.textContent = "Archive";
+          archiveBtn.disabled = sessionActionInFlight;
+          archiveBtn.addEventListener("click", () => archiveConversation(sid));
+          actionsEl.appendChild(archiveBtn);
+        } else {
+          const openBtn = document.createElement("button");
+          openBtn.className = "session-action-btn";
+          openBtn.textContent = "Open";
+          openBtn.disabled = sessionActionInFlight;
+          openBtn.addEventListener("click", () => openArchivedConversation(sid));
+          actionsEl.appendChild(openBtn);
+
+          const unarchiveBtn = document.createElement("button");
+          unarchiveBtn.className = "session-action-btn primary";
+          unarchiveBtn.textContent = "Unarchive";
+          unarchiveBtn.disabled = sessionActionInFlight;
+          unarchiveBtn.addEventListener("click", () => unarchiveConversation(sid));
+          actionsEl.appendChild(unarchiveBtn);
+        }
+
+        const delBtn = document.createElement("button");
+        delBtn.className = "session-action-btn danger";
+        delBtn.textContent = "Delete";
+        delBtn.disabled = sessionActionInFlight;
+        delBtn.addEventListener("click", () => promptDeleteConversation(sid, title));
+        actionsEl.appendChild(delBtn);
+
+        card.appendChild(actionsEl);
+        sessionsList.appendChild(card);
+      });
+    } catch (e) {
+      setSessionsStatus("Network error loading conversations.", true);
+      sessionsList.innerHTML = "";
+    }
+  }
+
+  async function openActiveConversation(sessionId) {
+    if (sessionActionInFlight) return;
+    sessionActionInFlight = true;
+    try {
+      const resp = await fetch(
+        backendUrl + `/api/v1/sessions/${encodeURIComponent(sessionId)}/resume`,
+        { method: "POST", headers: getAuthHeaders() }
+      );
+      if (!resp.ok) {
+        setSessionsStatus("Could not open conversation.", true);
+        return;
+      }
+      const detail = await resp.json();
+      renderSessionTurns(detail, false);
+      if (sessionsDrawer) sessionsDrawer.classList.add("hidden");
+    } catch (e) {
+      setSessionsStatus("Error opening conversation.", true);
+    } finally {
+      sessionActionInFlight = false;
+    }
+  }
+
+  async function openArchivedConversation(sessionId) {
+    if (sessionActionInFlight) return;
+    sessionActionInFlight = true;
+    try {
+      const resp = await fetch(
+        backendUrl + `/api/v1/sessions/${encodeURIComponent(sessionId)}`,
+        { headers: getAuthHeaders() }
+      );
+      if (!resp.ok) {
+        setSessionsStatus("Could not load archived conversation.", true);
+        return;
+      }
+      const detail = await resp.json();
+      renderSessionTurns(detail, true);
+      if (sessionsDrawer) sessionsDrawer.classList.add("hidden");
+    } catch (e) {
+      setSessionsStatus("Error loading archived conversation.", true);
+    } finally {
+      sessionActionInFlight = false;
+    }
+  }
+
+  async function createNewConversation() {
+    if (sessionActionInFlight) return;
+    sessionActionInFlight = true;
+    if (btnNewSession) btnNewSession.disabled = true;
+    try {
+      const resp = await fetch(backendUrl + "/api/v1/sessions", {
+        method: "POST",
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({}),
+      });
+      if (!resp.ok) {
+        setSessionsStatus("Could not create conversation.", true);
+        return;
+      }
+      const created = await resp.json();
+      renderSessionTurns({ session_id: created.session_id, history: [] }, false);
+      if (sessionsDrawer) sessionsDrawer.classList.add("hidden");
+    } catch (e) {
+      setSessionsStatus("Error creating conversation.", true);
+    } finally {
+      sessionActionInFlight = false;
+      if (btnNewSession) btnNewSession.disabled = false;
+    }
+  }
+
+  async function archiveConversation(sessionId) {
+    if (sessionActionInFlight) return;
+    sessionActionInFlight = true;
+    setSessionsStatus("Archiving…");
+    try {
+      const resp = await fetch(
+        backendUrl + `/api/v1/sessions/${encodeURIComponent(sessionId)}/archive`,
+        { method: "POST", headers: getAuthHeaders() }
+      );
+      if (!resp.ok) {
+        setSessionsStatus("Failed to archive conversation.", true);
+        return;
+      }
+      if (currentSessionId === sessionId) {
+        saveSessionId("");
+        hydratedSessionId = "";
+        messagesList.innerHTML = "";
+        conversationHistory.length = 0;
+        updateWelcomeVisibility();
+      }
+      await refreshSessionsDrawer();
+      setSessionsStatus("Conversation archived.");
+    } catch (e) {
+      setSessionsStatus("Error archiving conversation.", true);
+    } finally {
+      sessionActionInFlight = false;
+    }
+  }
+
+  async function unarchiveConversation(sessionId) {
+    if (sessionActionInFlight) return;
+    sessionActionInFlight = true;
+    setSessionsStatus("Restoring…");
+    if (btnBannerUnarchive) btnBannerUnarchive.disabled = true;
+    try {
+      const resp = await fetch(
+        backendUrl + `/api/v1/sessions/${encodeURIComponent(sessionId)}/unarchive`,
+        { method: "POST", headers: getAuthHeaders() }
+      );
+      if (!resp.ok) {
+        setSessionsStatus("Failed to unarchive conversation.", true);
+        return;
+      }
+      if (viewingArchivedSessionId === sessionId) {
+        updateArchivedBanner("", false);
+        saveSessionId(sessionId);
+        hydratedSessionId = sessionId;
+      }
+      await refreshSessionsDrawer();
+      setSessionsStatus("Conversation restored to Active.");
+    } catch (e) {
+      setSessionsStatus("Error restoring conversation.", true);
+    } finally {
+      sessionActionInFlight = false;
+      if (btnBannerUnarchive) btnBannerUnarchive.disabled = false;
+    }
+  }
+
+  function promptRenameConversation(sessionId, currentTitle) {
+    if (sessionActionInFlight) return;
+    pendingRenameSessionId = sessionId;
+    if (renameSessionError) renameSessionError.textContent = "";
+    if (renameSessionInput) {
+      renameSessionInput.value = currentTitle || "";
+    }
+    if (renameSessionModal) {
+      renameSessionModal.classList.remove("hidden");
+      if (renameSessionInput) {
+        renameSessionInput.focus();
+        renameSessionInput.select();
+      }
+    }
+  }
+
+  async function confirmRenameConversation() {
+    const title = (renameSessionInput ? renameSessionInput.value : "").trim();
+    const sid = pendingRenameSessionId;
+    if (!sid) return;
+    if (!title) {
+      if (renameSessionError) renameSessionError.textContent = "Please enter a conversation title.";
+      return;
+    }
+    if (sessionActionInFlight) return;
+    sessionActionInFlight = true;
+    if (btnConfirmRename) btnConfirmRename.disabled = true;
+    try {
+      const resp = await fetch(
+        backendUrl + `/api/v1/sessions/${encodeURIComponent(sid)}`,
+        {
+          method: "PATCH",
+          headers: getAuthHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ title }),
+        }
+      );
+      if (!resp.ok) {
+        setSessionsStatus("Rename failed.", true);
+      } else {
+        await refreshSessionsDrawer();
+        setSessionsStatus("Conversation renamed.");
+      }
+    } catch (e) {
+      setSessionsStatus("Rename failed.", true);
+    } finally {
+      sessionActionInFlight = false;
+      pendingRenameSessionId = "";
+      if (btnConfirmRename) btnConfirmRename.disabled = false;
+      if (renameSessionModal) renameSessionModal.classList.add("hidden");
+    }
+  }
+
+  function promptDeleteConversation(sessionId, title) {
+    if (sessionActionInFlight) return;
+    pendingDeleteSessionId = sessionId;
+    if (deleteSessionPrompt) {
+      deleteSessionPrompt.textContent =
+        `"${title}" and all of its messages will be permanently deleted. Long-term extracted memories will NOT be deleted.`;
+    }
+    if (deleteSessionModal) {
+      deleteSessionModal.classList.remove("hidden");
+    }
+  }
+
+  async function confirmDeleteConversation() {
+    const sid = pendingDeleteSessionId;
+    if (!sid || sessionActionInFlight) return;
+    sessionActionInFlight = true;
+    if (btnConfirmDelete) btnConfirmDelete.disabled = true;
+    try {
+      const resp = await fetch(
+        backendUrl + `/api/v1/sessions/${encodeURIComponent(sid)}`,
+        { method: "DELETE", headers: getAuthHeaders() }
+      );
+      if (!resp.ok) {
+        let msg = "Delete failed.";
+        try {
+          const err = await resp.json();
+          if (err && err.detail) msg = err.detail;
+        } catch (e) { }
+        setSessionsStatus(msg, true);
+      } else {
+        if (currentSessionId === sid || viewingArchivedSessionId === sid) {
+          saveSessionId("");
+          hydratedSessionId = "";
+          updateArchivedBanner("", false);
+          messagesList.innerHTML = "";
+          conversationHistory.length = 0;
+          updateWelcomeVisibility();
+        }
+        await refreshSessionsDrawer();
+        setSessionsStatus("Conversation permanently deleted.");
+      }
+    } catch (e) {
+      setSessionsStatus("Error deleting conversation.", true);
+    } finally {
+      sessionActionInFlight = false;
+      pendingDeleteSessionId = "";
+      if (btnConfirmDelete) btnConfirmDelete.disabled = false;
+      if (deleteSessionModal) deleteSessionModal.classList.add("hidden");
+    }
+  }
+
+  let pendingDeviceRenameId = "";
+  let pendingDeviceAction = null;
+  let deviceActionInFlight = false;
+  let latestPairCodeValue = "";
+
+  const DEVICE_TYPE_ICONS = {
+    desktop: "💻",
+    mobile: "📱",
+    tablet: "📲",
+    tv: "📺",
+    smartwatch: "⌚",
+    other: "🔌",
+  };
+
+  function setDevicesStatus(msg, isError = false) {
+    if (!devicesMessage) return;
+    devicesMessage.textContent = msg || "";
+    devicesMessage.style.color = isError ? "var(--status-error)" : "var(--status-connected)";
+  }
+
+  async function refreshDevicesDrawer() {
+    if (!authToken || !devicesList) return;
+    setDevicesStatus("");
+    devicesList.innerHTML = "<div class='sessions-empty-box'><div class='sessions-empty-sub'>Loading registered devices…</div></div>";
+    try {
+      const resp = await fetch(backendUrl + "/api/v1/devices", { headers: getAuthHeaders() });
+      if (resp.status === 401) {
+        handleUnauthorized("This device has been revoked or credential expired.");
+        if (devicesDrawer) devicesDrawer.classList.add("hidden");
+        return;
+      }
+      if (!resp.ok) {
+        setDevicesStatus("Failed to load registered devices.", true);
+        devicesList.innerHTML = "";
+        return;
+      }
+      const items = await resp.json();
+      devicesList.innerHTML = "";
+      const activeCount = Array.isArray(items) ? items.filter((d) => d.status === "active").length : 0;
+      const onlineCount = Array.isArray(items) ? items.filter((d) => d.is_online).length : 0;
+      if (devicesSummary) {
+        devicesSummary.textContent = `${activeCount} active device(s) • ${onlineCount} online now`;
+      }
+      if (!Array.isArray(items) || items.length === 0) {
+        devicesList.innerHTML =
+          "<div class='sessions-empty-box'><div class='sessions-empty-title'>No devices registered</div><div class='sessions-empty-sub'>Tap + Pair to link another device securely.</div></div>";
+        return;
+      }
+
+      items.forEach(function (dev) {
+        const did = String(dev.device_id || "");
+        const name = String(dev.device_name || "Device");
+        const dtype = String(dev.device_type || "other").toLowerCase();
+        const icon = DEVICE_TYPE_ICONS[dtype] || "🔌";
+        const isCurrent = Boolean(dev.is_current_device || (localDeviceId && did === localDeviceId));
+        const statusVal = String(dev.status || "active").toLowerCase();
+        const isOnline = Boolean(dev.is_online);
+        const lastSeen = formatSessionTime(dev.last_seen_at);
+
+        const card = document.createElement("div");
+        card.className = "session-card" + (isCurrent ? " current" : "") + (statusVal === "revoked" ? " revoked" : "");
+
+        const headEl = document.createElement("div");
+        headEl.className = "session-card-head";
+
+        const titleEl = document.createElement("div");
+        titleEl.className = "session-card-title";
+        titleEl.textContent = `${icon} ${name}`;
+        headEl.appendChild(titleEl);
+
+        const pill = document.createElement("span");
+        if (isCurrent) {
+          pill.className = "session-pill active";
+          pill.textContent = "This Device";
+        } else if (statusVal === "revoked") {
+          pill.className = "session-pill revoked";
+          pill.textContent = "Revoked";
+        } else if (isOnline) {
+          pill.className = "session-pill active";
+          pill.textContent = "● Online";
+        } else {
+          pill.className = "session-pill offline";
+          pill.textContent = "○ Offline";
+        }
+        headEl.appendChild(pill);
+        card.appendChild(headEl);
+
+        const metaEl = document.createElement("div");
+        metaEl.className = "session-card-meta";
+        const metaParts = [dtype.toUpperCase()];
+        if (dev.platform_os) metaParts.push(dev.platform_os);
+        if (lastSeen) metaParts.push(`Seen ${lastSeen}`);
+        metaEl.textContent = metaParts.join(" • ");
+        card.appendChild(metaEl);
+
+        const actionsEl = document.createElement("div");
+        actionsEl.className = "session-card-actions";
+
+        const renameBtn = document.createElement("button");
+        renameBtn.className = "session-action-btn";
+        renameBtn.textContent = "Rename";
+        renameBtn.disabled = deviceActionInFlight;
+        renameBtn.addEventListener("click", () => promptRenameDevice(did, name));
+        actionsEl.appendChild(renameBtn);
+
+        if (statusVal === "active") {
+          const revokeBtn = document.createElement("button");
+          revokeBtn.className = "session-action-btn warn";
+          revokeBtn.textContent = "Revoke";
+          revokeBtn.disabled = deviceActionInFlight;
+          revokeBtn.addEventListener("click", () => promptDeviceAction("revoke", did, name));
+          actionsEl.appendChild(revokeBtn);
+        }
+
+        const removeBtn = document.createElement("button");
+        removeBtn.className = "session-action-btn danger";
+        removeBtn.textContent = "Remove";
+        removeBtn.disabled = deviceActionInFlight;
+        removeBtn.addEventListener("click", () => promptDeviceAction("remove", did, name));
+        actionsEl.appendChild(removeBtn);
+
+        card.appendChild(actionsEl);
+        devicesList.appendChild(card);
+      });
+    } catch (e) {
+      setDevicesStatus("Network error loading devices.", true);
+      devicesList.innerHTML = "";
+    }
+  }
+
+  async function openPairDeviceModal() {
+    if (!pairDeviceModal) return;
+    pairDeviceModal.classList.remove("hidden");
+    if (pairCodeDisplay) pairCodeDisplay.textContent = "Generating…";
+    if (pairUrlDisplay) pairUrlDisplay.textContent = "";
+    if (pairCodeStatus) pairCodeStatus.textContent = "";
+    latestPairCodeValue = "";
+    try {
+      const resp = await fetch(backendUrl + "/api/v1/devices/pairing-code", {
+        method: "POST",
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({}),
+      });
+      if (!resp.ok) {
+        let detail = "Unable to generate pairing code.";
+        try {
+          const err = await resp.json();
+          if (err && err.detail) detail = err.detail;
+        } catch (e) { }
+        if (pairCodeDisplay) pairCodeDisplay.textContent = "Blocked / Failed";
+        if (pairCodeStatus) pairCodeStatus.textContent = detail;
+        return;
+      }
+      const data = await resp.json();
+      latestPairCodeValue = String(data.pairing_code || "");
+      if (pairCodeDisplay) pairCodeDisplay.textContent = latestPairCodeValue;
+      if (pairUrlDisplay) pairUrlDisplay.textContent = data.pairing_url || "";
+      if (pairCodeStatus) {
+        pairCodeStatus.style.color = "var(--text-muted)";
+        pairCodeStatus.textContent = `Single-use code • expires in ${Math.round((data.expires_in || 300) / 60)} min`;
+      }
+    } catch (e) {
+      if (pairCodeDisplay) pairCodeDisplay.textContent = "Error";
+      if (pairCodeStatus) pairCodeStatus.textContent = "Check backend connection.";
+    }
+  }
+
+  function promptRenameDevice(deviceId, currentName) {
+    if (deviceActionInFlight) return;
+    pendingDeviceRenameId = deviceId;
+    if (renameDeviceError) renameDeviceError.textContent = "";
+    if (renameDeviceInput) renameDeviceInput.value = currentName || "";
+    if (renameDeviceModal) {
+      renameDeviceModal.classList.remove("hidden");
+      if (renameDeviceInput) {
+        renameDeviceInput.focus();
+        renameDeviceInput.select();
+      }
+    }
+  }
+
+  async function confirmRenameDevice() {
+    const newName = (renameDeviceInput ? renameDeviceInput.value : "").trim();
+    const did = pendingDeviceRenameId;
+    if (!did) return;
+    if (!newName) {
+      if (renameDeviceError) renameDeviceError.textContent = "Please enter a device name.";
+      return;
+    }
+    if (deviceActionInFlight) return;
+    deviceActionInFlight = true;
+    if (btnConfirmDeviceRename) btnConfirmDeviceRename.disabled = true;
+    try {
+      const resp = await fetch(
+        backendUrl + `/api/v1/devices/${encodeURIComponent(did)}`,
+        {
+          method: "PATCH",
+          headers: getAuthHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ device_name: newName }),
+        }
+      );
+      if (!resp.ok) {
+        setDevicesStatus("Rename failed.", true);
+      } else {
+        await refreshDevicesDrawer();
+        setDevicesStatus("Device renamed.");
+      }
+    } catch (e) {
+      setDevicesStatus("Rename failed.", true);
+    } finally {
+      deviceActionInFlight = false;
+      pendingDeviceRenameId = "";
+      if (btnConfirmDeviceRename) btnConfirmDeviceRename.disabled = false;
+      if (renameDeviceModal) renameDeviceModal.classList.add("hidden");
+    }
+  }
+
+  function promptDeviceAction(kind, deviceId, name) {
+    if (deviceActionInFlight) return;
+    pendingDeviceAction = { kind, deviceId };
+    if (confirmDeviceTitle) {
+      confirmDeviceTitle.textContent = kind === "revoke" ? `Revoke "${name}"?` : `Remove "${name}"?`;
+    }
+    if (confirmDevicePrompt) {
+      confirmDevicePrompt.textContent = kind === "revoke"
+        ? "This device will lose access on its next request until re-paired with a new code."
+        : "Remove this device permanently from the registry? Shared conversation history will remain intact.";
+    }
+    if (btnConfirmDeviceAction) {
+      btnConfirmDeviceAction.textContent = kind === "revoke" ? "Revoke Access" : "Remove Device";
+    }
+    if (confirmDeviceModal) confirmDeviceModal.classList.remove("hidden");
+  }
+
+  async function executeDeviceAction() {
+    const act = pendingDeviceAction;
+    if (!act || deviceActionInFlight) return;
+    deviceActionInFlight = true;
+    if (btnConfirmDeviceAction) btnConfirmDeviceAction.disabled = true;
+    try {
+      const isRevoke = act.kind === "revoke";
+      const url = isRevoke
+        ? backendUrl + `/api/v1/devices/${encodeURIComponent(act.deviceId)}/revoke`
+        : backendUrl + `/api/v1/devices/${encodeURIComponent(act.deviceId)}`;
+      const resp = await fetch(url, {
+        method: isRevoke ? "POST" : "DELETE",
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
+        body: isRevoke ? JSON.stringify({ reason: "Revoked from mobile UI" }) : undefined,
+      });
+      if (!resp.ok) {
+        setDevicesStatus(isRevoke ? "Failed to revoke device." : "Failed to remove device.", true);
+      } else {
+        if (act.deviceId === localDeviceId) {
+          if (devicesDrawer) devicesDrawer.classList.add("hidden");
+          handleUnauthorized("Current device access was revoked or removed. Re-pair in ⚙️ Settings.");
+          return;
+        }
+        await refreshDevicesDrawer();
+        setDevicesStatus(isRevoke ? "Device access revoked." : "Device removed.");
+      }
+    } catch (e) {
+      setDevicesStatus("Device operation failed.", true);
+    } finally {
+      deviceActionInFlight = false;
+      pendingDeviceAction = null;
+      if (btnConfirmDeviceAction) btnConfirmDeviceAction.disabled = false;
+      if (confirmDeviceModal) confirmDeviceModal.classList.add("hidden");
     }
   }
 
@@ -264,8 +1389,117 @@
       }
     } else if (msg.type === "notification") {
       showToast(`${msg.title}: ${msg.message}`);
+    } else if (msg.type === "browser_state") {
+      const evtSid = msg.session_id || (msg.browser_state && msg.browser_state.session_id);
+      if (evtSid && currentSessionId && evtSid !== currentSessionId) {
+        return;
+      }
+      renderBrowserState(msg.browser_state || null);
     }
   }
+
+  function renderBrowserState(state) {
+    const banner = document.getElementById("browserTaskBanner");
+    if (!banner) return;
+    if (!state || state.status === "idle") {
+      banner.classList.add("hidden");
+      return;
+    }
+    banner.classList.remove("hidden");
+    const badge = document.getElementById("browserTaskStatusBadge");
+    const titleEl = document.getElementById("browserTaskTitle");
+    const urlEl = document.getElementById("browserTaskUrl");
+    const goalEl = document.getElementById("browserTaskGoal");
+    const summaryEl = document.getElementById("browserTaskSummary");
+    const confirmBox = document.getElementById("browserConfirmBox");
+    const confirmText = document.getElementById("browserConfirmText");
+
+    if (badge) {
+      const connLabel = state.connection_state
+        ? ` (${String(state.connection_state).replace(/_/g, " ")})`
+        : "";
+      badge.textContent = String(state.status || "idle").replace(/_/g, " ") + connLabel;
+      badge.className = "browser-task-badge " + String(state.status || "idle");
+    }
+    if (titleEl) titleEl.textContent = state.current_title || "Browser Session";
+    if (urlEl) urlEl.textContent = state.current_url || "";
+    if (goalEl) {
+      const doneCount = Array.isArray(state.completed_steps) ? state.completed_steps.length : 0;
+      const tabCount = Array.isArray(state.tabs) ? state.tabs.length : 0;
+      goalEl.textContent = state.original_goal
+        ? `Goal: ${state.original_goal} • ${doneCount} step(s) • ${tabCount} tab(s)`
+        : `${doneCount} step(s) • ${tabCount} tab(s)`;
+    }
+    if (summaryEl) {
+      const parts = [];
+      if (state.controller_role) {
+        parts.push(state.controller_role === "hey_luck" ? "Hey Luck Controlling" : "User-Controlled");
+      }
+      if (state.cart_or_form_state && Object.keys(state.cart_or_form_state).length > 0) {
+        parts.push("Cart/Form: " + JSON.stringify(state.cart_or_form_state));
+      }
+      if (state.has_blocker && state.blocker_reason) {
+        parts.push("⚠️ " + state.blocker_reason);
+      } else if (state.final_outcome && state.status === "completed") {
+        parts.push("✓ " + state.final_outcome);
+      }
+      summaryEl.textContent = parts.join(" • ");
+      summaryEl.style.display = parts.length > 0 ? "block" : "none";
+    }
+    if (confirmBox && confirmText) {
+      if (state.status === "waiting_confirmation" && state.pending_confirmation) {
+        confirmBox.classList.remove("hidden");
+        confirmText.textContent =
+          state.pending_confirmation.prompt ||
+          "Confirm final browser action before proceeding?";
+      } else {
+        confirmBox.classList.add("hidden");
+      }
+    }
+  }
+
+  async function syncBrowserState() {
+    if (!authToken) return;
+    try {
+      const query = currentSessionId ? `?session_id=${encodeURIComponent(currentSessionId)}` : "";
+      const res = await fetch(backendUrl + `/api/v1/browser/state${query}`, {
+        headers: getAuthHeaders(),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        renderBrowserState(data && data.active ? data.browser_state : null);
+      }
+    } catch (e) { }
+  }
+
+  (function bindBrowserBannerControls() {
+    const closeBtn = document.getElementById("btnCloseBrowserTask");
+    const approveBtn = document.getElementById("btnApproveBrowserConfirm");
+    const cancelBtn = document.getElementById("btnCancelBrowserConfirm");
+    if (closeBtn) {
+      closeBtn.addEventListener("click", async function () {
+        if (!authToken) return;
+        const query = currentSessionId ? `?session_id=${encodeURIComponent(currentSessionId)}` : "";
+        try {
+          await fetch(backendUrl + `/api/v1/browser/close${query}`, {
+            method: "POST",
+            headers: getAuthHeaders(),
+          });
+          renderBrowserState(null);
+        } catch (e) { }
+      });
+    }
+    if (approveBtn) {
+      approveBtn.addEventListener("click", function () {
+        sendMessage("Yes, confirm and proceed");
+      });
+    }
+    if (cancelBtn) {
+      cancelBtn.addEventListener("click", function () {
+        sendMessage("No, cancel");
+      });
+    }
+  })();
 
   // =========================================================================
   // 2. Chat & Messaging Controller
@@ -319,6 +1553,7 @@
       conversationHistory.shift();
     }
 
+    updateWelcomeVisibility();
     scrollToBottom();
   }
 
@@ -352,22 +1587,38 @@
       const payload = {
         message: cleaned,
         history: conversationHistory.slice(0, -1),
+        client_message_id: generateClientMessageId(),
       };
+      if (currentSessionId) {
+        payload.session_id = currentSessionId;
+      }
 
       const resp = await fetch(backendUrl + "/api/v1/chat", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(payload),
       });
 
       hideThinking();
+
+      if (resp.status === 401) {
+        handleUnauthorized("Unauthorized or session expired. Re-pair in ⚙️ Settings.");
+        addMessage("assistant", "🔑 Authentication required or expired. Open ⚙️ Settings to enter pairing code or token.");
+        setVoiceState("IDLE");
+        return;
+      }
+      if (resp.status === 429) {
+        addMessage("assistant", "⏳ Too many requests. Please wait a moment and try again.");
+        setVoiceState("IDLE");
+        return;
+      }
 
       if (!resp.ok) {
         let errDetail = "Chat request failed.";
         try {
           const errData = await resp.json();
           errDetail = errData.detail || errDetail;
-        } catch (e) {}
+        } catch (e) { }
         addMessage("assistant", `⚠️ Error: ${errDetail}`);
         if (typeof setVoiceState === "function") {
           setVoiceState("IDLE");
@@ -376,6 +1627,10 @@
       }
 
       const data = await resp.json();
+      if (data.session_id) {
+        saveSessionId(data.session_id);
+      }
+      void syncBrowserState();
       const reply = data.reply || "";
       const toolsUsed = data.tools_used || [];
       addMessage("assistant", reply, toolsUsed);
@@ -496,7 +1751,7 @@
     try {
       const resp = await fetch(backendUrl + "/api/v1/mobile/camera/analyze", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           frame: base64Jpeg,
           prompt: finalPrompt,
@@ -509,12 +1764,18 @@
         statusPill.textContent = "● Ready";
       }
 
+      if (resp.status === 401) {
+        handleUnauthorized("Unauthorized or session expired. Re-pair in ⚙️ Settings.");
+        addMessage("assistant", "🔑 Authentication required for camera vision. Open ⚙️ Settings to pair.");
+        return;
+      }
+
       if (!resp.ok) {
         let errDetail = "Vision analysis failed.";
         try {
           const errData = await resp.json();
           errDetail = errData.detail || errDetail;
-        } catch (e) {}
+        } catch (e) { }
         addMessage("assistant", `⚠️ Vision error: ${errDetail}`);
         return;
       }
@@ -635,6 +1896,9 @@
   function detectSpeechLang(text) {
     const sample = text || "";
     if (/[\u0C00-\u0C7F]/.test(sample)) return "te-IN";
+    if (/\b(?:nenu|nuvvu|meeru|manam|cheppu|cheppandi|chestunnanu|chesanu|konchem|ivvandi|ippudu|eroju|kavali|vaddu|undi|unnaru|bagundi|namaskaram|samayam)\b/i.test(sample)) {
+      return "te-IN";
+    }
     if (/[\u0900-\u097F]/.test(sample)) return "hi-IN";
     if (/[\u0B80-\u0BFF]/.test(sample)) return "ta-IN";
     if (/[\u0C80-\u0CFF]/.test(sample)) return "kn-IN";
@@ -703,12 +1967,12 @@
         ttsAudioPlayer.currentTime = 0;
         ttsAudioPlayer.removeAttribute("src");
         ttsAudioPlayer.load();
-      } catch (e) {}
+      } catch (e) { }
     }
     if (currentTtsBlobUrl) {
       try {
         URL.revokeObjectURL(currentTtsBlobUrl);
-      } catch (e) {}
+      } catch (e) { }
       currentTtsBlobUrl = null;
     }
     if (activeUtterance) {
@@ -720,7 +1984,7 @@
       try {
         window.speechSynthesis.pause();
         window.speechSynthesis.cancel();
-      } catch (e) {}
+      } catch (e) { }
     }
   }
 
@@ -909,12 +2173,12 @@
     if (mediaRecorder && mediaRecorder.state !== "inactive") {
       try {
         mediaRecorder.stop();
-      } catch (e) {}
+      } catch (e) { }
     }
     if (speechRecognizer) {
       try {
         speechRecognizer.stop();
-      } catch (e) {}
+      } catch (e) { }
     }
     if (currentVoiceState === "LISTENING") {
       setVoiceState("PROCESSING");
@@ -972,11 +2236,17 @@
 
       const resp = await fetch(backendUrl + "/api/v1/mobile/voice/transcribe", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ audio: base64Audio }),
       });
 
       hideThinking();
+      if (resp.status === 401) {
+        handleUnauthorized("Unauthorized or session expired. Re-pair in ⚙️ Settings.");
+        addMessage("assistant", "🔑 Authentication required for voice transcription. Open ⚙️ Settings to pair.");
+        setVoiceState("IDLE");
+        return;
+      }
       if (resp.ok) {
         const data = await resp.json();
         if (data.transcript && data.transcript.trim()) {
@@ -1084,7 +2354,7 @@
     try {
       const resp = await fetch(backendUrl + "/api/v1/mobile/tts", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ text: text, language: langTag }),
       });
 
@@ -1214,6 +2484,8 @@
 
   // Settings Drawer Toggle
   btnToggleSettings.addEventListener("click", function () {
+    if (sessionsDrawer) sessionsDrawer.classList.add("hidden");
+    if (devicesDrawer) devicesDrawer.classList.add("hidden");
     settingsDrawer.classList.toggle("hidden");
   });
 
@@ -1221,12 +2493,205 @@
     settingsDrawer.classList.add("hidden");
   });
 
-  btnConnect.addEventListener("click", function () {
-    const url = backendUrlInput.value.trim();
-    if (url) {
+  // Registered Devices Drawer & Modals
+  if (btnToggleDevices && devicesDrawer) {
+    btnToggleDevices.addEventListener("click", function () {
       settingsDrawer.classList.add("hidden");
-      establishConnection(url);
+      if (sessionsDrawer) sessionsDrawer.classList.add("hidden");
+      const opening = devicesDrawer.classList.contains("hidden");
+      devicesDrawer.classList.toggle("hidden");
+      if (opening) refreshDevicesDrawer();
+    });
+  }
+  if (btnCloseDevices && devicesDrawer) {
+    btnCloseDevices.addEventListener("click", () => devicesDrawer.classList.add("hidden"));
+  }
+  if (btnRefreshDevices) {
+    btnRefreshDevices.addEventListener("click", refreshDevicesDrawer);
+  }
+  if (btnPairAnotherDevice) {
+    btnPairAnotherDevice.addEventListener("click", openPairDeviceModal);
+  }
+  if (btnRefreshPairCode) {
+    btnRefreshPairCode.addEventListener("click", openPairDeviceModal);
+  }
+  if (btnCopyPairCode) {
+    btnCopyPairCode.addEventListener("click", function () {
+      if (latestPairCodeValue && navigator.clipboard) {
+        navigator.clipboard.writeText(latestPairCodeValue).then(() => {
+          if (pairCodeStatus) {
+            pairCodeStatus.style.color = "var(--status-connected)";
+            pairCodeStatus.textContent = "Pairing code copied!";
+          }
+        }).catch(() => { });
+      }
+    });
+  }
+  if (btnClosePairModal && pairDeviceModal) {
+    btnClosePairModal.addEventListener("click", () => pairDeviceModal.classList.add("hidden"));
+  }
+  if (btnCancelDeviceRename && renameDeviceModal) {
+    btnCancelDeviceRename.addEventListener("click", function () {
+      pendingDeviceRenameId = "";
+      renameDeviceModal.classList.add("hidden");
+    });
+  }
+  if (btnConfirmDeviceRename) {
+    btnConfirmDeviceRename.addEventListener("click", confirmRenameDevice);
+  }
+  if (renameDeviceInput) {
+    renameDeviceInput.addEventListener("keydown", function (e) {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        confirmRenameDevice();
+      }
+    });
+  }
+  if (btnCancelDeviceAction && confirmDeviceModal) {
+    btnCancelDeviceAction.addEventListener("click", function () {
+      pendingDeviceAction = null;
+      confirmDeviceModal.classList.add("hidden");
+    });
+  }
+  if (btnConfirmDeviceAction) {
+    btnConfirmDeviceAction.addEventListener("click", executeDeviceAction);
+  }
+  window.addEventListener("pagehide", function () {
+    stopDeviceHeartbeat(true);
+  });
+
+  // Conversations Management Drawer & Modals
+  if (btnToggleSessions && sessionsDrawer) {
+    btnToggleSessions.addEventListener("click", function () {
+      settingsDrawer.classList.add("hidden");
+      if (devicesDrawer) devicesDrawer.classList.add("hidden");
+      const opening = sessionsDrawer.classList.contains("hidden");
+      sessionsDrawer.classList.toggle("hidden");
+      if (opening) {
+        refreshSessionsDrawer();
+      }
+    });
+  }
+  if (btnCloseSessions && sessionsDrawer) {
+    btnCloseSessions.addEventListener("click", function () {
+      sessionsDrawer.classList.add("hidden");
+    });
+  }
+  if (btnNewSession) {
+    btnNewSession.addEventListener("click", createNewConversation);
+  }
+  if (tabActiveSessions && tabArchivedSessions) {
+    tabActiveSessions.addEventListener("click", function () {
+      currentSessionsTab = "active";
+      tabActiveSessions.classList.add("active");
+      tabArchivedSessions.classList.remove("active");
+      refreshSessionsDrawer();
+    });
+    tabArchivedSessions.addEventListener("click", function () {
+      currentSessionsTab = "archived";
+      tabArchivedSessions.classList.add("active");
+      tabActiveSessions.classList.remove("active");
+      refreshSessionsDrawer();
+    });
+  }
+  if (btnBannerUnarchive) {
+    btnBannerUnarchive.addEventListener("click", function () {
+      if (viewingArchivedSessionId) {
+        unarchiveConversation(viewingArchivedSessionId);
+      }
+    });
+  }
+  if (btnCancelRename && renameSessionModal) {
+    btnCancelRename.addEventListener("click", function () {
+      pendingRenameSessionId = "";
+      renameSessionModal.classList.add("hidden");
+    });
+  }
+  if (btnConfirmRename) {
+    btnConfirmRename.addEventListener("click", confirmRenameConversation);
+  }
+  if (btnCancelDelete && deleteSessionModal) {
+    btnCancelDelete.addEventListener("click", function () {
+      pendingDeleteSessionId = "";
+      deleteSessionModal.classList.add("hidden");
+    });
+  }
+  if (btnConfirmDelete) {
+    btnConfirmDelete.addEventListener("click", confirmDeleteConversation);
+  }
+  if (renameSessionInput) {
+    renameSessionInput.addEventListener("keydown", function (e) {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        confirmRenameConversation();
+      }
+    });
+  }
+  if (renameSessionModal) {
+    renameSessionModal.addEventListener("click", function (e) {
+      if (e.target === renameSessionModal) {
+        pendingRenameSessionId = "";
+        renameSessionModal.classList.add("hidden");
+      }
+    });
+  }
+  if (deleteSessionModal) {
+    deleteSessionModal.addEventListener("click", function (e) {
+      if (e.target === deleteSessionModal) {
+        pendingDeleteSessionId = "";
+        deleteSessionModal.classList.add("hidden");
+      }
+    });
+  }
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape") {
+      if (renameSessionModal && !renameSessionModal.classList.contains("hidden")) {
+        pendingRenameSessionId = "";
+        renameSessionModal.classList.add("hidden");
+      } else if (deleteSessionModal && !deleteSessionModal.classList.contains("hidden")) {
+        pendingDeleteSessionId = "";
+        deleteSessionModal.classList.add("hidden");
+      } else if (pairDeviceModal && !pairDeviceModal.classList.contains("hidden")) {
+        pairDeviceModal.classList.add("hidden");
+      } else if (renameDeviceModal && !renameDeviceModal.classList.contains("hidden")) {
+        pendingDeviceRenameId = "";
+        renameDeviceModal.classList.add("hidden");
+      } else if (confirmDeviceModal && !confirmDeviceModal.classList.contains("hidden")) {
+        pendingDeviceAction = null;
+        confirmDeviceModal.classList.add("hidden");
+      } else if (devicesDrawer && !devicesDrawer.classList.contains("hidden")) {
+        devicesDrawer.classList.add("hidden");
+      } else if (sessionsDrawer && !sessionsDrawer.classList.contains("hidden")) {
+        sessionsDrawer.classList.add("hidden");
+      } else if (settingsDrawer && !settingsDrawer.classList.contains("hidden")) {
+        settingsDrawer.classList.add("hidden");
+      }
     }
+  });
+
+  btnConnect.addEventListener("click", async function () {
+    const url = backendUrlInput.value.trim();
+    const cred = authCredentialInput ? authCredentialInput.value.trim() : "";
+    if (!url) return;
+
+    if (cred) {
+      settingsMessage.textContent = "Authenticating…";
+      settingsMessage.style.color = "var(--status-connecting)";
+      const res = await pairWithCredential(url, cred);
+      if (!res.ok) {
+        settingsMessage.textContent = `🔴 ${res.error}`;
+        settingsMessage.style.color = "var(--status-error)";
+        return;
+      }
+      if (authCredentialInput) {
+        authCredentialInput.value = "";
+      }
+      settingsMessage.textContent = "🟢 Paired & authenticated!";
+      settingsMessage.style.color = "var(--status-connected)";
+    }
+
+    settingsDrawer.classList.add("hidden");
+    establishConnection(url);
   });
 
   btnTestHealth.addEventListener("click", async function () {
@@ -1327,8 +2792,21 @@
   });
 
   // =========================================================================
-  // 7. Initial Auto-Connect
+  // 7. Initial Auto-Connect & QR Pairing Exchange
   // =========================================================================
-  establishConnection(backendUrl);
+  (async function bootstrapConnection() {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const pairCode = params.get("pair");
+      if (pairCode) {
+        // Strip pairing code from address bar immediately
+        window.history.replaceState({}, document.title, window.location.pathname);
+        await pairWithCredential(backendUrl, pairCode);
+      }
+    } catch (e) {
+      console.warn("[AUTH] URL pairing failed:", e);
+    }
+    establishConnection(backendUrl);
+  })();
 
 })();

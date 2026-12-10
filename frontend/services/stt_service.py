@@ -13,6 +13,7 @@ import speech_recognition as sr
 
 from backend.core.config import get_settings
 from backend.core.logging import get_logger
+from backend.voice.audio_lifecycle import get_audio_lifecycle_manager
 from frontend.services.language import AUTO_STT_LANGUAGES, normalize_spoken_transcript
 
 logger = get_logger(__name__)
@@ -67,9 +68,31 @@ class STTService:
         self._init_lock = threading.Lock()
         self._init_error: str | None = None
         self._cancel_event = threading.Event()
+        self._shutting_down = False
+        self._lifecycle = get_audio_lifecycle_manager()
+        self._consumer_id = f"stt_{id(self)}"
+        self._lifecycle.register_consumer(self._consumer_id)
+        self._init_thread: threading.Thread | None = None
 
         if auto_initialize:
-            threading.Thread(target=self.initialize_resources, daemon=True).start()
+            self._init_thread = threading.Thread(target=self.initialize_resources, daemon=True)
+            self._init_thread.start()
+
+    def shutdown(self) -> None:
+        """Safely cancel capture, release microphone handles, and mark STT shut down."""
+        self._shutting_down = True
+        self._cancel_event.set()
+        if self._init_thread and self._init_thread.is_alive() and self._init_thread is not threading.current_thread():
+            self._init_thread.join(timeout=1.5)
+        with self._init_lock:
+            mic = self._microphone
+            self._microphone = None
+            self._calibrated = False
+        self._lifecycle.release_microphone(mic)
+        self._lifecycle.unregister_consumer(self._consumer_id)
+        logger.info("[STT] Audio resources released safely.")
+
+    close = shutdown
 
     def cancel(self) -> None:
         """Signal ongoing listening operation to abort immediately."""
@@ -96,8 +119,10 @@ class STTService:
         return self._last_confidence
 
     def initialize_resources(self) -> bool:
-        """Pre-initialize PyAudio handles & calibrate ambient noise floor at app startup."""
+        """Pre-initialize PyAudio handles & calibrate ambient noise floor safely across threads."""
         with self._init_lock:
+            if self._shutting_down:
+                return False
             if self._calibrated and self._microphone is not None:
                 return True
 
@@ -106,14 +131,20 @@ class STTService:
 
             try:
                 if self._microphone is None:
-                    self._microphone = sr.Microphone()
+                    self._microphone = self._lifecycle.create_microphone()
 
-                with self._microphone as source:
+                with self._lifecycle.open_microphone(self._microphone) as source:
                     self._recognizer.adjust_for_ambient_noise(source, duration=0.25)
                     self._recognizer.energy_threshold = max(
                         120,
                         int(self._recognizer.energy_threshold * 0.9),
                     )
+
+                if self._shutting_down:
+                    mic = self._microphone
+                    self._microphone = None
+                    self._lifecycle.release_microphone(mic)
+                    return False
 
                 self._calibrated = True
                 self._init_error = None
@@ -125,10 +156,14 @@ class STTService:
                     "Microphone unavailable. Check Windows privacy settings "
                     "and verify a recording device is connected."
                 )
+                self._lifecycle.release_microphone(self._microphone)
+                self._microphone = None
                 logger.warning("Microphone hardware initialization failed: %s", exc)
                 return False
             except Exception as exc:
                 self._init_error = f"Audio hardware initialization error: {exc}"
+                self._lifecycle.release_microphone(self._microphone)
+                self._microphone = None
                 logger.warning("Unexpected microphone initialization error: %s", exc)
                 return False
 
@@ -144,13 +179,15 @@ class STTService:
             raise STTServiceCancelled("Listening cancelled by user.")
 
         if audio_input is not None:
-            if getattr(audio_input, "is_listening", False) or (hasattr(audio_input, "wait_ready") and audio_input.wait_ready(timeout=0.2)):
+            if getattr(audio_input, "is_listening", False) or (hasattr(audio_input, "wait_ready") and audio_input.wait_ready(timeout=1.5)):
                 return self.listen_from_audio_input(
                     audio_input,
                     vad=vad,
                     timeout=self._listen_timeout,
                     is_barge_in=is_barge_in,
                 )
+            if getattr(audio_input, "is_listening", False):
+                raise STTServiceError("Microphone stream is still initializing.")
 
         # Reset per-utterance language state for every new turn
         self._last_detected_language = None
@@ -168,7 +205,7 @@ class STTService:
         assert self._microphone is not None
 
         try:
-            with self._microphone as source:
+            with self._lifecycle.open_microphone(self._microphone) as source:
                 t_mic_ready = time.perf_counter()
                 logger.info("Listen click -> Microphone ready delay: %.4fs", t_mic_ready - t_click)
 

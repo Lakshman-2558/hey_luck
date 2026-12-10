@@ -39,6 +39,10 @@ data/*.db
 data/*.db-*
 *.db
 
+# Local auth keys & self-signed LAN TLS certs
+data/auth/
+data/ssl/
+
 # Audio recordings & test audio
 *.mp3
 *.wav
@@ -51,4 +55,10 @@ data/workspace/*
 
 # OS
 desktop.ini
+
+# Desktop frontend dependencies & Rust build artifacts
+frontend/desktop/node_modules/
+frontend/desktop/src-tauri/target/
+frontend/desktop/dist/
+.npm-cache/
 

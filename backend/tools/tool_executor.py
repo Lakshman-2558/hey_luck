@@ -6,6 +6,7 @@ Phase 9: Centralized Privacy, Blackout, and Voice Security.
 from __future__ import annotations
 
 import concurrent.futures
+import contextvars
 import time
 from typing import Any
 
@@ -191,11 +192,17 @@ class ToolExecutor:
             logger.warning("[TOOL] name=%s status=VALIDATION_FAILED error=%s", request.tool_name, res.error)
             return res
 
-        # 5. Timed Execution
+        # 5. Timed Execution (propagate ContextVars into worker thread for ExecutionContext.bind_session)
         try:
+            timeout_sec = (
+                max(self.default_timeout_seconds, 25.0)
+                if request.tool_name.startswith("browser_") and self.default_timeout_seconds >= 5.0
+                else self.default_timeout_seconds
+            )
+            ctx_copy = contextvars.copy_context()
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                future = executor.submit(registered_tool.handler, **request.arguments)
-                raw_res = future.result(timeout=self.default_timeout_seconds)
+                future = executor.submit(ctx_copy.run, registered_tool.handler, **request.arguments)
+                raw_res = future.result(timeout=timeout_sec)
 
             elapsed = (time.perf_counter() - start_time) * 1000
 

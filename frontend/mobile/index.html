@@ -25,10 +25,122 @@
           </div>
         </div>
       </div>
-      <button id="btnToggleSettings" class="icon-btn" aria-label="Connection Settings" title="Connection Settings">
-        ⚙️
-      </button>
+      <div class="header-actions">
+        <button id="btnToggleSessions" class="icon-btn" aria-label="Conversations" title="Conversations & Archive">
+          🕒
+        </button>
+        <button id="btnToggleDevices" class="icon-btn" aria-label="Registered Devices" title="Registered Devices">
+          📱
+        </button>
+        <button id="btnToggleSettings" class="icon-btn" aria-label="Connection Settings" title="Connection Settings">
+          ⚙️
+        </button>
+      </div>
     </header>
+
+    <!-- Registered Devices Drawer -->
+    <div id="devicesDrawer" class="settings-drawer sessions-drawer hidden">
+      <div class="settings-content">
+        <div class="settings-header">
+          <h3>Devices</h3>
+          <div class="sessions-header-actions">
+            <button id="btnRefreshDevices" class="icon-btn-close" title="Refresh Devices">↻</button>
+            <button id="btnPairAnotherDevice" class="btn btn-primary btn-sm">+ Pair</button>
+            <button id="btnCloseDevices" class="icon-btn-close">✕</button>
+          </div>
+        </div>
+        <div id="devicesSummary" class="devices-summary">Registered devices sharing your Hey Luck brain</div>
+        <div id="devicesMessage" class="settings-message"></div>
+        <div id="devicesList" class="sessions-list"></div>
+      </div>
+    </div>
+
+    <!-- Pair Another Device Modal -->
+    <div id="pairDeviceModal" class="modal-overlay hidden">
+      <div class="modal-card">
+        <h4>Pair a New Device</h4>
+        <p class="modal-desc">Use this short-lived one-time code in Settings on your new device, or open the Wi-Fi pairing URL.</p>
+        <div class="pairing-code-box">
+          <div id="pairCodeDisplay" class="pairing-code-value">Generating…</div>
+          <div id="pairUrlDisplay" class="pairing-url-value"></div>
+        </div>
+        <div id="pairCodeStatus" class="modal-error"></div>
+        <div class="modal-actions">
+          <button id="btnCopyPairCode" class="btn btn-primary btn-sm">Copy Code</button>
+          <button id="btnRefreshPairCode" class="btn btn-secondary btn-sm">New Code</button>
+          <button id="btnClosePairModal" class="btn btn-secondary btn-sm">Close</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Rename Device Modal -->
+    <div id="renameDeviceModal" class="modal-overlay hidden">
+      <div class="modal-card">
+        <h4>Rename Device</h4>
+        <input type="text" id="renameDeviceInput" maxlength="64" placeholder="Enter device name">
+        <div id="renameDeviceError" class="modal-error"></div>
+        <div class="modal-actions">
+          <button id="btnCancelDeviceRename" class="btn btn-secondary btn-sm">Cancel</button>
+          <button id="btnConfirmDeviceRename" class="btn btn-primary btn-sm">Save</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Revoke / Remove Device Confirmation Modal -->
+    <div id="confirmDeviceModal" class="modal-overlay hidden">
+      <div class="modal-card">
+        <h4 id="confirmDeviceTitle" class="danger-title">Revoke Device?</h4>
+        <p id="confirmDevicePrompt" class="modal-desc"></p>
+        <div class="modal-actions">
+          <button id="btnCancelDeviceAction" class="btn btn-secondary btn-sm">Cancel</button>
+          <button id="btnConfirmDeviceAction" class="btn btn-danger btn-sm">Confirm</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Conversations Management Drawer -->
+    <div id="sessionsDrawer" class="settings-drawer sessions-drawer hidden">
+      <div class="settings-content">
+        <div class="settings-header">
+          <h3>Conversations</h3>
+          <div class="sessions-header-actions">
+            <button id="btnNewSession" class="btn btn-primary btn-sm">+ New</button>
+            <button id="btnCloseSessions" class="icon-btn-close">✕</button>
+          </div>
+        </div>
+        <div class="sessions-tabs">
+          <button id="tabActiveSessions" class="session-tab active">Active</button>
+          <button id="tabArchivedSessions" class="session-tab">Archived</button>
+        </div>
+        <div id="sessionsMessage" class="settings-message"></div>
+        <div id="sessionsList" class="sessions-list"></div>
+      </div>
+    </div>
+
+    <!-- Rename Session Modal -->
+    <div id="renameSessionModal" class="modal-overlay hidden">
+      <div class="modal-card">
+        <h4>Rename Conversation</h4>
+        <input type="text" id="renameSessionInput" maxlength="120" placeholder="Enter conversation title">
+        <div id="renameSessionError" class="modal-error"></div>
+        <div class="modal-actions">
+          <button id="btnCancelRename" class="btn btn-secondary btn-sm">Cancel</button>
+          <button id="btnConfirmRename" class="btn btn-primary btn-sm">Save</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Permanent Delete Confirmation Modal -->
+    <div id="deleteSessionModal" class="modal-overlay hidden">
+      <div class="modal-card">
+        <h4 class="danger-title">Delete Conversation Permanently?</h4>
+        <p id="deleteSessionPrompt" class="modal-desc">This will permanently remove the conversation and its messages. Long-term memories will NOT be deleted.</p>
+        <div class="modal-actions">
+          <button id="btnCancelDelete" class="btn btn-secondary btn-sm">Cancel</button>
+          <button id="btnConfirmDelete" class="btn btn-danger btn-sm">Delete Permanently</button>
+        </div>
+      </div>
+    </div>
 
     <!-- Connection Settings Drawer -->
     <div id="settingsDrawer" class="settings-drawer hidden">
@@ -41,6 +153,11 @@
           <label for="backendUrlInput">Backend Wi-Fi Address</label>
           <input type="text" id="backendUrlInput" placeholder="http://192.168.x.x:8000" spellcheck="false">
           <span class="hint-text">Phone and PC must be on the SAME Wi-Fi network.</span>
+        </div>
+        <div class="form-group">
+          <label for="authCredentialInput">Access Token / Pairing Code</label>
+          <input type="password" id="authCredentialInput" placeholder="Paste pairing code, PIN, or token" autocomplete="off" spellcheck="false">
+          <span class="hint-text">Automatically filled when scanning the backend QR code.</span>
         </div>
         <div class="settings-actions">
           <button id="btnConnect" class="btn btn-primary">Connect</button>
@@ -55,11 +172,38 @@
       ⚠️ <strong>BLACKOUT MODE ACTIVE:</strong> Camera, microphone, and cloud AI are blocked for total privacy.
     </div>
 
+    <!-- Archived Conversation Read-Only Banner -->
+    <div id="archivedViewBanner" class="archived-banner hidden">
+      <span>📦 Viewing archived conversation</span>
+      <button id="btnBannerUnarchive" class="btn-text">Unarchive</button>
+    </div>
+
     <!-- Error / Troubleshooting Banner -->
     <div id="errorBanner" class="error-banner hidden">
       <span id="errorMessage">Backend unreachable.</span>
       <button id="btnRetryConnection" class="btn-text">Retry</button>
     </div>
+
+    <!-- Persistent Browser Task Progress & Confirmation Banner -->
+    <section id="browserTaskBanner" class="browser-task-banner hidden" aria-label="Browser Task Status">
+      <div class="browser-task-header">
+        <div class="browser-task-title-wrap">
+          <span class="browser-task-badge" id="browserTaskStatusBadge">IDLE</span>
+          <span class="browser-task-title" id="browserTaskTitle">Browser Session</span>
+        </div>
+        <button id="btnCloseBrowserTask" class="icon-btn-close" title="Close Browser Session">✕</button>
+      </div>
+      <div id="browserTaskUrl" class="browser-task-url"></div>
+      <div id="browserTaskGoal" class="browser-task-meta"></div>
+      <div id="browserTaskSummary" class="browser-task-summary"></div>
+      <div id="browserConfirmBox" class="browser-confirm-box hidden">
+        <div id="browserConfirmText" class="browser-confirm-text"></div>
+        <div class="browser-confirm-actions">
+          <button id="btnApproveBrowserConfirm" class="btn btn-primary btn-sm">Approve & Execute</button>
+          <button id="btnCancelBrowserConfirm" class="btn btn-secondary btn-sm">Cancel</button>
+        </div>
+      </div>
+    </section>
 
     <!-- Main Conversation Scroll Area -->
     <main id="chatContainer" class="chat-container">
@@ -169,6 +313,6 @@
   <!-- Audio Player for Synthesized Speech -->
   <audio id="ttsAudioPlayer" style="display: none;"></audio>
 
-  <script src="/mobile/static/app.js?v=2.4"></script>
+  <script src="/mobile/static/app.js?v=2.8"></script>
 </body>
 </html>

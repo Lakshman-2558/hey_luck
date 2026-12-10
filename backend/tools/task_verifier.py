@@ -968,4 +968,102 @@ class TaskVerifier:
             },
         )
 
+    @staticmethod
+    def verify_browser_dom_change(
+        action: str,
+        *,
+        before_url: str,
+        after_url: str,
+        before_text: str = "",
+        after_text: str = "",
+        before_cart: dict[str, Any] | None = None,
+        after_cart: dict[str, Any] | None = None,
+        before_modals: list[str] | None = None,
+        after_modals: list[str] | None = None,
+        before_results_count: int = 0,
+        after_results_count: int = 0,
+        before_elements_count: int = 0,
+        after_elements_count: int = 0,
+    ) -> TaskVerificationResult:
+        """Verify that a mutating browser interaction produced an observable URL or DOM change."""
+        url_changed = (after_url or "") != (before_url or "")
+        text_changed = (after_text or "") != (before_text or "")
+        cart_changed = (after_cart or {}) != (before_cart or {})
+        modals_changed = list(after_modals or []) != list(before_modals or [])
+        results_changed = after_results_count != before_results_count
+        elements_changed = after_elements_count != before_elements_count
+        changed = any(
+            (url_changed, text_changed, cart_changed, modals_changed, results_changed, elements_changed)
+        )
+        return TaskVerificationResult(
+            action_attempted=action,
+            observation_attempted=True,
+            verified=changed,
+            verification_method="playwright_dom_diff_inspection",
+            evidence={
+                "before_url": before_url,
+                "after_url": after_url,
+                "url_changed": url_changed,
+                "text_changed": text_changed,
+                "cart_changed": cart_changed,
+                "modals_changed": modals_changed,
+                "results_changed": results_changed,
+                "elements_changed": elements_changed,
+            },
+        )
+
+    @staticmethod
+    def verify_browser_cart_addition(
+        *,
+        expected_item: str,
+        baseline_items: list[str],
+        current_cart: dict[str, Any] | None,
+        prior_cart: dict[str, Any] | None = None,
+        expected_min_delta: int = 1,
+        action: str = "add_to_cart",
+    ) -> TaskVerificationResult:
+        """Verify cart addition against baseline items so pre-existing items never spoof success."""
+        from backend.browser.session_manager import (
+            _compute_added_items,
+            _extract_cart_items,
+            _parse_item_qty,
+            items_match_request,
+        )
+
+        cur_items = _extract_cart_items(current_cart)
+        prior_items = _extract_cart_items(prior_cart) if prior_cart is not None else list(baseline_items)
+        added_vs_baseline = _compute_added_items(baseline_items, cur_items)
+        added_vs_prior = _compute_added_items(prior_items, cur_items)
+
+        matching_added = [
+            it for it in added_vs_baseline
+            if not expected_item.strip() or items_match_request(expected_item, it)
+        ]
+        qty_delta = sum(_parse_item_qty(it) for it in added_vs_prior)
+        matched_qty = sum(_parse_item_qty(it) for it in matching_added)
+
+        verified = bool(
+            cur_items
+            and matching_added
+            and matched_qty >= max(1, int(expected_min_delta))
+            and (qty_delta > 0 or bool(added_vs_prior))
+        )
+        return TaskVerificationResult(
+            action_attempted=action,
+            observation_attempted=True,
+            verified=verified,
+            verification_method="browser_cart_diff_inspection",
+            evidence={
+                "expected_item": expected_item,
+                "baseline_items": list(baseline_items),
+                "prior_items": prior_items,
+                "current_items": cur_items,
+                "newly_added_items": added_vs_baseline,
+                "matching_added_items": matching_added,
+                "qty_delta_since_action": qty_delta,
+                "total": (current_cart or {}).get("total", ""),
+            },
+        )
+
+
 

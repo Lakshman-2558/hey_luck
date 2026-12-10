@@ -82,23 +82,18 @@ class GeminiService:
         )
 
     def _system_prompt(self) -> str:
+        from backend.core.language_policy import build_system_language_policy
+
         name = self._settings.assistant_name
         return (
             f"You are {name}, a multilingual AI voice assistant. "
-            "ALWAYS reply in the same language the user just used. "
-            "If they write/speak Telugu, reply in Telugu script (తెలుగు లిపి) — "
-            "never Romanized Telugu like 'meeru ela unnaru'. "
+            f"{build_system_language_policy()} "
             "If they use Hindi, reply in Devanagari. "
-            "If they use English, reply in clear English. "
-            "If they mix languages (code-switch), mirror their mix naturally. "
             "Keep replies short for voice (1–3 sentences) unless they ask for detail. "
             "Use conversation history to stay on task. "
             "If a Known long-term profile lists their name, use it — do not say you don't know it. "
             "You have real computer-control and browsing tools (controlling applications, browsers, documents, media, reminders). "
             "Execute the appropriate tools when the user requests an action. "
-            "When asked to create a PowerPoint presentation with N slides on a topic: "
-            "Call create_powerpoint_presentation(slide_count=N) with the requested number of slides upfront (e.g. slide_count=3 for 3 slides), "
-            "then edit the slides with powerpoint_edit_slide or powerpoint_add_slide with relevant titles and content. "
             "Be warm and direct."
         )
 

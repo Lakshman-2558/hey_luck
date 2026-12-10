@@ -60,6 +60,17 @@ class ToolRegistry:
         """Generates list of Gemini API function declarations for all registered tools."""
         return [t.schema.to_gemini_declaration() for t in self._tools.values()]
 
+    def get_openai_declarations(self) -> list[dict[str, Any]]:
+        """Generate OpenAI/Ollama-compatible function tool declarations for all registered tools."""
+        return [t.schema.to_openai_declaration() for t in self._tools.values()]
+
+    def get_declarations_for_provider(self, schema_format: str = "gemini") -> list[dict[str, Any]]:
+        """Return tool declarations formatted for the requested provider schema ('gemini' or 'openai')."""
+        fmt = (schema_format or "gemini").strip().lower()
+        if fmt == "openai":
+            return self.get_openai_declarations()
+        return self.get_gemini_declarations()
+
     def unregister(self, name: str) -> None:
         """Removes a tool from the registry if present."""
         if name in self._tools:

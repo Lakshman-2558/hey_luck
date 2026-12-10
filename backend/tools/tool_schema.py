@@ -84,6 +84,92 @@ class ToolSchema(BaseModel):
             },
         }
 
+    def to_openai_declaration(self) -> dict[str, Any]:
+        """Convert internal schema to OpenAI/Ollama lowercase function-calling JSON schema."""
+        properties: dict[str, Any] = {}
+        required: list[str] = []
+
+        type_map = {
+            "string": "string",
+            "integer": "integer",
+            "number": "number",
+            "boolean": "boolean",
+            "array": "array",
+            "object": "object",
+        }
+
+        for param in self.parameters:
+            param_type = type_map.get(param.type.lower(), "string")
+            param_dict: dict[str, Any] = {
+                "type": param_type,
+                "description": param.description,
+            }
+            if param_type == "array":
+                item_t = type_map.get((getattr(param, "items_type", "string") or "string").lower(), "string")
+                param_dict["items"] = {"type": item_t}
+            if param.allowed_values:
+                param_dict["enum"] = [str(v) for v in param.allowed_values]
+            properties[param.name] = param_dict
+            if param.required:
+                required.append(param.name)
+
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": {
+                    "type": "object",
+                    "properties": properties,
+                    "required": required,
+                },
+            },
+        }
+
+
+def _lowercase_json_schema_types(node: Any) -> Any:
+    """Recursively convert Gemini uppercase JSON schema types (OBJECT/STRING) to standard JSON Schema lowercase."""
+    if isinstance(node, dict):
+        out: dict[str, Any] = {}
+        for k, v in node.items():
+            if k == "type" and isinstance(v, str):
+                out[k] = v.lower()
+            else:
+                out[k] = _lowercase_json_schema_types(v)
+        return out
+    if isinstance(node, list):
+        return [_lowercase_json_schema_types(item) for item in node]
+    return node
+
+
+def normalize_tools_for_openai(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Convert Gemini-style or OpenAI-style tool declarations into standard OpenAI/Ollama schema."""
+    if not tools:
+        return []
+
+    normalized: list[dict[str, Any]] = []
+    for item in tools:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "function" and isinstance(item.get("function"), dict):
+            fn = dict(item["function"])
+            if "parameters" in fn:
+                fn["parameters"] = _lowercase_json_schema_types(fn["parameters"])
+            normalized.append({"type": "function", "function": fn})
+        elif "name" in item:
+            params = _lowercase_json_schema_types(
+                item.get("parameters") or {"type": "object", "properties": {}, "required": []}
+            )
+            normalized.append({
+                "type": "function",
+                "function": {
+                    "name": item["name"],
+                    "description": item.get("description", ""),
+                    "parameters": params,
+                },
+            })
+    return normalized
+
 
 class ToolRequest(BaseModel):
     """Payload sent when requesting a tool invocation."""

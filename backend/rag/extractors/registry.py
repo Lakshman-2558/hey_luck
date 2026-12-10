@@ -9,6 +9,7 @@ from backend.rag.extractors.base import BaseDocumentExtractor
 from backend.rag.extractors.docx_extractor import DocxExtractor
 from backend.rag.extractors.pdf_extractor import PdfExtractor
 from backend.rag.extractors.text_extractor import TextExtractor
+from backend.rag.security import assert_not_sensitive_path, is_sensitive_path
 
 logger = get_logger(__name__)
 
@@ -35,17 +36,24 @@ class DocumentExtractorRegistry:
             self._extractors[norm_ext] = extractor
 
     def is_supported(self, file_path: Path | str) -> bool:
-        """Return True if an extractor is registered for this file's extension."""
+        """Return True if an extractor is registered for this non-sensitive file."""
+        blocked, _ = is_sensitive_path(file_path)
+        if blocked:
+            return False
         ext = Path(file_path).suffix.lower()
         return ext in self._extractors
 
     def get_extractor(self, file_path: Path | str) -> BaseDocumentExtractor | None:
-        """Lookup extractor for given file path."""
+        """Lookup extractor for given non-sensitive file path."""
+        blocked, _ = is_sensitive_path(file_path)
+        if blocked:
+            return None
         ext = Path(file_path).suffix.lower()
         return self._extractors.get(ext)
 
     def extract(self, file_path: Path | str) -> str:
         """Extract text from the specified file using the appropriate extractor."""
+        assert_not_sensitive_path(file_path)
         path = Path(file_path)
         extractor = self.get_extractor(path)
         if not extractor:

@@ -37,7 +37,14 @@ from backend.agent.planner import Planner
 from backend.core.config import get_settings
 from backend.main import app
 from backend.memory.managers.chat_orchestrator import ChatOrchestrator
-from backend.security import PrivacyMode, get_security_manager, reset_security_manager
+from backend.security import (
+    PrivacyMode,
+    get_security_manager,
+    get_token_manager,
+    reset_rate_limiter,
+    reset_security_manager,
+    reset_token_manager,
+)
 from backend.tools.execution_context import ExecutionContext
 from backend.tools.task_verifier import TaskVerifier
 from backend.tools.tool_executor import ToolExecutor
@@ -60,9 +67,18 @@ def _create_sample_jpeg_base64(width: int = 64, height: int = 64, color: str = "
 def reset_globals():
     ExecutionContext.reset_instance()
     reset_security_manager()
+    reset_token_manager()
+    reset_rate_limiter()
     yield
     ExecutionContext.reset_instance()
     reset_security_manager()
+    reset_token_manager()
+    reset_rate_limiter()
+
+
+def _auth_client() -> TestClient:
+    token, _ = get_token_manager().issue_token(subject="test-vision", scope="mobile")
+    return TestClient(app, headers={"Authorization": f"Bearer {token}"})
 
 
 class TestMobileVisionToAgentPipeline:
@@ -73,7 +89,7 @@ class TestMobileVisionToAgentPipeline:
 
     def test_1_real_mobile_image_reaches_camera_analyzer(self):
         """Test 1: Mobile camera POST invokes VisionAnalyzer.analyze_camera_frame."""
-        client = TestClient(app)
+        client = _auth_client()
         b64_frame = _create_sample_jpeg_base64()
 
         with patch("backend.vision.analyzer.VisionAnalyzer.analyze_camera_frame") as mock_analyze:
@@ -114,7 +130,7 @@ class TestMobileVisionToAgentPipeline:
 
     def test_3_camera_specific_analyzer_used_not_desktop_ui(self):
         """Test 3: Camera-specific analyzer path is used, not the desktop UI JSON analyzer."""
-        client = TestClient(app)
+        client = _auth_client()
         b64_frame = _create_sample_jpeg_base64()
 
         with patch("backend.vision.analyzer.VisionAnalyzer.analyze") as mock_desktop_analyze, \
@@ -399,7 +415,7 @@ class TestMobileVoiceUXAndSecurity:
 
     def test_15_mobile_stt_processing_flow(self):
         """Test 15: /api/v1/mobile/voice/transcribe transcribes audio and returns verbatim text."""
-        client = TestClient(app)
+        client = _auth_client()
 
         dummy_audio = b"RIFF" + b"\x00" * 96
         b64_audio = base64.b64encode(dummy_audio).decode("ascii")
@@ -423,7 +439,7 @@ class TestMobileVoiceUXAndSecurity:
 
     def test_16_mobile_tts_audio_synthesis(self):
         """Test 16: /api/v1/mobile/tts produces audio output without saving raw files."""
-        client = TestClient(app)
+        client = _auth_client()
 
         mock_chunk = {"type": "audio", "data": b"ID3\x03\x00\x00\x00synthetic_mp3_audio_frame"}
 
@@ -471,7 +487,7 @@ class TestMobileVoiceUXAndSecurity:
 
     def test_18_camera_and_microphone_independent(self):
         """Test 18: Camera frame capture operates independently from microphone and voice state."""
-        client = TestClient(app)
+        client = _auth_client()
         b64_frame = _create_sample_jpeg_base64()
 
         with patch("backend.vision.analyzer.VisionAnalyzer.analyze_camera_frame") as mock_analyze:
@@ -490,7 +506,7 @@ class TestMobileVoiceUXAndSecurity:
 
     def test_19_blackout_mode_blocks_camera_vision_stt_tts(self):
         """Test 19: BLACKOUT mode blocks camera capture, vision, STT transcription, and TTS synthesis."""
-        client = TestClient(app)
+        client = _auth_client()
         sec_mgr = get_security_manager()
         sec_mgr.set_privacy_mode(PrivacyMode.BLACKOUT)
 

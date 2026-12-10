@@ -12,16 +12,32 @@ from fastapi.testclient import TestClient
 from backend.main import app
 from backend.platform.manager import get_platform_manager, reset_platform_manager
 from backend.platform.types import MobilePermission, PlatformType
-from backend.security import PrivacyMode, get_security_manager, reset_security_manager
+from backend.security import (
+    PrivacyMode,
+    get_security_manager,
+    get_token_manager,
+    reset_rate_limiter,
+    reset_security_manager,
+    reset_token_manager,
+)
 
 
 @pytest.fixture(autouse=True)
 def clean_environment():
     reset_platform_manager()
     reset_security_manager()
+    reset_token_manager()
+    reset_rate_limiter()
     yield
     reset_platform_manager()
     reset_security_manager()
+    reset_token_manager()
+    reset_rate_limiter()
+
+
+def _auth_client() -> TestClient:
+    token, _ = get_token_manager().issue_token(subject="test-ws", scope="mobile")
+    return TestClient(app, headers={"Authorization": f"Bearer {token}"})
 
 
 class TestStreamWebSocket:
@@ -29,7 +45,7 @@ class TestStreamWebSocket:
         pm = get_platform_manager()
         pm.set_platform_type(PlatformType.MOBILE)
 
-        client = TestClient(app)
+        client = _auth_client()
         with client.websocket_connect("/api/v1/stream") as ws:
             data = ws.receive_json()
             assert data["type"] == "privacy_mode"
@@ -37,7 +53,7 @@ class TestStreamWebSocket:
             assert data["platform"] == "mobile"
 
     def test_websocket_client_ping_pong(self):
-        client = TestClient(app)
+        client = _auth_client()
         with client.websocket_connect("/api/v1/stream") as ws:
             _ = ws.receive_json()  # initial sync
 
@@ -54,7 +70,7 @@ class TestStreamWebSocket:
         audio_chunks = []
         bridge.start_recording(lambda c: audio_chunks.append(c))
 
-        client = TestClient(app)
+        client = _auth_client()
         with client.websocket_connect("/api/v1/stream") as ws:
             _ = ws.receive_json()  # initial sync
 
@@ -72,7 +88,7 @@ class TestStreamWebSocket:
         bridge = pm.get_camera_platform()
         bridge.start()
 
-        client = TestClient(app)
+        client = _auth_client()
         with client.websocket_connect("/api/v1/stream") as ws:
             _ = ws.receive_json()
 
@@ -91,7 +107,7 @@ class TestStreamWebSocket:
         pm.set_platform_type(PlatformType.MOBILE)
         mobile = pm.get_mobile_capabilities()
 
-        client = TestClient(app)
+        client = _auth_client()
         with client.websocket_connect("/api/v1/stream") as ws:
             _ = ws.receive_json()
 
@@ -114,7 +130,7 @@ class TestStreamWebSocket:
 
         assert mobile.check_permission(MobilePermission.LOCATION) is False
 
-        client = TestClient(app)
+        client = _auth_client()
         with client.websocket_connect("/api/v1/stream") as ws:
             _ = ws.receive_json()
 
@@ -127,7 +143,7 @@ class TestStreamWebSocket:
         assert mobile.check_permission(MobilePermission.LOCATION) is True
 
     def test_websocket_malformed_and_unknown_message(self):
-        client = TestClient(app)
+        client = _auth_client()
         with client.websocket_connect("/api/v1/stream") as ws:
             _ = ws.receive_json()
 
@@ -158,7 +174,7 @@ class TestStreamWebSocket:
 
     def test_websocket_privacy_mode_propagation(self):
         sec = get_security_manager()
-        client = TestClient(app)
+        client = _auth_client()
 
         with client.websocket_connect("/api/v1/stream") as ws:
             initial = ws.receive_json()

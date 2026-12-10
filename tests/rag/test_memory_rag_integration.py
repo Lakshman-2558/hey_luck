@@ -48,8 +48,10 @@ class TestMemoryRAGIntegration(unittest.TestCase):
         )
 
         # 2. RAG persistence & service
+        from backend.tools.tool_validator import ToolValidator
         self.rag_repo = RAGRepository(self.db_path)
-        self.rag_service = RAGService(repository=self.rag_repo, auto_sync=False)
+        self.rag_validator = ToolValidator(workspace_dir=self.temp_path)
+        self.rag_service = RAGService(repository=self.rag_repo, validator=self.rag_validator, auto_sync=False)
 
         # Ingest document
         doc_file = self.temp_path / "agent_specs.md"

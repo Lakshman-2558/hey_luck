@@ -18,6 +18,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from backend.core.language_policy import format_policy_message
 from backend.core.logging import get_logger
 from backend.tools.tool_executor import ToolExecutor
 from backend.tools.tool_schema import ToolRequest, ToolResult
@@ -40,16 +41,18 @@ class FastPathResult:
 class FastPathRouter:
     """Deterministic, unambiguous rule router for instant voice command execution."""
 
-    # Time patterns (English & Telugu)
+    # Time patterns (English, Telugu script, & Roman Telugu)
     TIME_PATTERNS = [
         r"^(what\s+is\s+the\s+time|what\s+time\s+is\s+it|tell\s+me\s+the\s+time|current\s+time|time\s+now|what's\s+the\s+time)$",
         r"^(సమయం\s*ఎంత|ఇప్పుడు\s*సమయం\s*ఎంత|టైం\s*ఎంత|టైమ్\s*ఎంత)$",
+        r"^(samayam\s*entha|ippudu\s*samayam\s*entha|ippudu\s*time\s*entha|time\s*entha)$",
     ]
 
-    # Date patterns (English & Telugu)
+    # Date patterns (English, Telugu script, & Roman Telugu)
     DATE_PATTERNS = [
         r"^(what\s+is\s+today's\s+date|what\s+date\s+is\s+it|today's\s+date|what\s+is\s+the\s+date|what's\s+the\s+date|what\s+day\s+is\s+it|today\s+date)$",
         r"^(ఈరోజు\s*తేదీ\s*ఎంత|ఈరోజు\s*తేదీ|తేదీ\s*ఎంత|ఈ\s*రోజు\s*తేదీ)$",
+        r"^(eroju\s*date\s*entha|eroju\s*tedi\s*entha|eroju\s*date|ee\s*roju\s*date)$",
     ]
 
     # Media controls
@@ -101,11 +104,23 @@ class FastPathRouter:
             tool_executor = ToolExecutor(registry=reg)
         self._executor = tool_executor
 
-    def _exec(self, name: str, args: dict[str, Any]) -> ToolResult:
+    def _exec(
+        self,
+        name: str,
+        args: dict[str, Any],
+        *,
+        auth_context: Any | None = None,
+    ) -> ToolResult:
         req = ToolRequest(tool_name=name, arguments=args)
-        return self._executor.execute(req)
+        return self._executor.execute(req, auth_context=auth_context)
 
-    def evaluate(self, utterance: str, language: str | None = None) -> FastPathResult:
+    def evaluate(
+        self,
+        utterance: str,
+        language: str | None = None,
+        *,
+        auth_context: Any | None = None,
+    ) -> FastPathResult:
         """Evaluates whether the utterance can be executed via deterministic fast path."""
         t_start = time.perf_counter()
         cleaned = (utterance or "").strip().lower()
@@ -120,12 +135,14 @@ class FastPathRouter:
         for pat in self.TIME_PATTERNS:
             if re.match(pat, cleaned):
                 logger.info("[FAST-PATH] Matched time command: '%s'", cleaned)
-                tool_res = self._exec("get_time", {})
+                tool_res = self._exec("get_time", {}, auth_context=auth_context)
                 time_val = str(tool_res.result) if tool_res.result else "unknown"
-                if language and language.startswith("te"):
-                    reply = f"ఇప్పుడు {time_val}."
-                else:
-                    reply = f"{time_val}."
+                reply = format_policy_message(
+                    "time_reply",
+                    user_message=utterance,
+                    detected_language=language,
+                    value=time_val,
+                )
                 res = FastPathResult(
                     matched=True,
                     tool_name="get_time",
@@ -139,12 +156,14 @@ class FastPathRouter:
             for pat in self.DATE_PATTERNS:
                 if re.match(pat, cleaned):
                     logger.info("[FAST-PATH] Matched date command: '%s'", cleaned)
-                    tool_res = self._exec("get_date", {})
+                    tool_res = self._exec("get_date", {}, auth_context=auth_context)
                     date_val = str(tool_res.result) if tool_res.result else "unknown"
-                    if language and language.startswith("te"):
-                        reply = f"{date_val}."
-                    else:
-                        reply = f"{date_val}."
+                    reply = format_policy_message(
+                        "date_reply",
+                        user_message=utterance,
+                        detected_language=language,
+                        value=date_val,
+                    )
                     res = FastPathResult(
                         matched=True,
                         tool_name="get_date",
@@ -159,21 +178,15 @@ class FastPathRouter:
                 for pat in patterns:
                     if re.match(pat, cleaned):
                         logger.info("[FAST-PATH] Matched media command: action='%s' utterance='%s'", action, cleaned)
-                        tool_res = self._exec("play_media", {"action": action})
-                        action_labels = {
-                            "pause": "Paused playback.",
-                            "resume": "Resumed playback.",
-                            "stop": "Stopped playback.",
-                            "next": "Playing next track.",
-                            "previous": "Playing previous track.",
-                            "volume_up": "Volume increased.",
-                            "volume_down": "Volume decreased.",
-                            "mute": "Audio muted.",
-                        }
+                        tool_res = self._exec("play_media", {"action": action}, auth_context=auth_context)
                         res = FastPathResult(
                             matched=True,
                             tool_name="play_media",
-                            spoken_reply=action_labels.get(action, "Done."),
+                            spoken_reply=format_policy_message(
+                                f"media_{action}",
+                                user_message=utterance,
+                                detected_language=language,
+                            ) or "Done.",
                             tool_result=tool_res,
                         )
                         break
@@ -187,14 +200,20 @@ class FastPathRouter:
                     if re.match(pat, cleaned):
                         logger.info("[FAST-PATH] Matched window control: action='%s'", action)
                         if action == "show_desktop":
-                            tool_res = self._exec("press_hotkey", {"keys": ["win", "d"]})
-                            reply = "Showing desktop."
+                            tool_res = self._exec("press_hotkey", {"keys": ["win", "d"]}, auth_context=auth_context)
+                            reply = format_policy_message(
+                                "win_show_desktop", user_message=utterance, detected_language=language
+                            )
                         elif action == "minimize":
-                            tool_res = self._exec("press_hotkey", {"keys": ["win", "down"]})
-                            reply = "Minimized window."
+                            tool_res = self._exec("press_hotkey", {"keys": ["win", "down"]}, auth_context=auth_context)
+                            reply = format_policy_message(
+                                "win_minimize", user_message=utterance, detected_language=language
+                            )
                         else:  # maximize
-                            tool_res = self._exec("press_hotkey", {"keys": ["win", "up"]})
-                            reply = "Maximized window."
+                            tool_res = self._exec("press_hotkey", {"keys": ["win", "up"]}, auth_context=auth_context)
+                            reply = format_policy_message(
+                                "win_maximize", user_message=utterance, detected_language=language
+                            )
 
                         res = FastPathResult(
                             matched=True,

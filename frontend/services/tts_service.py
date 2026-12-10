@@ -11,7 +11,7 @@ from pathlib import Path
 
 from backend.core.config import get_settings
 from backend.core.logging import get_logger
-from frontend.services.language import EDGE_VOICE_BY_LANG, detect_lang_from_text, edge_voice_for_text
+from frontend.services.language import EDGE_VOICE_BY_LANG, detect_lang_from_text, prepare_text_for_tts
 
 logger = get_logger(__name__)
 
@@ -48,15 +48,8 @@ class TTSService:
             return False
 
     def stop(self) -> None:
-        """Immediately halt active audio playback."""
+        """Signal active TTS playback to stop safely without cross-thread mixer unloading."""
         self._stop_event.set()
-        try:
-            import pygame
-            if pygame.mixer.get_init():
-                pygame.mixer.music.stop()
-                pygame.mixer.music.unload()
-        except Exception as exc:
-            logger.debug("Failed to stop pygame mixer: %s", exc)
 
     def speak(self, text: str, *, language: str | None = None) -> None:
         cleaned = (text or "").strip()
@@ -66,14 +59,34 @@ class TTSService:
             self._stop_event.clear()
             if self._engine_name == "pyttsx3":
                 self._speak_pyttsx3(cleaned)
+            elif self._engine_name == "gemini":
+                try:
+                    self._speak_gemini(cleaned)
+                except Exception as exc:
+                    if self._stop_event.is_set():
+                        return
+                    logger.warning("Gemini TTS failed (%s); falling back to edge-tts.", exc)
+                    try:
+                        self._speak_edge(cleaned, language=language)
+                    except Exception as edge_exc:
+                        if self._stop_event.is_set():
+                            return
+                        logger.warning("Edge TTS fallback failed (%s); falling back to offline pyttsx3.", edge_exc)
+                        self._speak_pyttsx3(cleaned)
             elif self._engine_name == "elevenlabs":
                 try:
                     self._speak_elevenlabs(cleaned)
                 except Exception as exc:
                     if self._stop_event.is_set():
                         return
-                    logger.warning("ElevenLabs TTS failed (%s); falling back to offline pyttsx3.", exc)
-                    self._speak_pyttsx3(cleaned)
+                    logger.warning("ElevenLabs TTS failed (%s); falling back to edge-tts.", exc)
+                    try:
+                        self._speak_edge(cleaned, language=language)
+                    except Exception as edge_exc:
+                        if self._stop_event.is_set():
+                            return
+                        logger.warning("Edge TTS fallback failed (%s); falling back to offline pyttsx3.", edge_exc)
+                        self._speak_pyttsx3(cleaned)
             else:
                 try:
                     self._speak_edge(cleaned, language=language)
@@ -82,6 +95,67 @@ class TTSService:
                         return
                     logger.warning("Edge TTS failed (%s); falling back to offline pyttsx3.", exc)
                     self._speak_pyttsx3(cleaned)
+
+    def _play_audio_file(self, tmp_path: Path, text: str) -> None:
+        """Play a temporary MP3/WAV file via pygame with barge-in stop and accurate watchdog."""
+        import pygame
+
+        audio_duration = 0.0
+        if tmp_path.suffix.lower() == ".wav":
+            try:
+                import wave
+                with wave.open(str(tmp_path), "rb") as wf:
+                    rate = wf.getframerate() or 24000
+                    audio_duration = wf.getnframes() / float(rate)
+            except Exception:
+                audio_duration = 0.0
+
+        try:
+            if self._stop_event.is_set():
+                logger.info("[TTS] cancel before playback started")
+                return
+            if not pygame.mixer.get_init():
+                pygame.mixer.init()
+            pygame.mixer.music.load(str(tmp_path))
+            pygame.mixer.music.set_volume(self._volume)
+            pygame.mixer.music.play()
+
+            start_play = time.perf_counter()
+            max_play_time = max(15.0, audio_duration + 8.0, len(text) * 0.35 + 10.0)
+            while pygame.mixer.music.get_busy():
+                if self._stop_event.wait(timeout=0.04):
+                    pygame.mixer.music.stop()
+                    logger.info("[TTS] cancel (stopped mid-playback)")
+                    break
+                if time.perf_counter() - start_play > max_play_time:
+                    logger.warning("[TTS] Playback exceeded watchdog limit (%.1fs). Forcing stop.", max_play_time)
+                    pygame.mixer.music.stop()
+                    break
+        finally:
+            try:
+                if pygame.mixer.get_init():
+                    pygame.mixer.music.stop()
+                    pygame.mixer.music.unload()
+            except Exception:
+                pass
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _speak_gemini(self, text: str) -> None:
+        from backend.voice.gemini_tts import GeminiTTSService
+
+        audio_bytes, media_type = GeminiTTSService().synthesize_bytes(text)
+        ext = ".mp3" if "mpeg" in media_type or "mp3" in media_type else ".wav"
+        tmp_path = Path(tempfile.gettempdir()) / f"hey_luck_tts_gemini_{uuid.uuid4().hex}{ext}"
+        try:
+            with open(tmp_path, "wb") as f:
+                f.write(audio_bytes)
+            self._play_audio_file(tmp_path, text)
+        except Exception as exc:
+            tmp_path.unlink(missing_ok=True)
+            raise TTSServiceError(f"Failed to speak with Gemini TTS: {exc}") from exc
 
     def speak_stream(
         self,
@@ -136,52 +210,25 @@ class TTSService:
                 "edge-tts/pygame missing. Run: pip install edge-tts pygame"
             ) from exc
 
-        voice = edge_voice_for_text(text, fallback_voice=self._default_voice, language=language)
-        lang = detect_lang_from_text(text)
+        spoken_text, voice = prepare_text_for_tts(
+            text,
+            fallback_voice=self._default_voice,
+            language=language,
+        )
+        lang = detect_lang_from_text(spoken_text)
         tmp_path = Path(tempfile.gettempdir()) / f"hey_luck_tts_{uuid.uuid4().hex}.mp3"
-        logger.info("TTS edge lang=%s voice=%s chars=%s", lang, voice, len(text))
+        logger.info("TTS edge lang=%s voice=%s chars=%s", lang, voice, len(spoken_text))
 
         async def _synthesize() -> None:
-            communicate = edge_tts.Communicate(text, voice)
+            communicate = edge_tts.Communicate(spoken_text, voice)
             await asyncio.wait_for(communicate.save(str(tmp_path)), timeout=10.0)
 
         try:
             asyncio.run(_synthesize())
-            if self._stop_event.is_set():
-                logger.info("[TTS] cancel before playback started")
-                return
-
-            if not pygame.mixer.get_init():
-                pygame.mixer.init()
-            pygame.mixer.music.load(str(tmp_path))
-            pygame.mixer.music.set_volume(self._volume)
-            pygame.mixer.music.play()
-
-            start_play = time.perf_counter()
-            max_play_time = max(5.0, len(text) * 0.18 + 4.0)
-            while pygame.mixer.music.get_busy():
-                if self._stop_event.is_set():
-                    pygame.mixer.music.stop()
-                    logger.info("[TTS] cancel (stopped mid-playback)")
-                    break
-                if time.perf_counter() - start_play > max_play_time:
-                    logger.warning("[TTS] Playback exceeded watchdog limit (%.1fs). Forcing stop.", max_play_time)
-                    pygame.mixer.music.stop()
-                    break
-                time.sleep(0.04)
+            self._play_audio_file(tmp_path, text)
         except Exception as exc:  # noqa: BLE001
+            tmp_path.unlink(missing_ok=True)
             raise TTSServiceError(f"Failed to speak with edge-tts: {exc}") from exc
-        finally:
-            try:
-                if pygame.mixer.get_init():
-                    pygame.mixer.music.stop()
-                    pygame.mixer.music.unload()
-            except Exception:
-                pass
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
 
     def _speak_pyttsx3(self, text: str) -> None:
         import pyttsx3
@@ -292,39 +339,12 @@ class TTSService:
                 with open(tmp_path, "wb") as f:
                     f.write(response.content)
 
-            if not pygame.mixer.get_init():
-                pygame.mixer.init()
-            pygame.mixer.music.load(str(tmp_path))
-            pygame.mixer.music.set_volume(self._volume)
-            pygame.mixer.music.play()
-
-            start_play = time.perf_counter()
-            max_play_time = max(5.0, len(text) * 0.18 + 4.0)
-            while pygame.mixer.music.get_busy():
-                if self._stop_event.is_set():
-                    pygame.mixer.music.stop()
-                    logger.info("[TTS] cancel (stopped mid-playback)")
-                    break
-                if time.perf_counter() - start_play > max_play_time:
-                    logger.warning("[TTS] Playback exceeded watchdog limit (%.1fs). Forcing stop.", max_play_time)
-                    pygame.mixer.music.stop()
-                    break
-                time.sleep(0.04)
+            self._play_audio_file(tmp_path, text)
         except Exception as exc:
+            tmp_path.unlink(missing_ok=True)
             if isinstance(exc, TTSServiceError):
                 raise
             raise TTSServiceError(f"Failed to speak with ElevenLabs: {exc}") from exc
-        finally:
-            try:
-                if pygame.mixer.get_init():
-                    pygame.mixer.music.stop()
-                    pygame.mixer.music.unload()
-            except Exception:
-                pass
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
 def _find_pyttsx3_voice(engine: object, lang_code: str) -> str | None:

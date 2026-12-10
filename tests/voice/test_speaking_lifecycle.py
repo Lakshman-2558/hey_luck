@@ -124,6 +124,59 @@ class TestSpeakingLifecycle(unittest.TestCase):
         self.assertEqual(edge_voice_for_text("నమస్కారం, ఎలా ఉన్నారు?"), "te-IN-ShrutiNeural")
         self.assertEqual(edge_voice_for_text("Hello", language="te-IN"), "te-IN-ShrutiNeural")
 
+    def test_speaker_leakage_does_not_interrupt_speaking_and_real_barge_in_keeps_listening(self) -> None:
+        """Moderate speaker leakage must not clip speaking; genuine barge-in stops TTS and keeps mic listening."""
+        import struct
+        from backend.voice.desktop_voice_session import DesktopVoiceController
+
+        vad = VoiceActivityDetector(base_threshold=38.0, leakage_multiplier=3.5, min_speech_frames=3)
+        speaker_leak = struct.pack("<160h", *[1400] * 160)
+        loud_user = struct.pack("<160h", *[6000] * 160)
+
+        mock_tts = MagicMock(spec=TTSService)
+        mock_tts.is_playing = True
+        mock_audio_input = MagicMock(spec=AudioInput)
+        mock_audio_input.is_listening = True
+
+        engine = RealTimeVoiceEngine(audio_input=mock_audio_input, vad=vad, tts_service=mock_tts)
+        engine.start_full_duplex()
+        engine.set_state(VoiceState.SPEAKING, "Speaking response")
+
+        # 12 frames (~360ms) of moderate speaker leakage should NOT interrupt TTS
+        for _ in range(12):
+            engine._on_audio_frame_captured(speaker_leak)
+        self.assertEqual(engine.state, VoiceState.SPEAKING)
+        mock_tts.stop.assert_not_called()
+
+        # Sustained loud user speech (>1800 RMS for 8+ frames) triggers real interruption
+        for _ in range(10):
+            engine._on_audio_frame_captured(loud_user)
+        self.assertEqual(engine.state, VoiceState.INTERRUPTED)
+        mock_tts.stop.assert_called_once()
+        # Microphone remains active after interruption
+        self.assertTrue(engine.is_microphone_active)
+
+        # DesktopVoiceController.interrupt() stops TTS and restores LISTENING cleanly when active
+        ctrl = DesktopVoiceController(lease_ttl_seconds=45.0)
+        ctrl._active = True
+        ctrl._paused = False
+        ctrl._voice_engine = engine
+        ctrl._tts = mock_tts
+        status = ctrl.interrupt()
+        self.assertEqual(status["state"], VoiceState.LISTENING.value)
+        self.assertEqual(mock_tts.stop.call_count, 3)
+
+    def test_tts_stop_is_thread_safe_without_cross_thread_unload(self) -> None:
+        """TTSService.stop() must signal _stop_event without calling pygame.mixer.music.unload() cross-thread."""
+        import sys
+        tts = TTSService()
+        mock_music = MagicMock()
+        mock_mixer = MagicMock(get_init=MagicMock(return_value=True), music=mock_music)
+        with patch.dict(sys.modules, {"pygame": MagicMock(mixer=mock_mixer)}):
+            tts.stop()
+        self.assertTrue(tts._stop_event.is_set())
+        mock_music.unload.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

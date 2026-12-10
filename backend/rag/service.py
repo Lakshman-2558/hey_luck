@@ -13,6 +13,7 @@ from backend.rag.chunker import TextChunker
 from backend.rag.context import RAGContextBuilder
 from backend.rag.extractors.registry import DocumentExtractorRegistry
 from backend.rag.models import DocumentChunk, DocumentMetadata, RAGSearchResult
+from backend.rag.security import scan_content_for_secrets, validate_safe_rag_path
 from backend.rag.storage import RAGRepository
 from backend.rag.vector_index import RAGVectorIndex
 from backend.tools.tool_validator import ToolValidator
@@ -80,22 +81,19 @@ class RAGService:
         file_path: Path | str,
         *,
         extra_metadata: dict[str, Any] | None = None,
-        enforce_workspace: bool = False,
+        enforce_workspace: bool = True,
     ) -> tuple[DocumentMetadata, bool]:
         """Ingests, chunks, and indexes a file.
 
         Returns:
             tuple[DocumentMetadata, bool]: (metadata, was_created_or_updated)
         """
-        # 1. Path & sandbox validation
-        path_str = str(file_path)
-        if enforce_workspace:
-            valid, resolved_path, err = self._validator.validate_path_in_workspace(path_str)
-            if not valid or resolved_path is None:
-                raise PermissionError(f"Security error: {err}")
-            path = resolved_path
-        else:
-            path = Path(path_str).resolve()
+        # 1. Path, symlink, sensitive-file & workspace sandbox validation
+        path = validate_safe_rag_path(
+            file_path,
+            validator=self._validator,
+            enforce_workspace=enforce_workspace,
+        )
 
         if not path.exists():
             raise FileNotFoundError(f"File does not exist: {path}")
@@ -134,10 +132,14 @@ class RAGService:
         else:
             doc_id = f"doc_{uuid.uuid4().hex[:12]}"
 
-        # 5. Extract text
+        # 5. Extract text and scan for embedded secrets/credentials
         extracted_text = self._extractors.extract(path)
         if not extracted_text:
             logger.warning("No text extracted from %s.", filename)
+        else:
+            has_secret, secret_reason = scan_content_for_secrets(extracted_text, source_name=filename)
+            if has_secret:
+                raise PermissionError(f"Security error: {secret_reason}")
 
         # 6. Chunk text
         chunks = self._chunker.chunk_text(

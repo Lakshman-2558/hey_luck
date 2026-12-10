@@ -128,7 +128,7 @@ class Planner:
         """Backwards compatibility property."""
         return self._provider
 
-    def create_plan(self, goal: Goal) -> Plan:
+    def create_plan(self, goal: Goal, *, context_brief: str | None = None) -> Plan:
         """Decomposes a Goal into a structured Plan."""
         goal.mark_planning()
 
@@ -142,8 +142,9 @@ class Planner:
             params_str = ", ".join(f"{p.name}: {p.type}" for p in s.parameters)
             tool_descriptions.append(f"- {s.name}({params_str}): {s.description}")
 
+        live_context_block = f"\n\nLIVE EXECUTION CONTEXT:\n{context_brief}\n" if context_brief else "\n"
         prompt = (
-            f"Goal: '{goal.description}'\n\n"
+            f"Goal: '{goal.description}'{live_context_block}\n"
             "Decompose this goal into a structured multi-step plan using ONLY the registered tools:\n"
             + "\n".join(tool_descriptions)
             + "\n\nACTION CATEGORY RULES:\n"
@@ -161,7 +162,7 @@ class Planner:
             "3. 'Create a blank PowerPoint with N slides' -> create_powerpoint_presentation(slide_count=N).\n"
             "4. 'Create a PowerPoint with N slides about [topic]' -> create presentation + add/edit slides with requested content.\n"
             "5. 'Open YouTube and play [video]' -> search_youtube_and_play(query='[video]').\n"
-            "6. 'Search Amazon for [product]' -> ALWAYS use search_amazon, NEVER search_web.\n"
+            "6. Quick one-shot Amazon price lookup -> search_amazon; for interactive multi-step product/cart/food shopping -> ALWAYS use persistent browser_* tools.\n"
             "7. 'Get directions to [destination]' -> open_google_maps_directions(destination='[destination]', origin='Current Location').\n"
             "8. 'Close [app]' -> close_application(application='[app]').\n"
             "9. Never invent filenames, text, or slide content. Use the user's exact parameters.\n"
@@ -175,7 +176,11 @@ class Planner:
             "    - 'Notify me when it reaches [Station]' -> train_start_tracking(train_number='[number]', stations_to_notify=['[Station]']).\n"
             "    - 'Stop tracking train [number]' -> train_stop_tracking(train_number='[number]').\n"
             "    - 'Show my tracked trains' / 'List tracked trains' -> train_list_tracking(active_only=True).\n"
-            "    - 'Search train [number]' / 'Schedule of train [number]' -> train_search(train_number='[number]').\n\n"
+            "    - 'Search train [number]' / 'Schedule of train [number]' -> train_search(train_number='[number]').\n"
+            "12. PERSISTENT BROWSER CONTINUITY & INTERACTION:\n"
+            "    - For multi-step web tasks (searching, clicking search results, navigating menus, filling forms, adding items to cart, checkout), ALWAYS use persistent browser_* tools (browser_open, browser_inspect, browser_select_result, browser_click, browser_type, browser_select_option, browser_scroll, browser_confirm_submit) instead of fire-and-forget search_web.\n"
+            "    - When a browser session is already open and the user refers to a previous result ('select the second one', 'choose chicken fried rice', 'add to cart'), interact with the EXISTING browser page via browser_select_result / browser_click / browser_inspect; NEVER launch a new search tab.\n"
+            "    - For final checkout, payment, order placement, booking, or form submission, stop at the summary step and require explicit confirmation via browser_confirm_submit.\n\n"
             "Rule: Every step must use an existing tool_name from the list above. "
             "Pass arguments_json as a JSON string of parameters (e.g. '{\"text\": \"Hello World\"}'). "
             "Dependencies must reference valid preceding step IDs (e.g., 'step_1')."

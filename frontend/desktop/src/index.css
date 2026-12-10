@@ -1,0 +1,86 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 228 58% 5%;
+    --foreground: 213 31% 94%;
+    --card: 226 48% 8%;
+    --card-foreground: 213 31% 94%;
+    --popover: 226 48% 9%;
+    --popover-foreground: 213 31% 94%;
+    --primary: 217 91% 60%;
+    --primary-foreground: 222 47% 7%;
+    --secondary: 225 32% 14%;
+    --secondary-foreground: 213 31% 90%;
+    --muted: 225 30% 13%;
+    --muted-foreground: 215 20% 60%;
+    --accent: 256 80% 66%;
+    --accent-foreground: 210 40% 98%;
+    --destructive: 0 72% 51%;
+    --destructive-foreground: 210 40% 98%;
+    --border: 224 32% 18%;
+    --input: 224 32% 16%;
+    --ring: 217 91% 60%;
+    --radius: 0.875rem;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: #050814;
+    color: #eef2ff;
+    font-family: "Inter", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+}
+
+.glass-panel {
+  background: linear-gradient(
+    165deg,
+    rgba(13, 19, 41, 0.82) 0%,
+    rgba(8, 12, 28, 0.88) 100%
+  );
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid rgba(118, 152, 255, 0.14);
+  box-shadow:
+    0 20px 50px -18px rgba(2, 5, 18, 0.85),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.05);
+}
+
+.glass-subtle {
+  background: rgba(15, 23, 46, 0.62);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(129, 160, 255, 0.12);
+}
+
+/* Slim dark futuristic scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.35);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(129, 140, 248, 0.55);
+}

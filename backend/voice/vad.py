@@ -79,14 +79,14 @@ class VoiceActivityDetector:
             self._onset_threshold = max(self._base_threshold, self._noise_floor * 1.8 + 15.0)
             self._offset_threshold = max(self._base_threshold * 0.60, self._noise_floor * 1.2 + 8.0)
 
-        # Dynamic leakage threshold: raise onset barrier while AI speakers play
+        # Dynamic leakage threshold: strongly raise barrier while AI speakers play to prevent self-interruption
         effective_onset = (
-            max(self._onset_threshold * self._leakage_multiplier, 900.0)
+            max(self._onset_threshold * max(self._leakage_multiplier, 4.5), 1800.0)
             if speaker_is_playing
             else self._onset_threshold
         )
         effective_offset = (
-            max(self._offset_threshold * self._leakage_multiplier, 500.0)
+            max(self._offset_threshold * max(self._leakage_multiplier, 3.5), 950.0)
             if speaker_is_playing
             else self._offset_threshold
         )
