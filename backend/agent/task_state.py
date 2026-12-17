@@ -44,6 +44,7 @@ class TaskExecutionRecord(BaseModel):
     state: TaskState = TaskState.PENDING
     acknowledgment: str = ""
     clarification_question: str | None = None
+    transactional_context: dict[str, Any] = Field(default_factory=dict)
     progress_steps: list[str] = Field(default_factory=list)
     tools_executed: list[str] = Field(default_factory=list)
     completed_steps: list[dict[str, Any]] = Field(default_factory=list)
@@ -285,11 +286,32 @@ class TaskStateManager:
                 return rec
             return None
 
-    def resume_task(self, task_id: str) -> TaskExecutionRecord | None:
+    def get_retryable_task(self, session_id: str | None) -> TaskExecutionRecord | None:
+        """Return latest WAITING_FOR_INPUT task or uncancelled FAILED task for retry/continue turns."""
+        waiting = self.get_waiting_task(session_id)
+        if waiting is not None:
+            return waiting
+        sid = session_id or "default"
+        with self._lock:
+            rec = self.get_session_task(sid)
+            if rec is not None and rec.state == TaskState.FAILED and not rec.cancelled:
+                return rec
+            return None
+
+    def set_transactional_context(self, task_id: str, tx_context: dict[str, Any] | None) -> None:
         with self._lock:
             rec = self._get_or_load_by_id(task_id)
-            if rec and rec.state == TaskState.WAITING_FOR_INPUT and not rec.cancelled:
+            if rec is not None:
+                rec.transactional_context = dict(tx_context or {})
+                rec.updated_at = _utc_now_iso()
+
+    def resume_task(self, task_id: str, *, allow_failed: bool = False) -> TaskExecutionRecord | None:
+        with self._lock:
+            rec = self._get_or_load_by_id(task_id)
+            resumable = (TaskState.WAITING_FOR_INPUT, TaskState.FAILED) if allow_failed else (TaskState.WAITING_FOR_INPUT,)
+            if rec and rec.state in resumable and not rec.cancelled:
                 rec.state = TaskState.RUNNING
+                rec.error = None
                 rec.updated_at = _utc_now_iso()
                 self._save(rec)
                 return rec

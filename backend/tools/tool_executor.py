@@ -192,6 +192,28 @@ class ToolExecutor:
             logger.warning("[TOOL] name=%s status=VALIDATION_FAILED error=%s", request.tool_name, res.error)
             return res
 
+        # 4b. Transactional Preference Provenance Validation
+        if hasattr(self.validator, "validate_transactional_context"):
+            tx_val = self.validator.validate_transactional_context(schema, request.arguments)
+            if not tx_val.valid:
+                elapsed = (time.perf_counter() - start_time) * 1000
+                res = ToolResult(
+                    success=False,
+                    tool_name=request.tool_name,
+                    error=tx_val.error or "Unconfirmed transactional action blocked.",
+                    execution_time_ms=elapsed,
+                )
+                audit.record_event(
+                    event_type="TOOL_INVOCATION",
+                    component="ToolExecutor",
+                    action=request.tool_name,
+                    status="TRANSACTIONAL_VALIDATION_FAILED",
+                    auth_method=auth_method,
+                    metadata={"error": tx_val.error},
+                )
+                logger.warning("[TOOL] name=%s status=TRANSACTIONAL_VALIDATION_FAILED error=%s", request.tool_name, res.error)
+                return res
+
         # 5. Timed Execution (propagate ContextVars into worker thread for ExecutionContext.bind_session)
         try:
             timeout_sec = (

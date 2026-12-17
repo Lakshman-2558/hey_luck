@@ -50,9 +50,11 @@ interface BrowserWorkspacePanelProps {
   onNavigate?: (action: "back" | "refresh") => void;
   onSelectResult?: (reference: string) => void;
   onDetectEdge?: () => void;
-  onConnectEdge?: (mode?: BrowserConnectionMode) => void;
+  onConnectEdge?: (mode?: BrowserConnectionMode, tabId?: string) => void;
   onDisconnectBrowser?: () => void;
+  onStartControl?: () => void;
   onStopControl?: () => void;
+  onSelectControlledTab?: (tabId: string) => void;
   onPauseBrowser?: () => void;
   onResumeBrowser?: () => void;
 }
@@ -182,10 +184,12 @@ export const BrowserWorkspacePanel: React.FC<BrowserWorkspacePanelProps> = ({
   onCloseTab,
   onNavigate,
   onSelectResult,
-  onDetectEdge,
+  onDetectEdge: _onDetectEdge,
   onConnectEdge,
   onDisconnectBrowser,
+  onStartControl,
   onStopControl,
+  onSelectControlledTab,
   onPauseBrowser,
   onResumeBrowser,
 }) => {
@@ -377,6 +381,18 @@ export const BrowserWorkspacePanel: React.FC<BrowserWorkspacePanelProps> = ({
                   </span>
                 )}
               </button>
+              {!isControlled && browserState && isAuthorized && onSelectControlledTab && (
+                <button
+                  type="button"
+                  disabled={actionBusy}
+                  onClick={() => onSelectControlledTab(tab.tab_id)}
+                  aria-label={`Authorize tab ${label}`}
+                  title={`Authorize Hey Luck to control ${label}`}
+                  className="shrink-0 rounded bg-sky-500/20 px-1.5 py-0.5 text-[9px] font-medium text-sky-200 hover:bg-sky-500/35"
+                >
+                  Authorize
+                </button>
+              )}
               {onCloseTab && browserState && tabs.length > 1 && (
                 <button
                   type="button"
@@ -400,9 +416,8 @@ export const BrowserWorkspacePanel: React.FC<BrowserWorkspacePanelProps> = ({
     if (!showConnectionPrompt) return null;
     const isFailure = connState === "disconnected_after_failure";
     const statusMsg =
-      edgeStatus?.message ||
       browserState?.connection_message ||
-      "Connect Hey Luck to your existing Microsoft Edge browser to reuse logins and open tabs without launching a second browser.";
+      "Uses Hey Luck's single persistent Microsoft Edge profile so your logins stay saved across all conversations.";
     return (
       <div
         data-testid="browser-connection-card"
@@ -415,57 +430,23 @@ export const BrowserWorkspacePanel: React.FC<BrowserWorkspacePanelProps> = ({
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="min-w-0 flex-1 space-y-1">
             <p className="font-semibold text-slate-100">
-              {isFailure
-                ? "Edge Connection Lost"
-                : connState === "awaiting_authorization"
-                  ? "Authorize Microsoft Edge Control"
-                  : "Personal Microsoft Edge Browser"}
+              {isFailure ? "Browser Connection Lost" : "Hey Luck Persistent Edge"}
             </p>
             <p className="text-slate-300">{statusMsg}</p>
           </div>
-          {onDetectEdge && (
+          {onConnectEdge && (
             <Button
               type="button"
               size="sm"
-              variant="ghost"
               disabled={actionBusy}
-              onClick={onDetectEdge}
-              className="h-7 shrink-0 px-2 text-[11px] text-slate-200 hover:bg-slate-800/80"
+              onClick={() => onConnectEdge("managed_profile")}
+              className="h-7 shrink-0 bg-sky-600 px-2.5 text-[11px] text-white hover:bg-sky-500"
             >
-              <RefreshCw className={`mr-1 h-3 w-3 ${actionBusy ? "animate-spin" : ""}`} />
-              Detect Edge
+              <Plug className="mr-1.5 h-3 w-3" />
+              {isFailure ? "Reconnect Browser" : "Open Browser"}
             </Button>
           )}
         </div>
-        {edgeStatus?.setup_instructions && (
-          <pre className="mt-2 overflow-x-auto whitespace-pre-wrap rounded-lg border border-slate-800 bg-slate-950/80 p-2 text-[10px] text-slate-300">
-            {edgeStatus.setup_instructions}
-          </pre>
-        )}
-        {onConnectEdge && (
-          <div className="mt-2.5 flex flex-wrap items-center gap-2">
-            <Button
-              type="button"
-              size="sm"
-              disabled={actionBusy}
-              onClick={() => onConnectEdge("user_edge_cdp")}
-              className="h-7 bg-sky-600 px-2.5 text-[11px] text-white hover:bg-sky-500"
-            >
-              <Plug className="mr-1.5 h-3 w-3" />
-              Connect Existing Edge
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={actionBusy}
-              onClick={() => onConnectEdge("managed_profile")}
-              className="h-7 border-slate-600 bg-slate-900/80 px-2.5 text-[11px] text-slate-200 hover:bg-slate-800"
-            >
-              Use Isolated Browser
-            </Button>
-          </div>
-        )}
       </div>
     );
   };
@@ -473,11 +454,23 @@ export const BrowserWorkspacePanel: React.FC<BrowserWorkspacePanelProps> = ({
   const renderControlButtons = () => {
     if (!browserState) return null;
     const hasLifecycleActions = Boolean(
-      onStopControl || onPauseBrowser || onResumeBrowser || onDisconnectBrowser
+      onStartControl || onStopControl || onPauseBrowser || onResumeBrowser || onDisconnectBrowser
     );
     if (!hasLifecycleActions) return null;
+    const connModeLabel =
+      browserState.connection_mode === "user_edge_extension"
+        ? "Edge Extension"
+        : browserState.connection_mode === "user_edge_cdp"
+          ? "Edge CDP"
+          : "Persistent Edge";
     return (
       <div className="flex flex-wrap items-center gap-1.5">
+        <span
+          data-testid="browser-connection-mode-badge"
+          className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900/80 px-2 py-0.5 text-[10px] font-medium text-slate-300"
+        >
+          {connModeLabel}
+        </span>
         {isAuthorized && (
           <span
             data-testid="browser-controller-badge"
@@ -491,6 +484,24 @@ export const BrowserWorkspacePanel: React.FC<BrowserWorkspacePanelProps> = ({
             {isHeyLuckControlling ? "Hey Luck Controlling" : "User-Controlled"}
           </span>
         )}
+        {onStartControl &&
+          isAuthorized &&
+          !isHeyLuckControlling &&
+          !isPaused &&
+          Boolean(browserState.controlled_tab_id || browserState.active_tab_id) && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={actionBusy}
+              onClick={onStartControl}
+              aria-label="Start browser control"
+              className="h-6 border-emerald-500/45 bg-emerald-500/15 px-2 text-[10px] text-emerald-200 hover:bg-emerald-500/25"
+            >
+              <Play className="mr-1 h-2.5 w-2.5" />
+              Start Control
+            </Button>
+          )}
         {onStopControl && (isBusy || isHeyLuckControlling) && (
           <Button
             type="button"

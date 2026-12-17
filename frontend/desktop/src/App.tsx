@@ -496,17 +496,36 @@ export const App: React.FC<AppProps> = ({
     return () => window.clearInterval(timer);
   }, [backendConnected, client, micCapturing]);
 
-  // Graceful frontend-close cleanup: stops microphone capture WITHOUT stopping Python backend
+  // Graceful frontend-close & BFCache lifecycle cleanup WITHOUT leaving stale sockets open
   useEffect(() => {
-    const handlePageExit = () => {
+    const handlePageHide = () => {
+      if (micCapturingRef.current) {
+        client.stopVoiceKeepalive();
+      }
+      wsRef.current?.suspend();
+    };
+    const handleBeforeUnload = () => {
       if (micCapturingRef.current) {
         client.stopVoiceKeepalive();
       }
       wsRef.current?.dispose();
     };
+    const handlePageShow = (evt: PageTransitionEvent) => {
+      if (evt.persisted) {
+        wsRef.current?.resume();
+      }
+    };
+    const handleVisibilityOrOnline = () => {
+      if (document.visibilityState === "visible" && navigator.onLine !== false) {
+        wsRef.current?.resume();
+      }
+    };
 
-    window.addEventListener("pagehide", handlePageExit);
-    window.addEventListener("beforeunload", handlePageExit);
+    window.addEventListener("pagehide", handlePageHide);
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    window.addEventListener("pageshow", handlePageShow);
+    window.addEventListener("online", handleVisibilityOrOnline);
+    document.addEventListener("visibilitychange", handleVisibilityOrOnline);
 
     let unlistenTauri: (() => void) | null = null;
     if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
@@ -537,8 +556,11 @@ export const App: React.FC<AppProps> = ({
     }
 
     return () => {
-      window.removeEventListener("pagehide", handlePageExit);
-      window.removeEventListener("beforeunload", handlePageExit);
+      window.removeEventListener("pagehide", handlePageHide);
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+      window.removeEventListener("pageshow", handlePageShow);
+      window.removeEventListener("online", handleVisibilityOrOnline);
+      document.removeEventListener("visibilitychange", handleVisibilityOrOnline);
       unlistenTauri?.();
     };
   }, [client]);
@@ -806,13 +828,15 @@ export const App: React.FC<AppProps> = ({
   }, [backendConnected, client, isBlackout]);
 
   const handleConnectEdge = useCallback(
-    async (mode: BrowserConnectionMode = "user_edge_cdp") => {
+    async (mode?: BrowserConnectionMode, tabId?: string) => {
       if (isBlackout || !backendConnected || typeof client.connectBrowser !== "function") return;
+      const targetMode: BrowserConnectionMode = mode || "managed_profile";
       setBrowserActionBusy(true);
       try {
         const res = await client.connectBrowser({
-          mode,
+          mode: targetMode,
           authorized: true,
+          tabId: tabId || undefined,
           sessionId: sessionIdRef.current,
         });
         if (res.browser_state) setBrowserState(res.browser_state);
@@ -830,8 +854,37 @@ export const App: React.FC<AppProps> = ({
         setBrowserActionBusy(false);
       }
     },
+    [backendConnected, client, edgeStatus?.extension_connected, isBlackout]
+  );
+
+  const handleSelectControlledTab = useCallback(
+    async (tabId: string) => {
+      if (isBlackout || !backendConnected || typeof client.selectBrowserTab !== "function") return;
+      setBrowserActionBusy(true);
+      try {
+        const res = await client.selectBrowserTab(tabId, sessionIdRef.current);
+        if (res.browser_state) setBrowserState(res.browser_state);
+      } catch {
+        // Non-fatal
+      } finally {
+        setBrowserActionBusy(false);
+      }
+    },
     [backendConnected, client, isBlackout]
   );
+
+  const handleStartBrowserControl = useCallback(async () => {
+    if (isBlackout || !backendConnected || typeof client.startBrowserControl !== "function") return;
+    setBrowserActionBusy(true);
+    try {
+      const res = await client.startBrowserControl(sessionIdRef.current);
+      if (res.browser_state) setBrowserState(res.browser_state);
+    } catch {
+      // Non-fatal
+    } finally {
+      setBrowserActionBusy(false);
+    }
+  }, [backendConnected, client, isBlackout]);
 
   const handleDisconnectBrowser = useCallback(async () => {
     if (!backendConnected || typeof client.disconnectBrowser !== "function") return;
@@ -1162,9 +1215,11 @@ export const App: React.FC<AppProps> = ({
               onNavigateBrowser={(act) => void handleNavigateBrowser(act)}
               onSelectBrowserResult={(ref) => void handleSelectBrowserResult(ref)}
               onDetectEdge={() => void handleDetectEdge()}
-              onConnectEdge={(mode) => void handleConnectEdge(mode)}
+              onConnectEdge={(mode, tabId) => void handleConnectEdge(mode, tabId)}
               onDisconnectBrowser={() => void handleDisconnectBrowser()}
+              onStartBrowserControl={() => void handleStartBrowserControl()}
               onStopBrowserControl={() => void handleStopBrowserControl()}
+              onSelectControlledTab={(tid) => void handleSelectControlledTab(tid)}
               onPauseBrowser={() => void handlePauseBrowser()}
               onResumeBrowser={() => void handleResumeBrowser()}
               onApproveBrowserConfirmation={handleApproveBrowserConfirmation}

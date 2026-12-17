@@ -20,8 +20,65 @@ logger = logging.getLogger(__name__)
 ALLOWED_SCHEMES = ("http", "https")
 
 
+def _try_route_via_authorized_browser(url: str, *, tool_name: str) -> ToolResult | None:
+    """
+    Route legacy browser handlers through the authorized primary Edge session whenever:
+    - an active BrowserSessionManager entry exists for this owner/session,
+    - the Edge Companion Extension is connected for this owner, or
+    - execution is inside an active conversation ExecutionContext session.
+
+    Returns None ONLY when invoked standalone outside any browser/chat session (preserving legacy unit tests).
+    """
+    try:
+        from backend.browser.extension_bridge import get_edge_extension_bridge
+        from backend.browser.models import BrowserConnectionState
+        from backend.browser.session_manager import get_browser_session_manager
+        from backend.tools.execution_context import ExecutionContext
+        from backend.tools.tools.persistent_browser_tools import browser_open_handler
+
+        active_sid = ExecutionContext.get_current_session_id()
+        sid = active_sid or "default"
+        ctx = ExecutionContext.get_instance(sid)
+        owner_id = str(ctx.get_metadata("owner_id") or "local")
+
+        mgr = get_browser_session_manager()
+        if active_sid is not None:
+            entry = mgr.get_entry(session_id=sid, owner_id=owner_id)
+        else:
+            with mgr._lock:
+                entry = mgr._sessions.get(mgr._key(sid, owner_id))
+        ext_connected = get_edge_extension_bridge().is_extension_connected(owner_id=owner_id)
+        has_active_browser_entry = bool(
+            entry is not None
+            and (
+                entry.state.browser_authorized
+                or entry.state.connection_state != BrowserConnectionState.DISCONNECTED
+                or entry.driver.is_connected()
+            )
+        )
+
+        if not has_active_browser_entry and not ext_connected and active_sid is None:
+            return None
+
+        res = browser_open_handler(url=url)
+        meta = dict(res.metadata or {})
+        meta.setdefault("url", url)
+        meta["routed_via"] = "persistent_browser"
+        return ToolResult(
+            success=res.success,
+            tool_name=tool_name,
+            result=res.result,
+            error=res.error,
+            verified=res.verified,
+            metadata=meta,
+        )
+    except Exception as exc:
+        logger.debug("Authorized browser routing check failed (%s): %s", tool_name, exc)
+        return None
+
+
 def open_website_handler(url: str) -> ToolResult:
-    """Safely opens a website in the default browser after scheme validation."""
+    """Safely opens a website in the authorized primary browser (or OS default outside sessions)."""
     cleaned = url.strip()
     parsed = urllib.parse.urlparse(cleaned)
 
@@ -45,6 +102,10 @@ def open_website_handler(url: str) -> ToolResult:
             verified=False,
         )
 
+    routed = _try_route_via_authorized_browser(cleaned, tool_name="open_website")
+    if routed is not None:
+        return routed
+
     try:
         opened = webbrowser.open(cleaned)
         return ToolResult(
@@ -64,7 +125,7 @@ def open_website_handler(url: str) -> ToolResult:
 
 
 def search_web_handler(query: str) -> ToolResult:
-    """Searches the web for a query using Google search."""
+    """Searches the web using the authorized primary browser when a session is active."""
     cleaned = query.strip()
     if not cleaned:
         return ToolResult(
@@ -76,6 +137,10 @@ def search_web_handler(query: str) -> ToolResult:
 
     encoded_query = urllib.parse.quote_plus(cleaned)
     search_url = f"https://www.google.com/search?q={encoded_query}"
+
+    routed = _try_route_via_authorized_browser(search_url, tool_name="search_web")
+    if routed is not None:
+        return routed
 
     try:
         opened = webbrowser.open(search_url)
@@ -331,6 +396,10 @@ def search_amazon_handler(query: str, domain: str = "amazon.in") -> ToolResult:
     encoded_q = urllib.parse.quote_plus(cleaned)
     amazon_url = f"https://www.{dom}/s?k={encoded_q}"
 
+    routed = _try_route_via_authorized_browser(amazon_url, tool_name="search_amazon")
+    if routed is not None:
+        return routed
+
     try:
         opened = webbrowser.open(amazon_url)
 
@@ -461,7 +530,7 @@ def research_web_handler(query: str, max_results: int = 5) -> ToolResult:
 
 OPEN_WEBSITE_SCHEMA = ToolSchema(
     name="open_website",
-    description="Open a website URL in default web browser",
+    description="Open a website URL in the authorized browser session (deprecated for interactive automation; prefer browser_open)",
     permission_level=PermissionLevel.LOW_RISK,
     parameters=[
         ToolParameter(
@@ -475,7 +544,7 @@ OPEN_WEBSITE_SCHEMA = ToolSchema(
 
 SEARCH_WEB_SCHEMA = ToolSchema(
     name="search_web",
-    description="Search the web for a query using search engine",
+    description="Search the web for a query using search engine (routes via authorized browser when connected; prefer browser_open)",
     permission_level=PermissionLevel.LOW_RISK,
     parameters=[
         ToolParameter(
@@ -510,7 +579,7 @@ RESEARCH_WEB_SCHEMA = ToolSchema(
 
 OPEN_BROWSER_SCHEMA = ToolSchema(
     name="open_browser",
-    description="Open a web browser window to a target URL or homepage",
+    description="Open a web browser window to a target URL or homepage (deprecated; prefer browser_open)",
     permission_level=PermissionLevel.LOW_RISK,
     parameters=[
         ToolParameter(
@@ -525,7 +594,7 @@ OPEN_BROWSER_SCHEMA = ToolSchema(
 
 NAVIGATE_BROWSER_SCHEMA = ToolSchema(
     name="navigate_browser",
-    description="Navigate the web browser to a target URL",
+    description="Navigate the authorized browser to a target URL (deprecated; prefer browser_open)",
     permission_level=PermissionLevel.LOW_RISK,
     parameters=[
         ToolParameter(
@@ -596,7 +665,7 @@ OPEN_GOOGLE_MAPS_DIRECTIONS_SCHEMA = ToolSchema(
 
 SEARCH_AMAZON_SCHEMA = ToolSchema(
     name="search_amazon",
-    description="Search Amazon directly for gadgets, electronics, books, or products",
+    description="Search Amazon for gadgets/products (routes through authorized Edge session when connected)",
     permission_level=PermissionLevel.LOW_RISK,
     parameters=[
         ToolParameter(

@@ -163,10 +163,16 @@ export type BrowserConnectionState =
   | "reconnecting"
   | "disconnected_after_failure";
 
-export type BrowserConnectionMode = "user_edge_cdp" | "managed_profile";
+export type BrowserConnectionMode =
+  | "user_edge_extension"
+  | "user_edge_cdp"
+  | "managed_profile";
 
 export interface EdgeDetectionStatus {
   cdp_reachable: boolean;
+  extension_connected?: boolean;
+  extension_id?: string;
+  preferred_mode?: string;
   edge_running: boolean;
   cdp_url: string;
   browser_version?: string;

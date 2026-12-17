@@ -321,24 +321,14 @@ describe("Phase C Browser Workspace UI & Synchronization", () => {
   });
 });
 
-describe("Phase E Edge CDP Connection & Control Lifecycle UI", () => {
-  it("renders Edge connection prompt, setup instructions, and explicit fallback choice", () => {
-    const onDetectEdge = vi.fn();
+describe("Single Persistent Browser Workspace Connection & Control Lifecycle UI", () => {
+  it("renders unified persistent browser card without Existing vs Isolated prompts", () => {
     const onConnectEdge = vi.fn();
 
     render(
       <BrowserWorkspacePanel
         browserState={null}
-        edgeStatus={{
-          cdp_reachable: false,
-          edge_running: true,
-          cdp_url: "http://127.0.0.1:9222",
-          discovered_tabs: [],
-          message: "Edge is running without remote debugging enabled.",
-          setup_instructions: 'msedge.exe --remote-debugging-port=9222',
-        }}
         mode="workspace"
-        onDetectEdge={onDetectEdge}
         onConnectEdge={onConnectEdge}
         onApproveConfirmation={vi.fn()}
         onCancelConfirmation={vi.fn()}
@@ -347,16 +337,12 @@ describe("Phase E Edge CDP Connection & Control Lifecycle UI", () => {
     );
 
     expect(screen.getByTestId("browser-connection-card")).toBeInTheDocument();
-    expect(screen.getByText(/Edge is running without remote debugging/i)).toBeInTheDocument();
-    expect(screen.getByText(/--remote-debugging-port=9222/)).toBeInTheDocument();
+    expect(screen.getByText(/Hey Luck Persistent Edge/i)).toBeInTheDocument();
+    expect(screen.queryByText(/--remote-debugging-port=9222/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Connect Existing Edge/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Use Isolated Browser/i })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /Detect Edge/i }));
-    expect(onDetectEdge).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(screen.getByRole("button", { name: /Connect Existing Edge/i }));
-    expect(onConnectEdge).toHaveBeenCalledWith("user_edge_cdp");
-
-    fireEvent.click(screen.getByRole("button", { name: /Use Isolated Browser/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Open Browser/i }));
     expect(onConnectEdge).toHaveBeenCalledWith("managed_profile");
   });
 
@@ -429,21 +415,14 @@ describe("Phase E Edge CDP Connection & Control Lifecycle UI", () => {
     expect(onResumeBrowser).toHaveBeenCalledTimes(1);
   });
 
-  it("opens Browser Workspace from header button to inspect and connect Edge before chatting", async () => {
+  it("opens Browser Workspace from header button and connects unified Persistent Edge", async () => {
     const getEdgeStatus = vi.fn().mockResolvedValue({
-      cdp_reachable: true,
-      edge_running: true,
-      cdp_url: "http://127.0.0.1:9222",
-      discovered_tabs: [
-        {
-          tab_id: "edge_tab_1",
-          url: "https://www.swiggy.com",
-          title: "Swiggy",
-          is_active: true,
-          created_at: new Date().toISOString(),
-        },
-      ],
-      message: "Edge reachable",
+      cdp_reachable: false,
+      edge_running: false,
+      cdp_url: "",
+      discovered_tabs: [],
+      message: "Using Hey Luck persistent Microsoft Edge browser.",
+      setup_instructions: "",
     });
     const connectBrowser = vi.fn().mockResolvedValue({
       active: true,
@@ -451,7 +430,8 @@ describe("Phase E Edge CDP Connection & Control Lifecycle UI", () => {
       message: "Connected",
       browser_state: makeBrowserState({
         status: "idle",
-        connection_state: "tab_selected",
+        connection_mode: "managed_profile",
+        connection_state: "connected",
         browser_authorized: true,
         control_active: false,
         controller_role: "user",
@@ -480,12 +460,74 @@ describe("Phase E Edge CDP Connection & Control Lifecycle UI", () => {
     expect(await screen.findByTestId("browser-stage")).toBeInTheDocument();
     await waitFor(() => expect(getEdgeStatus).toHaveBeenCalledTimes(1));
 
-    fireEvent.click(screen.getByRole("button", { name: /Connect Existing Edge/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Open Browser/i }));
     await waitFor(() =>
       expect(connectBrowser).toHaveBeenCalledWith(
-        expect.objectContaining({ mode: "user_edge_cdp", authorized: true, sessionId: "sess-1" })
+        expect.objectContaining({ mode: "managed_profile", authorized: true, sessionId: "sess-1" })
       )
     );
     expect(await screen.findByTestId("browser-controller-badge")).toHaveTextContent("User-Controlled");
+  });
+
+  it("renders Persistent Edge badge, Authorize tab button, and Start Control action", () => {
+    const onConnectEdge = vi.fn();
+    const onStartControl = vi.fn();
+    const onSelectControlledTab = vi.fn();
+
+    const { rerender } = render(
+      <BrowserWorkspacePanel
+        browserState={null}
+        onConnectEdge={onConnectEdge}
+        onApproveConfirmation={vi.fn()}
+        onCancelConfirmation={vi.fn()}
+        onCloseBrowser={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Open Browser/i }));
+    expect(onConnectEdge).toHaveBeenCalledWith("managed_profile");
+
+    rerender(
+      <BrowserWorkspacePanel
+        browserState={makeBrowserState({
+          status: "idle",
+          connection_mode: "managed_profile",
+          connection_state: "tab_selected",
+          browser_authorized: true,
+          control_active: false,
+          controller_role: "user",
+          controlled_tab_id: "101",
+          active_tab_id: "101",
+          tabs: [
+            {
+              tab_id: "101",
+              url: "https://www.swiggy.com",
+              title: "Swiggy",
+              is_active: true,
+              created_at: new Date().toISOString(),
+            },
+            {
+              tab_id: "102",
+              url: "https://www.amazon.in",
+              title: "Amazon",
+              is_active: false,
+              created_at: new Date().toISOString(),
+            },
+          ],
+        })}
+        onStartControl={onStartControl}
+        onSelectControlledTab={onSelectControlledTab}
+        onApproveConfirmation={vi.fn()}
+        onCancelConfirmation={vi.fn()}
+        onCloseBrowser={vi.fn()}
+      />
+    );
+
+    expect(screen.getByTestId("browser-connection-mode-badge")).toHaveTextContent("Persistent Edge");
+    fireEvent.click(screen.getByRole("button", { name: /Start browser control/i }));
+    expect(onStartControl).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /Authorize tab Amazon/i }));
+    expect(onSelectControlledTab).toHaveBeenCalledWith("102");
   });
 });

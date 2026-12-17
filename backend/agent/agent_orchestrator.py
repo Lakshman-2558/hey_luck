@@ -11,7 +11,7 @@ from backend.agent.plan_model import Plan, StepStatus
 from backend.agent.plan_validator import PlanValidator
 from backend.agent.planner import Planner, PlannerError
 from backend.agent.replanner import Replanner
-from backend.ai import AIProvider, AIProviderError, get_ai_manager
+from backend.ai import AIProvider, AIProviderError, ModelProfileName, build_routing_kwargs, get_ai_manager
 from backend.core.language_policy import build_system_language_policy, build_turn_language_directive
 from backend.core.logging import get_logger
 from backend.tools.execution_context import ExecutionContext
@@ -215,6 +215,11 @@ class AgentOrchestrator:
             ai_res = self._provider.generate_reply(
                 followup_prompt,
                 memory_brief=merged_brief,
+                **build_routing_kwargs(
+                    self._provider,
+                    profile=ModelProfileName.FAST_CHAT,
+                    task_category="goal_synthesis",
+                ),
             )
             final_voice_text = ai_res[0] if isinstance(ai_res, tuple) else ai_res
         except AIProviderError:

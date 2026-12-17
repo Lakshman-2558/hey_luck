@@ -117,6 +117,7 @@ app.add_middleware(
 app.include_router(health.router)
 app.include_router(auth.router)
 app.include_router(browser.router)
+app.include_router(browser.extension_ws_router)
 app.include_router(devices.router)
 app.include_router(chat.router)
 app.include_router(sessions.router)

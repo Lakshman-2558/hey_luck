@@ -400,6 +400,20 @@ class DesktopVoiceController:
             self._on_voice_state_change(VoiceState.IDLE, reason)
             return self.get_status()
 
+    def bind_session(self, session_id: str | None, *, client_id: str | None = None) -> None:
+        """Synchronize the active UI session UUID onto the desktop voice controller safely."""
+        clean_sid = (session_id or "").strip() or None
+        clean_cid = (client_id or "").strip() or None
+        with self._lock:
+            if (
+                clean_cid
+                and self._owner_client_id
+                and clean_cid != self._owner_client_id
+            ):
+                return
+            if clean_sid:
+                self._session_id = clean_sid
+
     def interrupt(self) -> dict[str, Any]:
         """Interrupt active TTS playback immediately."""
         with self._lock:

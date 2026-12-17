@@ -39,9 +39,11 @@ interface LeftStageProps {
   onNavigateBrowser?: (action: "back" | "refresh") => void;
   onSelectBrowserResult?: (reference: string) => void;
   onDetectEdge?: () => void;
-  onConnectEdge?: (mode?: BrowserConnectionMode) => void;
+  onConnectEdge?: (mode?: BrowserConnectionMode, tabId?: string) => void;
   onDisconnectBrowser?: () => void;
+  onStartBrowserControl?: () => void;
   onStopBrowserControl?: () => void;
+  onSelectControlledTab?: (tabId: string) => void;
   onPauseBrowser?: () => void;
   onResumeBrowser?: () => void;
   onApproveBrowserConfirmation?: () => void;
@@ -122,7 +124,9 @@ export const LeftStage: React.FC<LeftStageProps> = ({
   onDetectEdge,
   onConnectEdge,
   onDisconnectBrowser,
+  onStartBrowserControl,
   onStopBrowserControl,
+  onSelectControlledTab,
   onPauseBrowser,
   onResumeBrowser,
   onApproveBrowserConfirmation,
@@ -307,7 +311,9 @@ export const LeftStage: React.FC<LeftStageProps> = ({
                     onDetectEdge={onDetectEdge}
                     onConnectEdge={onConnectEdge}
                     onDisconnectBrowser={onDisconnectBrowser}
+                    onStartControl={onStartBrowserControl}
                     onStopControl={onStopBrowserControl}
+                    onSelectControlledTab={onSelectControlledTab}
                     onPauseBrowser={onPauseBrowser}
                     onResumeBrowser={onResumeBrowser}
                     onApproveConfirmation={() => onApproveBrowserConfirmation?.()}
@@ -341,7 +347,9 @@ export const LeftStage: React.FC<LeftStageProps> = ({
               onDetectEdge={onDetectEdge}
               onConnectEdge={onConnectEdge}
               onDisconnectBrowser={onDisconnectBrowser}
+              onStartControl={onStartBrowserControl}
               onStopControl={onStopBrowserControl}
+              onSelectControlledTab={onSelectControlledTab}
               onPauseBrowser={onPauseBrowser}
               onResumeBrowser={onResumeBrowser}
               onApproveConfirmation={() => onApproveBrowserConfirmation?.()}

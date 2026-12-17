@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from backend.ai import AIProvider, get_ai_manager
+from backend.ai import AIProvider, ModelProfileName, build_routing_kwargs, get_ai_manager
 from backend.core.logging import get_logger
 from backend.memory.models.schemas import ClassificationResult
 
@@ -82,6 +82,11 @@ class MemoryExtractor:
             raw_json = self._provider.generate_structured(
                 prompt=prompt,
                 response_schema=ClassificationResult,
+                **build_routing_kwargs(
+                    self._provider,
+                    profile=ModelProfileName.FAST_CHAT,
+                    task_category="memory_extraction",
+                ),
             )
             parsed = json.loads(raw_json)
             # Ensure the source is marked as AI-extracted

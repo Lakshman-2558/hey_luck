@@ -58,7 +58,19 @@ class Replanner:
                 reason=f"Maximum replan attempts limit ({self.max_replan_attempts}) reached.",
             )
 
-        # 2. Prevent Auto-Replanning on Permission Rejections or Genuine Security/Captcha Blockers
+        # 2. Prevent Auto-Replanning on Permission Rejections, Ambiguous Clarification, or Security Gates
+        last_meta = getattr(getattr(failed_step, "result", None), "metadata", None) or {}
+        failure_category = str(last_meta.get("failure_category") or "")
+        if not failure_category and failed_step.error_message:
+            from backend.browser.targeting import classify_browser_failure
+            if failed_step.tool_name.startswith("browser_"):
+                failure_category = classify_browser_failure(failed_step.error_message)
+
+        if failure_category in ("unauthorized", "security_gate"):
+            return ReplanResult(
+                should_replan=False,
+                reason=f"Automatic replanning halted ({failure_category}): explicit user input or authorization required.",
+            )
         if failed_step.error_message and any(
             blocker in failed_step.error_message
             for blocker in ("Permission", "Confirmation", "CAPTCHA", "BLACKOUT", "security gate", "pre-existing")
@@ -67,6 +79,13 @@ class Replanner:
                 should_replan=False,
                 reason="Automatic replanning is blocked for permission or user-confirmation rejections (or security gate blocks).",
             )
+
+        recovery_hint = ""
+        if failure_category:
+            from backend.browser.targeting import FAILURE_RECOVERY_HINTS
+            hint_txt = FAILURE_RECOVERY_HINTS.get(failure_category, "")
+            if hint_txt:
+                recovery_hint = f" [Recovery strategy for {failure_category}: {hint_txt}]"
 
         browser_context = ""
         try:
@@ -93,7 +112,15 @@ class Replanner:
                 failed_step.tool_name,
             )
 
-        # 4. Construct Recovery Goal Prompt preserving completed work
+        # 4. Construct Recovery Goal Prompt preserving completed work without nesting prior notes
+        import re
+        raw_base = str((goal.metadata or {}).get("original_goal") or goal.description or "")
+        base_description = re.split(
+            r"\s*\((?:Already completed and verified steps:|Note: Previous attempt)",
+            raw_base,
+            maxsplit=1,
+        )[0].strip() or raw_base
+
         completed_summary = ""
         if actual_completed:
             completed_tools = [f"{s.get('tool_name')}: {s.get('description')}" for s in actual_completed]
@@ -102,9 +129,9 @@ class Replanner:
         destructive_warning = " Never repeat the failed destructive operation." if is_destructive else ""
 
         recovery_description = (
-            f"{goal.description}{completed_summary} (Note: Previous attempt using '{failed_step.tool_name}' failed "
+            f"{base_description}{completed_summary} (Note: Previous attempt using '{failed_step.tool_name}' failed "
             f"or was unverified: '{failed_step.error_message}'. Use an alternative selector/container/inspection step; "
-            f"avoid repeating this failure.{destructive_warning})"
+            f"avoid repeating this failure.{recovery_hint}{destructive_warning})"
         )
 
         recovery_goal = Goal(
@@ -112,6 +139,9 @@ class Replanner:
             priority=goal.priority,
             metadata={
                 "parent_goal_id": goal.id,
+                "original_goal": base_description,
+                "failed_tool": failed_step.tool_name,
+                "failed_error": str(failed_step.error_message or "")[:240],
                 "replan_count": current_replan_count + 1,
                 "preserved_completed_count": len(actual_completed),
             },

@@ -255,4 +255,69 @@ describe("Hey Luck Desktop UI & Lifecycle", () => {
       expect(screen.queryByTestId("browser-task-panel")).not.toBeInTheDocument();
     });
   });
+
+  it("suspends WebSocket cleanly on BFCache pagehide without reconnect storm and refreshes token on 1008", async () => {
+    vi.useFakeTimers();
+    const instances: Array<{
+      close: ReturnType<typeof vi.fn>;
+      onopen?: () => void;
+      onclose?: (e: CloseEvent) => void;
+      readyState: number;
+    }> = [];
+    class FakeWebSocket {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      readyState = 1;
+      close = vi.fn(() => {
+        this.readyState = 3;
+      });
+      send = vi.fn();
+      onopen: (() => void) | null = null;
+      onclose: ((e: CloseEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onmessage: ((e: MessageEvent) => void) | null = null;
+      constructor() {
+        instances.push(this as unknown as (typeof instances)[number]);
+      }
+    }
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+
+    try {
+      const { DesktopWsClient } = await import("@/services/wsClient");
+      const mockClient = createMockClient();
+      const ws = new DesktopWsClient(mockClient);
+
+      await ws.connect();
+      expect(instances).toHaveLength(1);
+      instances[0].onopen?.();
+
+      // Simulate pagehide (BFCache): closes with 1000 and stops any reconnect timer storm
+      ws.suspend();
+      expect(instances[0].close).toHaveBeenCalledWith(1000, "pagehide");
+      vi.advanceTimersByTime(30000);
+      expect(instances).toHaveLength(1);
+
+      // Simulate pageshow restore: cleanly resumes one WebSocket
+      ws.resume();
+      await Promise.resolve();
+      expect(instances).toHaveLength(2);
+
+      // Simulate 1008 Unauthorized close: forces token refresh on retry and caps repeated auth failures
+      for (let i = 1; i <= 3; i += 1) {
+        instances[i].onclose?.({ code: 1008 } as CloseEvent);
+        await vi.advanceTimersByTimeAsync(10000);
+      }
+      expect(mockClient.ensureToken).toHaveBeenCalledWith(true);
+      // Bounded after 3 auth failures (does not loop infinitely)
+      const countAfterStop = instances.length;
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(instances).toHaveLength(countAfterStop);
+      ws.dispose();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
 });

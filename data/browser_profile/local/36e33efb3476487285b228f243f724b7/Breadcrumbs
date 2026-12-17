@@ -1,0 +1,150 @@
+0:00:00 Startup
+0:00:00 Microsoft.DeleteProfileHelper.CleanUpEphemeralProfiles
+0:00:00 Microsoft.DeleteProfileHelper.CleanUpDeletedProfiles
+0:00:00 Microsoft.NewBrowser_Normal
+0:00:00 Microsoft.BrowserList.AddBrowser
+0:00:00 Browser1 Insert active Tab1 at 0
+0:00:00 Tab1 AddInfobar43
+0:00:00 Tab1 FinishNav1
+0:00:00 Tab1 PageLoad
+0:00:01 Memory Pressure: Moderate
+0:00:11 Memory Pressure: Moderate
+0:00:22 Memory Pressure: Moderate
+0:00:32 Memory Pressure: Moderate
+0:00:42 Memory Pressure: Moderate
+0:00:50 Memory Pressure: None
+0:00:52 Widget Closed: TooltipAura
+0:00:53 Tab1 RemoveInfobar43
+0:00:54 Memory Pressure: Moderate
+0:00:56 Memory Pressure: None
+0:00:56 Microsoft.UnloadController.IsUnclosableApp_IsNotWebApp
+0:00:56 Microsoft.UnloadController.HasCompletedUnloadProcessing_False
+0:00:56 Microsoft.Shutdown.OnWindowClosing
+0:00:56 Microsoft.UnloadController.IsUnclosableApp_IsNotWebApp
+0:00:56 Microsoft.UnloadController.HasCompletedUnloadProcessing_True
+0:00:56 Microsoft.Shutdown.TabStripModel.CloseAllTabs
+0:00:56 Microsoft.Shutdown.TabStripModel.CloseTabs
+0:00:56 Microsoft.Shutdown.TabStripModel.CloseTabs_EdgeBeforeClosingAllTabs
+0:00:56 Microsoft.Shutdown.TabStripModel.InternalCloseTabsImpl
+0:00:56 Microsoft.Shutdown.TabStripModel.InternalCloseTabsImpl_TabClosable
+0:00:56 Microsoft.Shutdown.TabStripModel.InternalCloseTabsImpl_ClosingAll
+0:00:56 Microsoft.Shutdown.TabStripModel.CloseWebContentses
+0:00:56 Microsoft.Shutdown.TabStripModel.CloseWebContentses_FastShutdown
+0:00:56 Tab1 RenderProcessGone
+0:00:56 Microsoft.UnloadController.ClearUnloadState
+0:00:56 Microsoft.Shutdown.TabStripModel.RunUnloadListenerBeforeClosing_false
+0:00:56 Microsoft.Shutdown.TabStripModel.InternalCloseTabsImpl_ClosedAll
+0:00:56 Microsoft.Shutdown.TabStripModel.SendDetachWebContentsNotifications
+0:00:56 Microsoft.UnloadController.ClearUnloadState
+0:00:56 Browser1 Close Tab1 at 0
+0:00:56 Microsoft.UnloadController.IsUnclosableApp_IsNotWebApp
+0:00:56 Microsoft.UnloadController.HasCompletedUnloadProcessing_True
+0:00:56 Microsoft.Shutdown.OnWindowClosing
+0:00:56 Microsoft.UnloadController.IsUnclosableApp_IsNotWebApp
+0:00:56 Microsoft.UnloadController.HasCompletedUnloadProcessing_True
+0:00:56 Microsoft.Shutdown.OnWindowClosing_MaybeClearBrowsingDataOnExit
+0:00:56 Microsoft.Shutdown.OnWindowClosing_ClearBrowsingDataOnExitNotInProgress
+0:00:56 Microsoft.Shutdown.OnWindowClosingPostClearBrowsingData_NoBrowsingDataCleared
+0:00:56 Microsoft.Shutdown.OnWindowClosingPostClearBrowsingData_ShouldStartShutdown
+0:00:56 Microsoft.Shutdown.OnShutdownStarting
+0:00:56 Widget Closed: BrowserWidget
+0:00:56 Microsoft.UnloadController.TabStripEmpty
+0:00:56 Microsoft.UnloadController.HasCompletedUnloadProcessing_True
+0:00:56 Microsoft.Shutdown.OnWindowClosing
+0:00:56 Microsoft.Shutdown.OnWindowClosing_DeleteScheduled
+0:00:56 Microsoft.Last_Browser_Removed
+0:00:56 Microsoft.Shutdown.ShutdownIfNoBrowsers
+0:00:00 Startup
+0:00:00 Microsoft.DeleteProfileHelper.CleanUpEphemeralProfiles
+0:00:00 Microsoft.DeleteProfileHelper.CleanUpDeletedProfiles
+0:00:00 Microsoft.NewBrowser_Normal
+0:00:00 Microsoft.BrowserList.AddBrowser
+0:00:00 Browser1 Insert active Tab1 at 0
+0:00:00 Tab1 AddInfobar43
+0:00:00 Tab1 FinishNav1
+0:00:00 Tab1 PageLoad
+0:00:00 Tab1 StartNav2 #typed
+0:00:00 Tab1 FinishNav2
+0:00:01 Tab1 PageLoad
+0:00:01 Memory Pressure: Moderate
+0:00:02 Tab1 StartNav3 #renderer-user #link
+0:00:03 Tab1 FinishNav3
+0:00:07 Tab1 PageLoad
+0:00:11 Memory Pressure: Moderate
+0:00:22 Memory Pressure: Moderate
+0:00:31 Tab1 StartNav4 #typed
+0:00:31 Tab1 FinishNav4
+0:00:32 Memory Pressure: Moderate
+0:00:32 Tab1 PageLoad
+0:00:35 Tab1 StartNav5 #renderer-user #link
+0:00:35 Tab1 FinishNav5
+0:00:35 Tab1 StartNav6 #renderer-user #link
+0:00:35 Tab1 FinishNav6
+0:00:35 Widget Closed: TooltipAura
+0:00:42 Memory Pressure: Moderate
+0:00:42 Memory Pressure: None
+0:00:44 Memory Pressure: Moderate
+0:00:54 Memory Pressure: Moderate
+0:01:04 Memory Pressure: Moderate
+0:01:06 Memory Pressure: None
+0:01:20 Memory Pressure: Moderate
+0:01:30 Memory Pressure: Moderate
+0:01:40 Memory Pressure: Moderate
+0:01:50 Memory Pressure: Moderate
+0:02:00 Memory Pressure: Moderate
+0:02:10 Memory Pressure: Moderate
+0:02:20 Memory Pressure: Moderate
+0:02:30 Memory Pressure: Moderate
+0:02:40 Memory Pressure: Moderate
+0:02:50 Memory Pressure: Moderate
+0:03:00 Memory Pressure: Moderate
+0:03:10 Memory Pressure: Moderate
+0:03:20 Memory Pressure: Moderate
+0:03:30 Memory Pressure: Moderate
+0:03:40 Memory Pressure: Moderate
+0:03:44 Memory Pressure: None
+0:03:46 Memory Pressure: Moderate
+0:03:56 Memory Pressure: Moderate
+0:03:59 Widget Closed: StatusBubble
+0:04:06 Memory Pressure: Moderate
+0:04:16 Memory Pressure: Moderate
+0:04:26 Memory Pressure: Moderate
+0:04:36 Memory Pressure: Moderate
+0:04:46 Memory Pressure: Moderate
+0:04:56 Memory Pressure: Moderate
+0:05:06 Memory Pressure: Moderate
+0:05:16 Widget Closed: StatusBubble
+0:05:16 Memory Pressure: Moderate
+0:05:26 Memory Pressure: Moderate
+0:05:36 Memory Pressure: Moderate
+0:05:46 Memory Pressure: Moderate
+0:05:50 Tab1 StartNav7 #renderer-user #link
+0:05:50 Tab1 FinishNav7
+0:05:53 Tab1 StartNav8 #renderer-script #link
+0:05:53 Tab1 FinishNav8
+0:05:56 Memory Pressure: Moderate
+0:06:02 Tab1 StartNav9 #renderer-user #link
+0:06:03 Tab1 FinishNav9
+0:06:04 Tab1 StartNav10 #renderer-script #link
+0:06:04 Tab1 FinishNav10
+0:06:04 Tab1 PageLoad
+0:06:06 Memory Pressure: Moderate
+0:06:12 Widget Closed: StatusBubble
+0:06:16 Memory Pressure: Moderate
+0:06:26 Memory Pressure: Moderate
+0:06:36 Memory Pressure: Moderate
+0:06:46 Memory Pressure: Moderate
+0:06:57 Memory Pressure: Moderate
+0:07:07 Memory Pressure: Moderate
+0:07:17 Memory Pressure: Moderate
+0:07:27 Memory Pressure: Moderate
+0:07:37 Memory Pressure: Moderate
+0:07:47 Memory Pressure: Moderate
+0:07:57 Memory Pressure: Moderate
+0:08:07 Memory Pressure: Moderate
+0:08:17 Memory Pressure: Moderate
+0:08:27 Memory Pressure: Moderate
+0:08:37 Memory Pressure: Moderate
+0:08:47 Memory Pressure: Moderate
+0:08:57 Memory Pressure: Moderate
+0:09:04 Microsoft.UnloadController.IsUnclosableApp_IsNotWebApp

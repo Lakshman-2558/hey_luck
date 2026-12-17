@@ -190,7 +190,18 @@ class AgentExecutor:
                 )
 
                 recovered = False
-                # Rule: NEVER blindly retry destructive actions!
+                failure_category = str(tool_res.metadata.get("failure_category") or "")
+                non_retryable_browser_cats = {
+                    "ambiguous_target",
+                    "stale_element_ref",
+                    "element_disabled",
+                    "click_intercepted",
+                    "wrong_scroll_container",
+                    "input_resolution_failure",
+                    "unauthorized",
+                    "security_gate",
+                }
+                # Rule: NEVER blindly retry destructive actions or deterministic targeting/auth failures!
                 if is_destructive:
                     logger.warning(
                         "[AGENT_EXECUTOR] Step '%s' (%s) unverified/failed and is DESTRUCTIVE. Refusing blind retry.",
@@ -199,6 +210,12 @@ class AgentExecutor:
                     )
                     step_summaries.append(
                         f"Step '{next_step.description}' DESTRUCTIVE REFUSAL TO RETRY: {tool_res.error or tool_res.result}"
+                    )
+                elif failure_category in non_retryable_browser_cats:
+                    logger.info(
+                        "[AGENT_EXECUTOR] Step '%s' failed with category '%s'; skipping identical retry and escalating to strategy replanner.",
+                        next_step.description,
+                        failure_category,
                     )
                 elif self._is_safe_to_retry(next_step.tool_name, next_step.arguments):
                     logger.info(

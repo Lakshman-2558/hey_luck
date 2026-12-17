@@ -406,13 +406,12 @@ def test_l_multi_owner_and_multi_session_concurrent_isolation_and_profile_dirs(
         db_path=db_file,
     )
 
-    # Profile directory isolation verification on real PlaywrightEdgeDriver paths
+    # Unified per-owner browser profile (preserves logins across chats) + isolated download/owner boundaries
     d_default = PlaywrightEdgeDriver(owner_id="alice")
     d_s1 = PlaywrightEdgeDriver(owner_id="alice", session_id="research-1")
     d_s2 = PlaywrightEdgeDriver(owner_id="alice", session_id="booking-2")
     d_bob = PlaywrightEdgeDriver(owner_id="bob", session_id="research-1")
-    assert d_default._user_data_dir != d_s1._user_data_dir
-    assert d_s1._user_data_dir != d_s2._user_data_dir
+    assert d_default._user_data_dir == d_s1._user_data_dir == d_s2._user_data_dir
     assert d_s1._user_data_dir != d_bob._user_data_dir
     assert d_s1._download_dir != d_s2._download_dir
     d_default.close()

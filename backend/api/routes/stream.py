@@ -305,6 +305,15 @@ async def websocket_stream_endpoint(websocket: WebSocket) -> None:
                 meta = ACTIVE_QUEUE_META.get(outbound_queue)
                 if meta is not None:
                     meta["session_id"] = bound_session_id
+                if bound_session_id:
+                    try:
+                        from backend.voice.desktop_voice_session import get_desktop_voice_controller
+                        get_desktop_voice_controller().bind_session(
+                            bound_session_id,
+                            client_id=bound_client_id,
+                        )
+                    except Exception:
+                        pass
 
             # Audio Chunk
             elif msg_type == "audio_chunk":

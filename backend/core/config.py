@@ -8,6 +8,7 @@ different secrets.
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import AliasChoices, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Project root: Hey Luck/  (backend/core/config.py → parents[2])
@@ -37,10 +38,41 @@ class Settings(BaseSettings):
 
     # Cloud AI Provider Configuration
     cloud_provider: str = "gemini"
-    cloud_model: str = "gemini-3.5-flash-lite"
+    cloud_model: str = ""
     cloud_api_key: str = ""
     cloud_base_url: str = ""
     cloud_timeout_sec: float = 45.0
+
+    # Capability-Based Model Profile Configuration (Phase 1)
+    fast_chat_provider: str = "auto"
+    fast_chat_model: str = ""
+    fast_chat_temperature: float = 0.7
+    fast_chat_timeout_sec: float = 20.0
+    fast_chat_max_tokens: int | None = None
+
+    reasoning_provider: str = "cloud"
+    reasoning_model: str = ""
+    reasoning_temperature: float = 0.2
+    reasoning_timeout_sec: float = 45.0
+    reasoning_max_tokens: int | None = None
+
+    coding_provider: str = "cloud"
+    coding_model: str = ""
+    coding_temperature: float = 0.1
+    coding_timeout_sec: float = 45.0
+    coding_max_tokens: int | None = None
+
+    vision_provider: str = "cloud"
+    vision_model: str = ""
+    vision_temperature: float = 0.2
+    vision_timeout_sec: float = 45.0
+    vision_max_tokens: int | None = None
+
+    general_provider: str = "auto"
+    general_model: str = ""
+    general_temperature: float = 0.5
+    general_timeout_sec: float = 30.0
+    general_max_tokens: int | None = None
 
     # Storage & Workspace Configuration
     data_dir: str = "data"
@@ -53,7 +85,10 @@ class Settings(BaseSettings):
     ssl_certfile: str = ""
     ssl_keyfile: str = ""
     mobile_enabled: bool = True
-    mobile_api_key: str = ""
+    mobile_api_key: str = Field(
+        default="",
+        validation_alias=AliasChoices("HEY_LUCK_API_KEY", "MOBILE_API_KEY", "mobile_api_key"),
+    )
     cors_origins: str = ""
 
     api_host: str = "127.0.0.1"
@@ -105,11 +140,26 @@ class Settings(BaseSettings):
     camera_index: int = 0
 
     # Persistent Browser Agent Configuration (Priority Task 2.2)
-    browser_channel: str = "msedge"  # msedge | chrome | chromium
-    browser_user_data_dir: str = ""  # Optional custom user data dir; defaults to data/browser_profile/<owner>
-    browser_profile_dir: str = ""  # Optional profile subfolder inside user_data_dir (e.g. Default, Profile 1)
-    browser_cdp_url: str = ""  # Optional CDP endpoint (e.g. http://127.0.0.1:9222) to attach to open browser
-    browser_headless: bool = False
+    browser_channel: str = Field(
+        default="msedge",
+        validation_alias=AliasChoices("HEY_LUCK_BROWSER_CHANNEL", "BROWSER_CHANNEL", "browser_channel"),
+    )  # msedge | chrome | chromium
+    browser_user_data_dir: str = Field(
+        default="",
+        validation_alias=AliasChoices("HEY_LUCK_BROWSER_USER_DATA_DIR", "BROWSER_USER_DATA_DIR", "browser_user_data_dir"),
+    )  # Optional custom user data dir; defaults to data/browser_profile/<owner>
+    browser_profile_dir: str = Field(
+        default="",
+        validation_alias=AliasChoices("HEY_LUCK_BROWSER_PROFILE_DIR", "BROWSER_PROFILE_DIR", "browser_profile_dir"),
+    )  # Optional profile subfolder inside user_data_dir (e.g. Default, Profile 1)
+    browser_cdp_url: str = Field(
+        default="",
+        validation_alias=AliasChoices("HEY_LUCK_BROWSER_CDP_URL", "BROWSER_CDP_URL", "browser_cdp_url"),
+    )  # Optional CDP endpoint (e.g. http://127.0.0.1:9222) to attach to open browser
+    browser_headless: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("HEY_LUCK_BROWSER_HEADLESS", "BROWSER_HEADLESS", "browser_headless"),
+    )
 
     # Indian Railway Train Tracking Configuration
     rapidapi_key: str = ""
@@ -120,6 +170,19 @@ class Settings(BaseSettings):
     train_stale_threshold_seconds: float = 900.0
     train_expired_threshold_seconds: float = 2700.0
     train_provider_timeout_seconds: float = 4.0
+
+    @model_validator(mode="after")
+    def _sync_single_env_defaults(self) -> "Settings":
+        """Keep GEMINI_MODEL and CLOUD_MODEL consistent when only one is set in .env."""
+        cloud_name = (self.cloud_provider or "gemini").strip().lower()
+        clean_cloud = (self.cloud_model or "").strip()
+        clean_gemini = (self.gemini_model or "").strip()
+        if cloud_name == "gemini":
+            if not clean_cloud:
+                self.cloud_model = clean_gemini or "gemini-3.5-flash-lite"
+            elif "gemini_model" not in self.model_fields_set and clean_cloud:
+                self.gemini_model = clean_cloud
+        return self
 
     @property
     def gemini_configured(self) -> bool:

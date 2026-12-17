@@ -2558,6 +2558,21 @@
   }
   window.addEventListener("pagehide", function () {
     stopDeviceHeartbeat(true);
+    clearTimeout(reconnectTimer);
+    clearInterval(wsPingInterval);
+    if (ws) {
+      try {
+        ws.onclose = null;
+        ws.onerror = null;
+        ws.close(1000, "pagehide");
+      } catch (e) { }
+      ws = null;
+    }
+  });
+  window.addEventListener("pageshow", function (evt) {
+    if (evt && evt.persisted && authToken) {
+      connectWebSocket();
+    }
   });
 
   // Conversations Management Drawer & Modals

@@ -34,7 +34,23 @@ from backend.memory.ranking.conflict_resolver import MemoryConflictResolver
 from backend.memory.short_term.session_manager import SessionManager
 from backend.memory.storage.session_repository import SessionRepository
 from backend.memory.storage.storage import MemoryRepository
-from backend.ai import AIProvider, AIProviderError, get_ai_manager
+from backend.ai import (
+    AIProvider,
+    AIProviderError,
+    IntentCategory,
+    IntentRoute,
+    IntentRouter,
+    ModelProfileName,
+    TaskClassification,
+    TaskRouter,
+    TransactionalContext,
+    build_routing_kwargs,
+    build_transactional_context,
+    get_ai_manager,
+    is_retry_or_continue_cue,
+    merge_transactional_clarification,
+    select_tool_declarations,
+)
 from backend.memory.retrieval.retriever import MemoryRetrievalService
 from backend.security.token_auth import resolve_auth_device_id, resolve_session_owner
 from backend.tools.execution_context import ExecutionContext
@@ -130,6 +146,9 @@ class ChatOrchestrator:
         )
         self._last_tools_executed: list[str] = []
         self._tools_by_session: dict[str, list[str]] = {}
+        self._last_intent_route: IntentRoute | None = None
+        self._routes_by_session: dict[str, IntentRoute] = {}
+        self._transactional_by_session: dict[str, dict[str, Any]] = {}
         self._last_session_id: str = "default"
         self._fallback_pending_confirmations: dict[str, dict[str, Any]] = {}
         self._task_mgr: TaskStateManager = task_state_manager or TaskStateManager(
@@ -502,6 +521,13 @@ class ChatOrchestrator:
             recent_history = self._session_mgr.get_recent_history(limit=8, session_id=session_id)
             if recent_history and recent_history[-1].get("content") == cleaned:
                 recent_history = recent_history[:-1]
+            recent_history = [
+                t for t in recent_history
+                if not (
+                    str(t.get("role") or "").strip().lower() != "user"
+                    and self._looks_like_malformed_tool_json(str(t.get("content") or ""))
+                )
+            ]
         except Exception as exc:
             logger.exception("SessionManager failed to retrieve recent history: %s", exc)
             recent_history = (history or [])[-8:]
@@ -549,10 +575,22 @@ class ChatOrchestrator:
         except Exception as cam_exc:
             logger.debug("Failed attaching camera observation to memory brief: %s", cam_exc)
 
+        browser_brief = ""
+        active_browser = False
         try:
             from backend.browser.session_manager import get_browser_session_manager
             br_mgr = get_browser_session_manager()
             br_mgr.update_goal_for_user_turn(cleaned, session_id=session_id, owner_id=owner_id)
+            b_state = br_mgr.get_state(session_id=session_id, owner_id=owner_id)
+            if b_state is not None:
+                b_status = str(getattr(b_state.status, "value", b_state.status)).lower()
+                active_browser = b_status in (
+                    "executing",
+                    "waiting_for_user",
+                    "waiting_confirmation",
+                    "paused",
+                    "blocked",
+                )
             browser_brief = br_mgr.format_context_brief(
                 session_id=session_id,
                 owner_id=owner_id,
@@ -661,7 +699,52 @@ class ChatOrchestrator:
         except Exception:
             pass
 
-        tool_declarations = self._get_tool_declarations_for_provider()
+        turn_route = self._route_turn(
+            effective_request,
+            session_id=session_id,
+            active_browser=active_browser,
+            resumed_task=resumed_task,
+            recent_history=recent_history,
+            memory_brief=memory_brief,
+            sec_mgr=sec_mgr,
+            owner_id=owner_id,
+        )
+
+        # Clarify missing user preferences before invoking tools or inventing assumptions
+        if turn_route.needs_clarification:
+            question = (turn_route.clarification_prompt or "Could you share a few more details before I proceed?").strip()
+            if turn_route.transactional_context is not None:
+                self._sync_transactional_context(
+                    session_id,
+                    owner_id,
+                    task_rec,
+                    turn_route.transactional_context,
+                )
+            self._task_mgr.mark_waiting_for_input(task_rec.task_id, question)
+            self._set_tools_executed(session_id, [])
+            self._record_assistant_turn(
+                session_id,
+                question,
+                owner_id=owner_id,
+                client_message_id=client_message_id,
+                clarification_pending=True,
+            )
+            return question
+
+        if turn_route.transactional_context is not None and turn_route.transactional_context.workflow_type != "none":
+            self._sync_transactional_context(
+                session_id,
+                owner_id,
+                task_rec,
+                turn_route.transactional_context,
+            )
+        elif not active_browser:
+            self._clear_unrelated_transactional_context(session_id, cleaned)
+
+        tool_declarations = self._get_tool_declarations_for_provider(
+            classification=turn_route,
+            blackout_active=bool(getattr(sec_mgr, "is_blackout", False)),
+        )
         response_text: str | None = None
         function_calls: list[dict[str, Any]] = []
         generation_exc: Exception | None = None
@@ -672,6 +755,11 @@ class ChatOrchestrator:
                 history=recent_history,
                 memory_brief=memory_brief,
                 tools=tool_declarations if tool_declarations else None,
+                **self._build_routing_kwargs(
+                    profile=turn_route.selected_profile,
+                    task_category=turn_route.task_category,
+                    tools_required=turn_route.tools_required,
+                ),
             )
             if isinstance(ai_res, tuple):
                 response_text, function_calls = ai_res
@@ -685,6 +773,45 @@ class ChatOrchestrator:
             except Exception:
                 generation_exc = type(exc)(sanitized_err)
             logger.warning("AI reply generation failed, attempting rule-based agent orchestrator: %s", sanitized_err)
+
+        # Recover or suppress raw JSON tool-call text if the model emitted JSON instead of native function calls
+        if not function_calls and isinstance(response_text, str) and response_text.strip():
+            parsed_calls, is_malformed_json = self._recover_text_tool_calls(response_text, tool_declarations)
+            if parsed_calls:
+                function_calls = parsed_calls
+                response_text = None
+            elif is_malformed_json:
+                response_text = None
+                try:
+                    retry_prompt = (
+                        f"{effective_request}\n\n"
+                        "[System note: Your previous draft contained raw JSON instead of a tool call. "
+                        "Invoke the required tool via native function calling now, or reply in plain natural language without JSON.]"
+                    )
+                    retry_res = self._provider.generate_reply(
+                        retry_prompt,
+                        history=recent_history,
+                        memory_brief=memory_brief,
+                        tools=tool_declarations if tool_declarations else None,
+                        **self._build_routing_kwargs(
+                            profile=turn_route.selected_profile,
+                            task_category=turn_route.task_category,
+                            tools_required=turn_route.tools_required,
+                        ),
+                    )
+                    r_txt, r_calls = retry_res if isinstance(retry_res, tuple) else (retry_res, [])
+                    if r_calls:
+                        function_calls = r_calls
+                        response_text = r_txt
+                    elif isinstance(r_txt, str) and r_txt.strip():
+                        p2, bad2 = self._recover_text_tool_calls(r_txt, tool_declarations)
+                        if p2:
+                            function_calls = p2
+                            response_text = None
+                        elif not bad2:
+                            response_text = r_txt
+                except Exception as retry_exc:
+                    logger.debug("Malformed tool-JSON retry failed cleanly: %s", retry_exc)
 
         # Fallback to AgentOrchestrator if AI provider failed or produced nothing
         if not function_calls and not response_text:
@@ -757,6 +884,8 @@ class ChatOrchestrator:
                         client_message_id=client_message_id,
                     )
                     return interrupted
+                if not tool_declarations:
+                    tool_declarations = self._get_tool_declarations_for_provider(force_all=True)
                 cont_text, cont_calls, agent_reply = self._continue_after_acknowledgment(
                     user_request=effective_request,
                     acknowledgment_text=ack_text,
@@ -926,10 +1055,22 @@ class ChatOrchestrator:
                 # Attach authoritative per-utterance language policy (Roman Telugu default for Telugu)
                 memory_brief += "\n\n" + build_turn_language_directive(cleaned, language)
 
+                browser_brief = ""
+                active_browser = False
                 try:
                     from backend.browser.session_manager import get_browser_session_manager
                     br_mgr = get_browser_session_manager()
                     br_mgr.update_goal_for_user_turn(cleaned, session_id=sid, owner_id=owner_id)
+                    b_state = br_mgr.get_state(session_id=sid, owner_id=owner_id)
+                    if b_state is not None:
+                        b_status = str(getattr(b_state.status, "value", b_state.status)).lower()
+                        active_browser = b_status in (
+                            "executing",
+                            "waiting_for_user",
+                            "waiting_confirmation",
+                            "paused",
+                            "blocked",
+                        )
                     browser_brief = br_mgr.format_context_brief(
                         session_id=sid,
                         owner_id=owner_id,
@@ -942,11 +1083,62 @@ class ChatOrchestrator:
                 task_rec = resumed_task or self._task_mgr.start_task(sid, cleaned, owner_id=owner_id)
                 self._task_mgr.mark_running(task_rec.task_id)
 
+            stream_route = self._route_turn(
+                effective_request,
+                session_id=sid,
+                active_browser=active_browser,
+                resumed_task=resumed_task,
+                recent_history=recent_history,
+                memory_brief=memory_brief,
+                sec_mgr=sec_mgr,
+                owner_id=owner_id,
+            )
+            if stream_route.needs_clarification:
+                question = (stream_route.clarification_prompt or "Could you share a few more details before I proceed?").strip()
+                with lock:
+                    if stream_route.transactional_context is not None:
+                        self._sync_transactional_context(
+                            sid,
+                            owner_id,
+                            task_rec,
+                            stream_route.transactional_context,
+                        )
+                    self._task_mgr.mark_waiting_for_input(task_rec.task_id, question)
+                    try:
+                        self._record_assistant_turn(
+                            sid,
+                            question,
+                            owner_id=owner_id,
+                            client_message_id=client_message_id,
+                            clarification_pending=True,
+                        )
+                    except Exception as exc:
+                        logger.exception("SessionManager failed to add stream clarification: %s", exc)
+                    self._persist_session_context(sid, owner_id)
+                yield question
+                return
+
+            if stream_route.transactional_context is not None and stream_route.transactional_context.workflow_type != "none":
+                with lock:
+                    self._sync_transactional_context(
+                        sid,
+                        owner_id,
+                        task_rec,
+                        stream_route.transactional_context,
+                    )
+            elif not active_browser:
+                with lock:
+                    self._clear_unrelated_transactional_context(sid, cleaned)
+
             full_reply_parts: list[str] = []
             for text_chunk in self._provider.generate_reply_stream(
                 effective_request,
                 history=recent_history,
                 memory_brief=memory_brief,
+                **self._build_routing_kwargs(
+                    profile=stream_route.selected_profile,
+                    task_category=stream_route.task_category,
+                ),
             ):
                 full_reply_parts.append(text_chunk)
                 yield text_chunk
@@ -975,7 +1167,12 @@ class ChatOrchestrator:
                         self._persist_session_context(sid, owner_id)
                         return
                     if eval_res.turn_status == "NEEDS_CONTINUATION":
-                        tool_declarations = self._get_tool_declarations_for_provider()
+                        has_scoped_domains = bool(getattr(stream_route, "relevant_tool_domains", ()))
+                        tool_declarations = self._get_tool_declarations_for_provider(
+                            classification=stream_route if has_scoped_domains else None,
+                            force_all=not has_scoped_domains,
+                            blackout_active=bool(getattr(sec_mgr, "is_blackout", False)),
+                        )
                         self._task_mgr.mark_running(task_rec.task_id, acknowledgment=full_text)
                         cont_text, cont_calls, agent_reply = self._continue_after_acknowledgment(
                             user_request=effective_request,
@@ -1068,13 +1265,197 @@ class ChatOrchestrator:
             logger.warning("Primary sanitizer raised an error (%s); applying SecretSanitizer fallback.", exc)
             return SecretSanitizer.sanitize_text(text)
 
-    def _get_tool_declarations_for_provider(self) -> list[dict[str, Any]]:
-        """Resolve tool declarations matching the active provider schema (or empty if unsupported)."""
+    def _build_routing_kwargs(
+        self,
+        *,
+        profile: ModelProfileName | None = None,
+        task_category: str | None = None,
+        tools_required: bool | None = None,
+    ) -> dict[str, Any]:
+        """Pass routing metadata only when the active provider supports model routing."""
+        return build_routing_kwargs(
+            self._provider,
+            profile=profile,
+            task_category=task_category,
+            tools_required=tools_required,
+        )
+
+    @property
+    def last_intent_route(self) -> IntentRoute | None:
+        """Return the most recent structured IntentRoute across sessions."""
+        return self._last_intent_route
+
+    def get_last_intent_route(self, session_id: str | None = None) -> IntentRoute | None:
+        """Return the most recent structured IntentRoute for ``session_id``."""
+        sid = (session_id or "").strip() or "default"
+        return self._routes_by_session.get(sid)
+
+    def _sync_transactional_context(
+        self,
+        session_id: str,
+        owner_id: str,
+        task_rec: TaskExecutionRecord | None,
+        tx_ctx: TransactionalContext,
+    ) -> None:
+        """Persist structured transactional preference provenance across task, execution, and browser contexts."""
+        if task_rec is not None and not tx_ctx.unresolved_task_id:
+            tx_ctx = tx_ctx.model_copy(update={"unresolved_task_id": task_rec.task_id})
+        payload = tx_ctx.model_dump()
+        self._transactional_by_session[session_id] = payload
+        if task_rec is not None:
+            self._task_mgr.set_transactional_context(task_rec.task_id, payload)
+        exec_ctx = ExecutionContext.for_session(session_id)
+        exec_ctx.set_metadata("transactional_context", payload)
+        try:
+            from backend.browser.session_manager import get_browser_session_manager
+
+            b_mgr = get_browser_session_manager()
+            entry = b_mgr.get_entry(session_id=session_id, owner_id=owner_id)
+            if entry is not None:
+                with entry.lock:
+                    entry.state.domain_context["transactional_context"] = payload
+                    if tx_ctx.has_sufficient_details:
+                        if tx_ctx.workflow_type == "food_ordering":
+                            dish_slot = tx_ctx.slots.get("dish")
+                            if dish_slot and dish_slot.confirmed and dish_slot.value:
+                                if dish_slot.value not in entry.state.requested_items:
+                                    entry.state.requested_items = [dish_slot.value]
+                            rest_slot = tx_ctx.slots.get("restaurant")
+                            if rest_slot and rest_slot.confirmed and rest_slot.value:
+                                entry.state.restaurant_context = rest_slot.value
+                        elif tx_ctx.workflow_type == "ecommerce_shopping":
+                            prod_slot = tx_ctx.slots.get("product")
+                            if prod_slot and prod_slot.confirmed and prod_slot.value:
+                                if prod_slot.value not in entry.state.requested_items:
+                                    entry.state.requested_items = [prod_slot.value]
+                            plat_slot = tx_ctx.slots.get("platform")
+                            if plat_slot and plat_slot.confirmed and plat_slot.value:
+                                entry.state.restaurant_context = plat_slot.value
+                        elif tx_ctx.workflow_type == "restaurant_booking":
+                            rest_slot = tx_ctx.slots.get("restaurant")
+                            if rest_slot and rest_slot.confirmed and rest_slot.value:
+                                entry.state.restaurant_context = rest_slot.value
+                    entry.state.touch()
+                    b_mgr._save_entry_locked(entry)
+        except Exception:
+            pass
+
+    def _get_active_transactional_context(
+        self,
+        session_id: str,
+        *,
+        owner_id: str = "local",
+        task_rec: TaskExecutionRecord | None = None,
+    ) -> dict[str, Any] | None:
+        if task_rec is not None and getattr(task_rec, "transactional_context", None):
+            return dict(task_rec.transactional_context)
+        cached = self._transactional_by_session.get(session_id)
+        if isinstance(cached, dict) and cached:
+            return dict(cached)
+        meta_tx = ExecutionContext.for_session(session_id).get_metadata("transactional_context")
+        if isinstance(meta_tx, dict) and meta_tx:
+            return dict(meta_tx)
+        try:
+            from backend.browser.session_manager import get_browser_session_manager
+
+            b_state = get_browser_session_manager().get_state(session_id=session_id, owner_id=owner_id)
+            if b_state is not None:
+                b_tx = b_state.domain_context.get("transactional_context")
+                if isinstance(b_tx, dict) and b_tx:
+                    return dict(b_tx)
+        except Exception:
+            pass
+        return None
+
+    def _clear_unrelated_transactional_context(self, session_id: str, cleaned: str) -> None:
+        from backend.ai.routing import _BROWSER_CONTEXT_REF_RE, _FOLLOWUP_CUE_RE
+
+        if is_retry_or_continue_cue(cleaned) or _FOLLOWUP_CUE_RE.search(cleaned) or _BROWSER_CONTEXT_REF_RE.search(cleaned):
+            return
+        self._transactional_by_session.pop(session_id, None)
+        ExecutionContext.for_session(session_id).set_metadata("transactional_context", None)
+
+    def _route_turn(
+        self,
+        effective_request: str,
+        *,
+        session_id: str,
+        active_browser: bool,
+        resumed_task: TaskExecutionRecord | None,
+        recent_history: list[dict[str, str]] | None,
+        memory_brief: str,
+        sec_mgr: Any | None,
+        owner_id: str = "local",
+    ) -> IntentRoute:
+        """Classify turn via centralized IntentRouter while preserving active continuity safely."""
+        fmt = getattr(self._provider, "tool_schema_format", "gemini")
+        schema_format = "openai" if (isinstance(fmt, str) and fmt.strip().lower() == "openai") else "gemini"
+        sec_blackout = bool(getattr(sec_mgr, "is_blackout", False))
+
+        prior_route = self._routes_by_session.get(session_id)
+        active_task_domains: tuple[str, ...] = ()
+        if resumed_task is not None and prior_route is not None:
+            active_task_domains = prior_route.relevant_tool_domains
+
+        active_tx = self._get_active_transactional_context(
+            session_id,
+            owner_id=owner_id,
+            task_rec=resumed_task,
+        )
+        # Never carry stale food/product slots into a brand-new generic request unless resuming/following up
+        if resumed_task is None and active_tx is not None:
+            from backend.ai.routing import _BROWSER_CONTEXT_REF_RE, _FOLLOWUP_CUE_RE, _GENERIC_FOOD_ORDER_RE
+            is_followup_msg = (
+                is_retry_or_continue_cue(effective_request)
+                or bool(_FOLLOWUP_CUE_RE.search(effective_request))
+                or bool(_BROWSER_CONTEXT_REF_RE.search(effective_request))
+            )
+            if _GENERIC_FOOD_ORDER_RE.search(effective_request) or not is_followup_msg:
+                active_tx = None
+
+        route = IntentRouter.route(
+            effective_request,
+            operation="reply",
+            has_browser_activity=active_browser,
+            resumed_task=(resumed_task is not None),
+            active_task_domains=active_task_domains,
+            active_transactional_context=active_tx,
+            history=recent_history,
+            context_brief=memory_brief,
+            security_blackout=sec_blackout,
+            registry=self._tool_registry,
+            schema_format=schema_format,
+        )
+        route = IntentRouter.disambiguate_with_provider(
+            route,
+            text=effective_request,
+            provider=self._provider,
+        )
+        self._last_intent_route = route
+        self._routes_by_session[session_id] = route
+        return route
+
+    def _get_tool_declarations_for_provider(
+        self,
+        *,
+        classification: IntentRoute | TaskClassification | None = None,
+        force_all: bool = False,
+        blackout_active: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Resolve tool declarations matching the active provider schema (scoped when routed)."""
         supports_tools = getattr(self._provider, "supports_tools", True)
         if supports_tools is False:
             return []
         fmt = getattr(self._provider, "tool_schema_format", "gemini")
-        if isinstance(fmt, str) and fmt.strip().lower() == "openai":
+        schema_format = "openai" if (isinstance(fmt, str) and fmt.strip().lower() == "openai") else "gemini"
+        if classification is not None and not force_all:
+            return select_tool_declarations(
+                self._tool_registry,
+                classification,
+                schema_format=schema_format,
+                blackout_active=blackout_active,
+            )
+        if schema_format == "openai":
             return self._tool_registry.get_openai_declarations()
         return self._tool_registry.get_gemini_declarations()
 
@@ -1098,6 +1479,27 @@ class ChatOrchestrator:
                 on_acknowledgment(cleaned_ack)
             except Exception as exc:
                 logger.debug("on_acknowledgment callback failed safely: %s", exc)
+
+    @staticmethod
+    def _looks_like_malformed_tool_json(text: str | None) -> bool:
+        from backend.ai.providers.cloud_gemini import looks_like_text_tool_call
+
+        return looks_like_text_tool_call(text)
+
+    def _recover_text_tool_calls(
+        self,
+        text: str | None,
+        tool_declarations: list[dict[str, Any]] | None,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        from backend.ai.providers.cloud_gemini import (
+            _collect_declared_tool_names,
+            parse_text_tool_calls,
+        )
+
+        allowed = _collect_declared_tool_names(tool_declarations)
+        if not allowed and getattr(self, "_tool_registry", None) is not None:
+            allowed = {s.name for s in self._tool_registry.list_schemas()}
+        return parse_text_tool_calls(text, allowed if allowed else None)
 
     @staticmethod
     def _is_affirmative_text(lower_msg: str) -> bool:
@@ -1348,14 +1750,25 @@ class ChatOrchestrator:
         language: str | None,
         client_message_id: str | None,
     ) -> tuple[TaskExecutionRecord | None, str, str | None]:
-        """Resolve WAITING_FOR_INPUT task: resume clarifications, cancel on stop, or supersede on new goal."""
+        """Resolve WAITING_FOR_INPUT & retryable tasks safely without inventing preferences or hijacking unrelated chat."""
+        retry_cue = is_retry_or_continue_cue(cleaned)
         resumed_task: TaskExecutionRecord | None = self._task_mgr.get_waiting_task(session_id)
+        resumed_from_failed = False
+
+        if resumed_task is None and retry_cue:
+            candidate = self._task_mgr.get_retryable_task(session_id)
+            if candidate is not None:
+                resumed_task = candidate
+                resumed_from_failed = candidate.state == TaskState.FAILED
+
         if resumed_task is None:
             return None, cleaned, None
 
         lower_follow = cleaned.lower().strip(" .!?,:;")
         if lower_follow in ("cancel", "stop", "abort", "never mind", "forget it"):
             self._task_mgr.cancel_active_task(session_id, reason="Cancelled by user.")
+            self._transactional_by_session.pop(session_id, None)
+            ExecutionContext.for_session(session_id).set_metadata("transactional_context", None)
             try:
                 from backend.browser.session_manager import get_browser_session_manager
                 get_browser_session_manager().mark_cancelled(
@@ -1375,7 +1788,99 @@ class ChatOrchestrator:
             )
             return None, cleaned, reply
 
-        # Distinguish a superseding new goal (e.g. "Order Pav Bhaji") from a genuine clarification answer
+        prior_tx_raw = self._get_active_transactional_context(
+            session_id,
+            owner_id=owner_id,
+            task_rec=resumed_task,
+        )
+
+        # Build saved-memory suggestions brief cleanly if any preferences exist
+        mem_brief_for_clar = ""
+        try:
+            ctx_data = self._context_mgr.retrieve_context(resumed_task.user_request or cleaned)
+            mem_list = ctx_data.get("memories", [])
+            if mem_list:
+                mem_brief_for_clar = _format_context_brief(self._profiles.get(), mem_list)
+        except Exception:
+            mem_brief_for_clar = ""
+
+        # If this is a retry/continue cue ("try again", "continue", "proceed", "do it now", "retry"):
+        # NEVER bypass unresolved preference clarification!
+        if retry_cue:
+            tx_check, retry_clar_prompt = build_transactional_context(
+                resumed_task.user_request,
+                context_brief=mem_brief_for_clar,
+                active_context=prior_tx_raw,
+            )
+            if tx_check.workflow_type != "none" and not tx_check.has_sufficient_details:
+                question = (retry_clar_prompt or resumed_task.clarification_question or "What food or details would you like me to use?").strip()
+                self._sync_transactional_context(session_id, owner_id, resumed_task, tx_check)
+                if resumed_from_failed:
+                    self._task_mgr.resume_task(resumed_task.task_id, allow_failed=True)
+                self._task_mgr.mark_waiting_for_input(resumed_task.task_id, question)
+                self._set_tools_executed(session_id, [])
+                self._record_user_turn(session_id, cleaned, owner_id=owner_id, client_message_id=client_message_id)
+                self._record_assistant_turn(
+                    session_id,
+                    question,
+                    owner_id=owner_id,
+                    client_message_id=client_message_id,
+                    clarification_pending=True,
+                )
+                return None, cleaned, question
+
+            resumed = self._task_mgr.resume_task(resumed_task.task_id, allow_failed=resumed_from_failed)
+            if resumed is not None:
+                resumed_task = resumed
+                if tx_check.workflow_type != "none":
+                    self._sync_transactional_context(session_id, owner_id, resumed_task, tx_check)
+                eff_req = (
+                    f"Original request: {resumed_task.user_request}\n"
+                    f"User retry instruction: {cleaned}"
+                )
+                return resumed_task, eff_req, None
+            return None, cleaned, None
+
+        # Detect unrelated new conversation / task (e.g. "What is 2 + 2?", "Track my train", "Thanks!")
+        # so it does NOT hijack or resume an old waiting transactional task.
+        prior_suggestions = list((prior_tx_raw or {}).get("suggested_preferences") or [])
+        is_yes_no_to_suggestion = bool(
+            prior_suggestions
+            and lower_follow in ("yes", "yeah", "yep", "sure", "ok", "okay", "that one", "same", "yes please", "sure thing")
+        )
+        if not is_yes_no_to_suggestion:
+            cand_route = IntentRouter.route(cleaned)
+            non_tx_domains = set(cand_route.relevant_tool_domains) - {"browser"}
+            is_unrelated_intent = bool(
+                non_tx_domains
+                or cand_route.primary_intent
+                in (
+                    IntentCategory.INFORMATION_RETRIEVAL,
+                    IntentCategory.CODING,
+                    IntentCategory.VISION,
+                    IntentCategory.DOCUMENT_PROCESSING,
+                    IntentCategory.RESEARCH,
+                    IntentCategory.COMPLEX_REASONING,
+                )
+                or (
+                    cand_route.primary_intent == IntentCategory.CONVERSATION
+                    and lower_follow in (
+                        "hi", "hello", "hey", "thanks", "thank you", "ok", "okay",
+                        "bye", "goodbye", "how are you", "who are you", "what is your name", "cool", "great",
+                    )
+                )
+            )
+            # Only treat CONVERSATION fallback as unrelated if it didn't supply a food/booking answer
+            if is_unrelated_intent:
+                self._task_mgr.cancel_active_task(
+                    session_id,
+                    reason=f"Waiting task parked/superseded by unrelated request: {cleaned[:100]}",
+                )
+                self._transactional_by_session.pop(session_id, None)
+                ExecutionContext.for_session(session_id).set_metadata("transactional_context", None)
+                return None, cleaned, None
+
+        # Distinguish a superseding new goal (e.g. "Order Pav Bhaji" vs prior "Order Pizza")
         supersedes = False
         try:
             from backend.browser.session_manager import (
@@ -1385,11 +1890,16 @@ class ChatOrchestrator:
 
             new_items = extract_requested_items_from_text(cleaned)
             prior_req = str(resumed_task.user_request or "")
-            if new_items and not any(items_match_request(it, prior_req) for it in new_items):
+            prior_items = extract_requested_items_from_text(prior_req)
+            if prior_items and new_items and not any(items_match_request(it, prior_req) for it in new_items):
                 supersedes = True
             elif any(
                 lower_follow.startswith(pfx)
-                for pfx in ("actually ", "instead ", "forget that", "new order", "switch to ", "change to ")
+                for pfx in ("forget that", "new order", "switch to ", "change to ")
+            ):
+                supersedes = True
+            elif any(lower_follow.startswith(pfx) for pfx in ("actually ", "instead ")) and (
+                bool(prior_items) or bool(new_items)
             ):
                 supersedes = True
         except Exception:
@@ -1400,7 +1910,49 @@ class ChatOrchestrator:
                 session_id,
                 reason=f"Superseded by new goal: {cleaned[:100]}",
             )
+            self._transactional_by_session.pop(session_id, None)
+            ExecutionContext.for_session(session_id).set_metadata("transactional_context", None)
             return None, cleaned, None
+
+        # Merge progressive clarification onto active TransactionalContext if this is a transactional task
+        tx_prior, _ = build_transactional_context(
+            resumed_task.user_request,
+            context_brief=mem_brief_for_clar,
+            active_context=prior_tx_raw,
+        )
+        if tx_prior.workflow_type != "none":
+            merged_tx, next_clar_prompt = merge_transactional_clarification(
+                tx_prior,
+                cleaned,
+                context_brief=mem_brief_for_clar,
+            )
+            self._sync_transactional_context(session_id, owner_id, resumed_task, merged_tx)
+            if not merged_tx.has_sufficient_details and next_clar_prompt:
+                self._task_mgr.mark_waiting_for_input(resumed_task.task_id, next_clar_prompt)
+                self._set_tools_executed(session_id, [])
+                self._record_user_turn(session_id, cleaned, owner_id=owner_id, client_message_id=client_message_id)
+                self._record_assistant_turn(
+                    session_id,
+                    next_clar_prompt,
+                    owner_id=owner_id,
+                    client_message_id=client_message_id,
+                    clarification_pending=True,
+                )
+                return None, cleaned, next_clar_prompt
+
+            resumed = self._task_mgr.resume_task(resumed_task.task_id)
+            if resumed is not None:
+                resumed_task = resumed
+                confirmed_summary = ", ".join(
+                    f"{k}={v.value}" for k, v in merged_tx.slots.items() if v.confirmed and v.value
+                )
+                q_ctx = f" (Asked: '{resumed_task.clarification_question}')" if resumed_task.clarification_question else ""
+                eff_req = (
+                    f"Original request: {resumed_task.user_request}{q_ctx}\n"
+                    f"Confirmed preferences: {confirmed_summary}\n"
+                    f"User clarification: {cleaned}"
+                )
+                return resumed_task, eff_req, None
 
         resumed = self._task_mgr.resume_task(resumed_task.task_id)
         if resumed is not None:
@@ -1433,7 +1985,14 @@ class ChatOrchestrator:
             f"Assistant response: {assistant_reply}\n"
         )
         try:
-            raw_json = self._provider.generate_structured(eval_prompt, TurnEvaluation)
+            raw_json = self._provider.generate_structured(
+                eval_prompt,
+                TurnEvaluation,
+                **self._build_routing_kwargs(
+                    profile=ModelProfileName.FAST_CHAT,
+                    task_category="turn_evaluation",
+                ),
+            )
             if not isinstance(raw_json, str) or not raw_json.strip():
                 return TurnEvaluation(turn_status="FINAL_ANSWER")
             return TurnEvaluation.model_validate_json(raw_json)
@@ -1468,6 +2027,12 @@ class ChatOrchestrator:
             f"{lang_note}"
         )
 
+        cont_route = TaskRouter.classify(
+            user_request,
+            operation="reply",
+            tools=tool_declarations or None,
+            tools_required=bool(tool_declarations),
+        )
         cont_text: str | None = None
         cont_calls: list[dict[str, Any]] = []
         try:
@@ -1476,6 +2041,11 @@ class ChatOrchestrator:
                 history=history,
                 memory_brief=memory_brief,
                 tools=tool_declarations if tool_declarations else None,
+                **self._build_routing_kwargs(
+                    profile=cont_route.profile,
+                    task_category="continuation",
+                    tools_required=bool(tool_declarations),
+                ),
             )
             if isinstance(res, tuple):
                 cont_text, cont_calls = res
@@ -1802,16 +2372,48 @@ class ChatOrchestrator:
             )
 
             pass_tools = tool_declarations if (tool_declarations and iteration < max_tool_iterations) else None
-            followup_res = self._provider.generate_reply(
-                followup_prompt,
-                history=recent_history,
-                memory_brief=tool_context,
+            followup_route = TaskRouter.classify(
+                user_request,
+                operation="reply",
                 tools=pass_tools,
+                tools_required=bool(pass_tools),
+                has_browser_activity=bool(has_browser_activity or any(str(t).startswith("browser_") for t in all_tools_executed)),
             )
+            try:
+                followup_res = self._provider.generate_reply(
+                    followup_prompt,
+                    history=recent_history,
+                    memory_brief=tool_context,
+                    tools=pass_tools,
+                    **self._build_routing_kwargs(
+                        profile=followup_route.profile,
+                        task_category="tool_followup" if pass_tools else followup_route.task_category,
+                        tools_required=bool(pass_tools),
+                    ),
+                )
+            except AIProviderError as prov_exc:
+                logger.warning("Provider error during tool follow-up: %s", prov_exc)
+                any_tool_failed = True
+                unrecovered_issue = unrecovered_issue or str(prov_exc)
+                function_calls = []
+                response_text = (
+                    "The AI model is temporarily overloaded or unavailable, so I paused execution. "
+                    + (f"Last recorded step: {unrecovered_issue}" if unrecovered_issue else "Please try again shortly.")
+                )
+                break
             if isinstance(followup_res, tuple):
                 response_text, function_calls = followup_res
             else:
                 response_text, function_calls = followup_res, []
+
+            if not function_calls and isinstance(response_text, str) and response_text.strip():
+                parsed_calls, is_malformed_json = self._recover_text_tool_calls(response_text, pass_tools)
+                if parsed_calls:
+                    function_calls = parsed_calls
+                    response_text = None
+                elif is_malformed_json:
+                    unrecovered_issue = unrecovered_issue or "Assistant emitted raw tool JSON instead of executing the action."
+                    response_text = None
 
             # Intelligent recovery continuation when a recoverable browser error leaves LLM promising instead of acting
             is_browser_task = has_browser_activity or any(str(t).startswith("browser_") for t in all_tools_executed)
@@ -1826,7 +2428,7 @@ class ChatOrchestrator:
             ):
                 txt_clean = str(response_text or "").strip()
                 txt_low = txt_clean.lower()
-                is_promise_or_apology = any(
+                is_promise_or_apology = (not txt_clean) or any(
                     p in txt_low
                     for p in ("i'll ", "i will ", "let me ", "going to ", "try again", "fix that", "next step", "recheck")
                 )
@@ -1839,25 +2441,50 @@ class ChatOrchestrator:
                 if is_promise_or_apology:
                     recovery_turns += 1
                     iteration += 1
-                    self._emit_acknowledgment(on_acknowledgment, txt_clean, task_rec.task_id)
+                    if txt_clean:
+                        self._emit_acknowledgment(on_acknowledgment, txt_clean, task_rec.task_id)
                     recovery_prompt = (
                         f"User request: '{user_request}'.\n"
                         f"Executed tool actions:\n" + "\n".join(cumulative_tool_results) + "\n\n"
                         f"Recoverable issue detected: {unrecovered_issue}\n"
-                        "Do NOT stop with another acknowledgment or apology. Call an adaptive recovery tool now "
+                        "Do NOT stop with another acknowledgment, apology, or raw JSON code block. "
+                        "Invoke the next adaptive tool via native function calling now "
                         "(such as browser_inspect, browser_scroll, container-scoped browser_click, or alternative selector) "
-                        "without repeating the exact failed tool arguments."
+                        "without repeating the exact failed tool arguments, or summarize in plain language if complete."
                     )
-                    rec_res = self._provider.generate_reply(
-                        recovery_prompt,
-                        history=recent_history,
-                        memory_brief=tool_context,
-                        tools=pass_tools,
-                    )
+                    try:
+                        rec_res = self._provider.generate_reply(
+                            recovery_prompt,
+                            history=recent_history,
+                            memory_brief=tool_context,
+                            tools=pass_tools,
+                            **self._build_routing_kwargs(
+                                profile=followup_route.profile,
+                                task_category="tool_recovery",
+                                tools_required=bool(pass_tools),
+                            ),
+                        )
+                    except AIProviderError as prov_exc:
+                        logger.warning("Provider error during recovery step: %s", prov_exc)
+                        any_tool_failed = True
+                        unrecovered_issue = unrecovered_issue or str(prov_exc)
+                        function_calls = []
+                        response_text = (
+                            "The AI model is temporarily overloaded or unavailable while recovering the browser step. "
+                            + (f"Last issue: {unrecovered_issue}" if unrecovered_issue else "Please try again shortly.")
+                        )
+                        break
                     if isinstance(rec_res, tuple):
                         response_text, function_calls = rec_res
                     else:
                         response_text, function_calls = rec_res, []
+                    if not function_calls and isinstance(response_text, str) and response_text.strip():
+                        p_rec, bad_rec = self._recover_text_tool_calls(response_text, pass_tools)
+                        if p_rec:
+                            function_calls = p_rec
+                            response_text = None
+                        elif bad_rec:
+                            response_text = None
 
             if function_calls and isinstance(response_text, str) and response_text.strip():
                 self._emit_acknowledgment(on_acknowledgment, response_text.strip(), task_rec.task_id)
@@ -1875,6 +2502,8 @@ class ChatOrchestrator:
             )
             self._task_mgr.mark_failed(task_rec.task_id, response_text)
         else:
+            if isinstance(response_text, str) and self._looks_like_malformed_tool_json(response_text):
+                response_text = None
             if not response_text or not str(response_text).strip():
                 if cumulative_tool_results:
                     if any_tool_failed:

@@ -11,6 +11,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from backend.ai import ModelProfileName, build_routing_kwargs
 from backend.ai.base import AIProvider
 from backend.core.logging import get_logger
 from backend.vision.models import (
@@ -87,7 +88,15 @@ class VisionAnalyzer:
         )
 
         try:
-            raw_res = self._provider.analyze_image(screenshot.image_bytes, prompt)
+            raw_res = self._provider.analyze_image(
+                screenshot.image_bytes,
+                prompt,
+                **build_routing_kwargs(
+                    self._provider,
+                    profile=ModelProfileName.VISION,
+                    task_category="screen_analysis",
+                ),
+            )
             if not raw_res:
                 return None
 
@@ -278,7 +287,16 @@ class VisionAnalyzer:
             user_prompt = (prompt or "").strip() or default_prompt
 
             try:
-                raw_res = self._provider.analyze_image(raw_bytes, user_prompt, mime_type=mime_type)
+                raw_res = self._provider.analyze_image(
+                    raw_bytes,
+                    user_prompt,
+                    mime_type=mime_type,
+                    **build_routing_kwargs(
+                        self._provider,
+                        profile=ModelProfileName.VISION,
+                        task_category="image_analysis",
+                    ),
+                )
                 if raw_res and raw_res.strip():
                     cleaned = raw_res.strip()
                     desc = cleaned

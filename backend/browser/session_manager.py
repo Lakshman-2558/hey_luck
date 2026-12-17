@@ -14,6 +14,10 @@ from backend.browser.backend_adapter import (
     PlaywrightEdgeDriver,
     detect_user_edge_cdp,
 )
+from backend.browser.extension_bridge import (
+    ExtensionEdgeDriver,
+    get_edge_extension_bridge,
+)
 from backend.browser.models import (
     BrowserConnectionMode,
     BrowserConnectionState,
@@ -42,7 +46,12 @@ _ORDINAL_MAP = {
 
 _STOP_ITEM_PHRASES = {
     "yes", "yeah", "yep", "sure", "proceed", "continue", "ok", "okay", "confirm",
-    "do it", "go ahead", "start", "allow", "no", "nope", "cancel", "stop", "abort",
+    "do it", "do it now", "go ahead", "start", "allow", "no", "nope", "cancel", "stop", "abort",
+    "try again", "on try again", "retry", "resume",
+    "food", "some food", "dinner", "lunch", "breakfast", "meal", "meals", "snack", "snacks",
+    "something", "anything", "something to eat", "something spicy", "something mild",
+    "restaurant", "a restaurant", "table", "a table", "swiggy", "zomato", "blinkit", "zepto",
+    "instamart", "ubereats", "doordash", "amazon", "flipkart", "myntra", "ajio", "meesho", "nykaa",
     "checkout", "proceed to checkout", "place order", "place the order", "pay",
     "pay now", "cart", "the cart", "my cart", "add to cart", "it", "this", "that",
     "the order", "this order", "order", "payment", "the payment", "my order",
@@ -138,11 +147,15 @@ def extract_requested_items_from_text(text: str) -> list[str]:
         return []
 
     frag = re.sub(
-        r"\b(?:to\s+(?:the\s+)?cart|into\s+(?:the\s+)?cart|on\s+swiggy|on\s+zomato|on\s+amazon|instead|for\s+me|now|please|from\s+the\s+second\s+one)\b.*$",
+        r"\b(?:to\s+(?:the\s+)?cart|into\s+(?:the\s+)?cart|"
+        r"(?:on|from)\s+(?:swiggy|zomato|blinkit|zepto|instamart|amazon|flipkart|myntra|ajio|meesho|nykaa)|"
+        r"under\s+.*|below\s+.*|instead|for\s+me|now|please|from\s+the\s+second\s+one|"
+        r"what\s+are\s+you\s+doing|why\s+(?:didn't|did\s+not|aren't|are\s+not|haven't|have\s+not)\s+you.*|"
+        r"where\s+is\s+it|hurry\s+up|tell\s+me)\b.*$",
         "",
         frag,
         flags=re.I,
-    ).strip(" ,.")
+    ).strip(" ,.!?")
     frag = re.sub(r"^(?:some|a|an|the)\s+", "", frag, flags=re.I).strip()
     frag = re.sub(r"\b(?:and\s+add(?:\s+it)?(?:\s+to\s+cart)?|and\s+proceed|and\s+checkout)\b.*$", "", frag, flags=re.I).strip(" ,.")
 
@@ -283,8 +296,13 @@ class BrowserSessionManager:
     ) -> None:
         self._lock = threading.RLock()
         self._sessions: dict[tuple[str, str], BrowserSessionEntry] = {}
+        self._custom_driver_factory = driver_factory is not None
         self._driver_factory = driver_factory or (
-            lambda owner, sid: PlaywrightEdgeDriver(owner_id=owner, session_id=sid)
+            lambda owner, sid: PlaywrightEdgeDriver(
+                owner_id=owner,
+                session_id=sid,
+                connection_mode="managed_profile",
+            )
         )
         if session_repository is not None:
             self._repo: Any | None = session_repository
@@ -321,7 +339,39 @@ class BrowserSessionManager:
         except Exception as exc:
             logger.debug("Invalid persisted browser session snapshot ignored: %s", exc)
             return None
-        driver = self._driver_factory(key[0], key[1])
+        if self._custom_driver_factory:
+            driver = self._driver_factory(key[0], key[1])
+        elif restored_state.connection_mode == BrowserConnectionMode.USER_EDGE_EXTENSION:
+            bridge = get_edge_extension_bridge()
+            driver = ExtensionEdgeDriver(
+                owner_id=key[0],
+                session_id=key[1],
+                bridge=bridge,
+                controlled_tab_id=restored_state.controlled_tab_id or None,
+            )
+            if restored_state.browser_authorized and restored_state.controlled_tab_id:
+                if bridge.is_extension_connected(owner_id=key[0]):
+                    bridge.authorize_tab(
+                        owner_id=key[0],
+                        session_id=key[1],
+                        tab_id=restored_state.controlled_tab_id,
+                    )
+                else:
+                    restored_state.control_active = False
+                    restored_state.controller_role = "user"
+        elif restored_state.connection_mode == BrowserConnectionMode.USER_EDGE_CDP:
+            driver = PlaywrightEdgeDriver(
+                owner_id=key[0],
+                session_id=key[1],
+                connection_mode="user_edge_cdp",
+                cdp_url=restored_state.cdp_endpoint or None,
+            )
+        else:
+            driver = PlaywrightEdgeDriver(
+                owner_id=key[0],
+                session_id=key[1],
+                connection_mode="managed_profile",
+            )
         entry = BrowserSessionEntry(
             session_id=key[1],
             owner_id=key[0],
@@ -378,6 +428,24 @@ class BrowserSessionManager:
             return None
         with entry.lock:
             return entry.state.model_copy(deep=True)
+
+    def list_sessions(
+        self,
+        *,
+        owner_id: str | None = None,
+    ) -> list[BrowserTaskState]:
+        """List active browser session snapshots optionally filtered by owner_id."""
+        clean_owner = (owner_id or "").strip() or None
+        with self._lock:
+            entries = [
+                e for (own, _), e in self._sessions.items()
+                if clean_owner is None or own == clean_owner
+            ]
+        out: list[BrowserTaskState] = []
+        for entry in entries:
+            with entry.lock:
+                out.append(entry.state.model_copy(deep=True))
+        return out
 
     def has_active_session(
         self,
@@ -491,6 +559,28 @@ class BrowserSessionManager:
                     if new_entities and not st.requested_entities:
                         st.requested_entities = list(new_entities)
 
+            if not st.requested_items or not st.domain_context.get("transactional_context"):
+                try:
+                    from backend.tools.execution_context import ExecutionContext
+
+                    tx_raw = ExecutionContext.for_session(st.session_id).get_metadata("transactional_context")
+                    if isinstance(tx_raw, dict) and tx_raw.get("workflow_type") not in (None, "", "none"):
+                        st.domain_context["transactional_context"] = dict(tx_raw)
+                        if tx_raw.get("has_sufficient_details"):
+                            slots = tx_raw.get("slots") or {}
+                            if not st.requested_items:
+                                for slot_key in ("dish", "product"):
+                                    sl = slots.get(slot_key)
+                                    if isinstance(sl, dict) and sl.get("confirmed") and sl.get("value"):
+                                        st.requested_items = [str(sl["value"]).strip()]
+                                        break
+                            if not st.restaurant_context:
+                                rest_sl = slots.get("restaurant") or slots.get("platform")
+                                if isinstance(rest_sl, dict) and rest_sl.get("confirmed") and rest_sl.get("value"):
+                                    st.restaurant_context = str(rest_sl["value"]).strip()
+                except Exception:
+                    pass
+
             if plan_steps is not None:
                 st.plan_steps = list(plan_steps)
                 st.pending_steps = [s for s in plan_steps if s not in st.completed_steps]
@@ -516,6 +606,9 @@ class BrowserSessionManager:
         clean = (user_text or "").strip()
         if not clean:
             return None
+        from backend.ai.routing import is_retry_or_continue_cue
+        if is_retry_or_continue_cue(clean):
+            return entry.state.model_copy(deep=True)
         new_items = extract_requested_items_from_text(clean)
         explicit_switch = bool(
             re.search(r"\b(instead|actually|forget\s+that|never\s*mind|new\s+order|change\s+order)\b", clean, re.I)
@@ -562,26 +655,60 @@ class BrowserSessionManager:
         self,
         target: str,
         *,
+        container: str = "",
         session_id: str | None = None,
         owner_id: str | None = None,
     ) -> PageElementInfo | None:
-        """Resolve an element ref ('e12') or label against the latest PageObservation."""
+        """Resolve an element ref ('e12') or label against the latest PageObservation safely."""
+        from backend.browser.targeting import resolve_target_candidates
+
         entry = self.get_entry(session_id=session_id, owner_id=owner_id)
         if entry is None or entry.last_observation is None:
             return None
         clean = (target or "").strip()
         if not clean:
             return None
-        low = clean.lower()
         with entry.lock:
             elements = list(entry.last_observation.elements or [])
-        for el in elements:
-            if (el.ref or "").strip().lower() == low:
-                return el
-        for el in elements:
-            if low in (el.name or "").strip().lower() or low in (el.text or "").strip().lower():
-                return el
-        return None
+        el, cat, _ = resolve_target_candidates(elements, clean, container=container)
+        if cat == "ambiguous_target":
+            return None
+        return el
+
+    def revoke_tab(
+        self,
+        tab_id: str,
+        *,
+        session_id: str | None = None,
+        owner_id: str | None = None,
+    ) -> BrowserTaskState | None:
+        """Revoke authorization for a single Edge tab without closing Edge."""
+        entry = self.get_entry(session_id=session_id, owner_id=owner_id)
+        if entry is None:
+            return None
+        clean_tid = (tab_id or "").strip()
+        with entry.lock:
+            st = entry.state
+            if st.connection_mode == BrowserConnectionMode.USER_EDGE_EXTENSION or isinstance(
+                entry.driver, ExtensionEdgeDriver
+            ):
+                get_edge_extension_bridge().revoke_tab(
+                    owner_id=entry.owner_id,
+                    session_id=entry.session_id,
+                    tab_id=clean_tid,
+                )
+            if st.controlled_tab_id == clean_tid:
+                st.controlled_tab_id = None
+                st.control_active = False
+                st.controller_role = "user"
+                st.connection_state = (
+                    BrowserConnectionState.CONNECTED if st.browser_authorized else BrowserConnectionState.DISCONNECTED
+                )
+                st.connection_message = f"Tab '{clean_tid}' authorization revoked by user."
+            st.touch()
+            self._save_entry_locked(entry)
+            _broadcast_browser_state(st)
+            return st.model_copy(deep=True)
 
     def get_cart_ownership_summary(
         self,
@@ -738,6 +865,15 @@ class BrowserSessionManager:
                 st.tabs = list(res.tabs)
             if res.active_tab_id:
                 st.active_tab_id = res.active_tab_id
+            if (
+                st.connection_mode == BrowserConnectionMode.MANAGED_PROFILE
+                and st.browser_authorized
+                and st.active_tab_id
+            ):
+                if not st.controlled_tab_id or (
+                    st.tabs and not any(t.tab_id == st.controlled_tab_id for t in st.tabs)
+                ):
+                    st.controlled_tab_id = st.active_tab_id
             if search_query:
                 st.last_search_query = search_query
             if restaurant_name:
@@ -973,9 +1109,58 @@ class BrowserSessionManager:
             )
             return "\n".join(lines)
 
-    def detect_edge_browser(self, *, cdp_url: str | None = None) -> dict[str, Any]:
-        """Safely probe local Edge remote-debugging availability without launching a second browser."""
-        return detect_user_edge_cdp(cdp_url=cdp_url)
+    def detect_edge_browser(
+        self,
+        *,
+        cdp_url: str | None = None,
+        owner_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Safely probe Edge Companion Extension and local Edge CDP without launching a second browser."""
+        clean_owner = (owner_id or "local").strip() or "local"
+        ext_status = get_edge_extension_bridge().get_status(owner_id=clean_owner)
+        cdp_status = detect_user_edge_cdp(cdp_url=cdp_url)
+
+        ext_connected = bool(ext_status.get("extension_connected"))
+        ext_tabs = list(ext_status.get("discovered_tabs") or [])
+        cdp_reachable = bool(cdp_status.get("cdp_reachable"))
+        cdp_tabs = list(cdp_status.get("discovered_tabs") or [])
+
+        if ext_connected:
+            preferred_mode = "user_edge_extension"
+            discovered_tabs = ext_tabs
+            message = (
+                f"Hey Luck Edge Extension connected ({len(ext_tabs)} open tab{'s' if len(ext_tabs) != 1 else ''})."
+            )
+            setup_instructions = ""
+            edge_running = True
+            browser_version = str(ext_status.get("browser_version") or cdp_status.get("browser_version") or "")
+        elif cdp_reachable:
+            preferred_mode = "user_edge_cdp"
+            discovered_tabs = cdp_tabs
+            message = str(cdp_status.get("message") or "")
+            setup_instructions = ""
+            edge_running = bool(cdp_status.get("edge_running", True))
+            browser_version = str(cdp_status.get("browser_version") or "")
+        else:
+            preferred_mode = "managed_profile"
+            discovered_tabs = []
+            message = "Using Hey Luck persistent Microsoft Edge browser."
+            setup_instructions = ""
+            edge_running = False
+            browser_version = ""
+
+        return {
+            "cdp_reachable": cdp_reachable,
+            "extension_connected": ext_connected,
+            "extension_id": str(ext_status.get("extension_id") or ""),
+            "preferred_mode": preferred_mode,
+            "edge_running": edge_running,
+            "cdp_url": str(cdp_status.get("cdp_url") or ""),
+            "browser_version": browser_version,
+            "discovered_tabs": discovered_tabs,
+            "message": message,
+            "setup_instructions": setup_instructions,
+        }
 
     def connect_browser(
         self,
@@ -983,15 +1168,24 @@ class BrowserSessionManager:
         mode: str = "user_edge_cdp",
         authorized: bool = True,
         cdp_url: str | None = None,
+        tab_id: str | None = None,
         session_id: str | None = None,
         owner_id: str | None = None,
     ) -> tuple[BrowserTaskState, bool, str]:
         """Authorize and attach Hey Luck to the user's existing Edge or explicit managed browser."""
         entry = self.get_or_create_entry(session_id=session_id, owner_id=owner_id)
-        try:
-            conn_mode = BrowserConnectionMode(str(mode or "user_edge_cdp").strip().lower())
-        except ValueError:
-            conn_mode = BrowserConnectionMode.USER_EDGE_CDP
+        bridge = get_edge_extension_bridge()
+        raw_mode = str(mode or "auto").strip().lower()
+        if raw_mode == "auto":
+            if bridge.is_extension_connected(owner_id=entry.owner_id):
+                conn_mode = BrowserConnectionMode.USER_EDGE_EXTENSION
+            else:
+                conn_mode = BrowserConnectionMode.MANAGED_PROFILE
+        else:
+            try:
+                conn_mode = BrowserConnectionMode(raw_mode)
+            except ValueError:
+                conn_mode = BrowserConnectionMode.MANAGED_PROFILE
 
         with entry.lock:
             st = entry.state
@@ -1013,7 +1207,121 @@ class BrowserSessionManager:
                 st.cdp_endpoint = cdp_url.strip()
             _broadcast_browser_state(st)
 
+        if conn_mode == BrowserConnectionMode.USER_EDGE_EXTENSION:
+            if not self._custom_driver_factory and not isinstance(entry.driver, ExtensionEdgeDriver):
+                if isinstance(entry.driver, PlaywrightEdgeDriver) and entry.driver.attached_over_cdp:
+                    entry.driver.disconnect()
+                entry.driver = ExtensionEdgeDriver(
+                    owner_id=entry.owner_id,
+                    session_id=entry.session_id,
+                    bridge=bridge,
+                    controlled_tab_id=(tab_id or entry.state.controlled_tab_id or None),
+                )
+
+            if not bridge.is_extension_connected(owner_id=entry.owner_id):
+                with entry.lock:
+                    st = entry.state
+                    st.browser_authorized = False
+                    st.control_active = False
+                    st.controller_role = "user"
+                    st.connection_state = BrowserConnectionState.DISCONNECTED_AFTER_FAILURE
+                    st.connection_message = (
+                        "Hey Luck Edge Extension is not connected. Open Microsoft Edge and connect "
+                        "the extension, or explicitly enable Edge remote debugging."
+                    )
+                    st.touch()
+                    self._save_entry_locked(entry)
+                    _broadcast_browser_state(st)
+                    return st.model_copy(deep=True), False, st.connection_message
+
+            tabs, active_id = entry.driver.list_tabs()
+            chosen_tid = (tab_id or "").strip()
+            if not chosen_tid and entry.state.controlled_tab_id:
+                if any(t.tab_id == entry.state.controlled_tab_id for t in tabs):
+                    chosen_tid = entry.state.controlled_tab_id
+
+            if chosen_tid:
+                if not any(t.tab_id == chosen_tid for t in tabs):
+                    with entry.lock:
+                        st = entry.state
+                        st.tabs = list(tabs)
+                        st.active_tab_id = active_id
+                        st.browser_authorized = False
+                        st.control_active = False
+                        st.connection_state = BrowserConnectionState.CONNECTED
+                        st.connection_message = f"Selected tab '{chosen_tid}' is no longer open in Edge."
+                        st.touch()
+                        self._save_entry_locked(entry)
+                        _broadcast_browser_state(st)
+                        return st.model_copy(deep=True), False, st.connection_message
+                bridge.authorize_tab(
+                    owner_id=entry.owner_id,
+                    session_id=entry.session_id,
+                    tab_id=chosen_tid,
+                )
+                if isinstance(entry.driver, ExtensionEdgeDriver):
+                    entry.driver.set_controlled_tab(chosen_tid)
+                res = entry.driver.switch_tab(chosen_tid)
+                if not res.success:
+                    with entry.lock:
+                        st = entry.state
+                        st.browser_authorized = False
+                        st.control_active = False
+                        st.connection_state = BrowserConnectionState.DISCONNECTED_AFTER_FAILURE
+                        st.connection_message = res.error or "Failed to attach to selected Edge tab."
+                        st.touch()
+                        self._save_entry_locked(entry)
+                        _broadcast_browser_state(st)
+                        return st.model_copy(deep=True), False, st.connection_message
+                state = self.sync_from_action(
+                    res,
+                    session_id=entry.session_id,
+                    owner_id=entry.owner_id,
+                    action_type="inspect",
+                )
+                with entry.lock:
+                    st = entry.state
+                    st.browser_authorized = True
+                    st.control_active = False
+                    st.controller_role = "user"
+                    st.controlled_tab_id = chosen_tid
+                    st.connection_state = BrowserConnectionState.TAB_SELECTED
+                    st.connection_message = (
+                        f"Attached to authorized Edge tab '{st.current_title or chosen_tid}'."
+                    )
+                    st.touch()
+                    self._save_entry_locked(entry)
+                    _broadcast_browser_state(st)
+                    return st.model_copy(deep=True), True, st.connection_message
+
+            # Connected to Extension; wait for explicit user tab selection before touching any tab
+            with entry.lock:
+                st = entry.state
+                st.tabs = list(tabs)
+                st.active_tab_id = active_id
+                st.controlled_tab_id = None
+                st.browser_authorized = True
+                st.control_active = False
+                st.controller_role = "user"
+                st.connection_state = BrowserConnectionState.CONNECTED
+                st.connection_message = (
+                    f"Connected to Microsoft Edge Extension ({len(tabs)} open tab{'s' if len(tabs) != 1 else ''}). "
+                    "Select a tab to authorize Hey Luck control."
+                )
+                st.touch()
+                self._save_entry_locked(entry)
+                _broadcast_browser_state(st)
+                return st.model_copy(deep=True), True, st.connection_message
+
         if conn_mode == BrowserConnectionMode.USER_EDGE_CDP:
+            if not self._custom_driver_factory and isinstance(entry.driver, ExtensionEdgeDriver):
+                entry.driver.disconnect()
+                entry.driver = PlaywrightEdgeDriver(
+                    owner_id=entry.owner_id,
+                    session_id=entry.session_id,
+                    connection_mode="user_edge_cdp",
+                    cdp_url=cdp_url,
+                )
             if isinstance(entry.driver, PlaywrightEdgeDriver):
                 res = entry.driver.connect_existing(cdp_url=cdp_url)
             else:
@@ -1034,9 +1342,18 @@ class BrowserSessionManager:
                     self._save_entry_locked(entry)
                     _broadcast_browser_state(st)
                     return st.model_copy(deep=True), False, st.connection_message
+            if tab_id:
+                res = entry.driver.switch_tab(tab_id)
         else:
             # Explicit managed profile mode requested by user
-            if isinstance(entry.driver, PlaywrightEdgeDriver) and entry.driver.attached_over_cdp:
+            if isinstance(entry.driver, ExtensionEdgeDriver):
+                entry.driver.disconnect()
+                entry.driver = PlaywrightEdgeDriver(
+                    owner_id=entry.owner_id,
+                    session_id=entry.session_id,
+                    connection_mode="managed_profile",
+                )
+            elif isinstance(entry.driver, PlaywrightEdgeDriver) and entry.driver.attached_over_cdp:
                 entry.driver.disconnect()
                 entry.driver = PlaywrightEdgeDriver(
                     owner_id=entry.owner_id,
@@ -1093,6 +1410,38 @@ class BrowserSessionManager:
         owner_id: str | None = None,
     ) -> tuple[BrowserTaskState | None, bool, str]:
         """Select and bring focus to the user-authorized browser tab for control."""
+        entry = self.get_entry(session_id=session_id, owner_id=owner_id)
+        if entry is not None and (
+            isinstance(entry.driver, ExtensionEdgeDriver)
+            or entry.state.connection_mode == BrowserConnectionMode.USER_EDGE_EXTENSION
+        ):
+            bridge = get_edge_extension_bridge()
+            tabs, _ = entry.driver.list_tabs()
+            resolved_tid: str | None = None
+            raw_key = str(tab_id_or_index).strip()
+            for idx, tab in enumerate(tabs, start=1):
+                if tab.tab_id == raw_key or str(idx) == raw_key:
+                    resolved_tid = tab.tab_id
+                    break
+            if resolved_tid is None:
+                try:
+                    idx = int(tab_id_or_index)
+                    if 1 <= idx <= len(tabs):
+                        resolved_tid = tabs[idx - 1].tab_id
+                    elif 0 <= idx < len(tabs):
+                        resolved_tid = tabs[idx].tab_id
+                except Exception:
+                    resolved_tid = None
+            if not resolved_tid:
+                return entry.state.model_copy(deep=True), False, f"Tab '{tab_id_or_index}' not found in Microsoft Edge."
+            bridge.authorize_tab(
+                owner_id=entry.owner_id,
+                session_id=entry.session_id,
+                tab_id=resolved_tid,
+            )
+            if isinstance(entry.driver, ExtensionEdgeDriver):
+                entry.driver.set_controlled_tab(resolved_tid)
+
         state, ok, msg = self.switch_tab(tab_id_or_index, session_id=session_id, owner_id=owner_id)
         entry = self.get_entry(session_id=session_id, owner_id=owner_id)
         if entry is None:
@@ -1100,6 +1449,7 @@ class BrowserSessionManager:
         if ok:
             with entry.lock:
                 st = entry.state
+                st.browser_authorized = True
                 st.controlled_tab_id = st.active_tab_id
                 if not st.control_active:
                     st.connection_state = BrowserConnectionState.TAB_SELECTED
@@ -1109,6 +1459,64 @@ class BrowserSessionManager:
                 _broadcast_browser_state(st)
                 state = st.model_copy(deep=True)
         return state, ok, msg
+
+    def start_browser_control(
+        self,
+        *,
+        session_id: str | None = None,
+        owner_id: str | None = None,
+    ) -> tuple[BrowserTaskState | None, bool, str]:
+        """Explicitly start Hey Luck control on the selected & authorized browser tab."""
+        entry = self.get_entry(session_id=session_id, owner_id=owner_id)
+        if entry is None:
+            return None, False, "No browser session found. Connect Microsoft Edge first."
+        with entry.lock:
+            st = entry.state
+            if not st.browser_authorized or st.connection_state in (
+                BrowserConnectionState.DISCONNECTED,
+                BrowserConnectionState.DISCONNECTED_AFTER_FAILURE,
+                BrowserConnectionState.AWAITING_AUTHORIZATION,
+            ):
+                return (
+                    st.model_copy(deep=True),
+                    False,
+                    "Connect and authorize Microsoft Edge before starting browser control.",
+                )
+            target_tab = (st.controlled_tab_id or st.active_tab_id or "").strip()
+            if not target_tab:
+                return (
+                    st.model_copy(deep=True),
+                    False,
+                    "Select an Edge tab to authorize before starting browser control.",
+                )
+            if isinstance(entry.driver, ExtensionEdgeDriver) or st.connection_mode == BrowserConnectionMode.USER_EDGE_EXTENSION:
+                bridge = get_edge_extension_bridge()
+                if not bridge.is_extension_connected(owner_id=entry.owner_id):
+                    st.browser_authorized = False
+                    st.control_active = False
+                    st.connection_state = BrowserConnectionState.DISCONNECTED_AFTER_FAILURE
+                    st.connection_message = "Hey Luck Edge Extension disconnected."
+                    st.touch()
+                    self._save_entry_locked(entry)
+                    _broadcast_browser_state(st)
+                    return st.model_copy(deep=True), False, st.connection_message
+                bridge.authorize_tab(
+                    owner_id=entry.owner_id,
+                    session_id=entry.session_id,
+                    tab_id=target_tab,
+                )
+                if isinstance(entry.driver, ExtensionEdgeDriver):
+                    entry.driver.set_controlled_tab(target_tab)
+            st.controlled_tab_id = target_tab
+            st.control_active = True
+            st.controller_role = "hey_luck"
+            st.paused_reason = None
+            st.connection_state = BrowserConnectionState.CONTROLLING
+            st.connection_message = f"Hey Luck browser control started on tab {target_tab}."
+            st.touch()
+            self._save_entry_locked(entry)
+            _broadcast_browser_state(st)
+            return st.model_copy(deep=True), True, st.connection_message
 
     def mark_controlling(
         self,
@@ -1153,6 +1561,12 @@ class BrowserSessionManager:
             return None
         with entry.lock:
             st = entry.state
+            if isinstance(entry.driver, ExtensionEdgeDriver) or st.connection_mode == BrowserConnectionMode.USER_EDGE_EXTENSION:
+                get_edge_extension_bridge().abort_session_commands(
+                    owner_id=entry.owner_id,
+                    session_id=entry.session_id,
+                    reason=reason,
+                )
             st.control_active = False
             st.controller_role = "user"
             st.pending_confirmation = None
@@ -1181,18 +1595,21 @@ class BrowserSessionManager:
         if entry is None:
             return None
         with entry.lock:
+            st = entry.state
             disconnect_fn = getattr(entry.driver, "disconnect", None)
             try:
                 if callable(disconnect_fn):
                     disconnect_fn()
-                elif entry.state.connection_mode == BrowserConnectionMode.USER_EDGE_CDP:
+                elif st.connection_mode in (
+                    BrowserConnectionMode.USER_EDGE_CDP,
+                    BrowserConnectionMode.USER_EDGE_EXTENSION,
+                ):
                     # Detach without closing external Edge
                     pass
                 else:
                     entry.driver.close()
             except Exception:
                 pass
-            st = entry.state
             st.browser_authorized = False
             st.control_active = False
             st.controller_role = "user"

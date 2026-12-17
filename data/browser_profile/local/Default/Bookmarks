@@ -1,8 +1,106 @@
 {
-   "checksum": "90b1bf32f32716db07b4233cd069caa9",
+   "checksum": "4b695e7ab71caab14e702cb1a1bacccd",
    "roots": {
       "bookmark_bar": {
          "children": [ {
+            "date_added": "13401046052500606",
+            "date_last_used": "0",
+            "guid": "38ca14f2-90be-4a82-bc85-11084b9b9ccf",
+            "id": "12",
+            "name": "swiggy_logo_white",
+            "show_icon": false,
+            "source": "sync",
+            "type": "url",
+            "url": "https://www.livemint.com/lm-img/img/2024/10/04/600x338/Swiggy_Orange_Horizontal_1727778844943_1728057951927.png",
+            "visit_count": 0
+         }, {
+            "children": [ {
+               "date_added": "13333898776639623",
+               "date_last_used": "0",
+               "guid": "dda3945f-cb60-43e8-bb63-5e5a46fe77d1",
+               "id": "14",
+               "name": "Dell Auction",
+               "show_icon": false,
+               "source": "import_fre",
+               "type": "url",
+               "url": "http://www.dellauction.com/",
+               "visit_count": 0
+            }, {
+               "date_added": "13333898776639623",
+               "date_last_used": "0",
+               "guid": "93c30ab7-8cac-437f-bd76-1aea86baa79b",
+               "id": "15",
+               "name": "Dell",
+               "show_icon": false,
+               "source": "import_fre",
+               "type": "url",
+               "url": "http://www1.ap.dell.com/content/default.aspx?c=in&l=en&s=gen",
+               "visit_count": 0
+            }, {
+               "date_added": "13333898776639623",
+               "date_last_used": "0",
+               "guid": "4fd0b378-f8f8-40ea-9084-84cb11a969bd",
+               "id": "16",
+               "name": "Support.Dell.Com",
+               "show_icon": false,
+               "source": "import_fre",
+               "type": "url",
+               "url": "http://www.dell.com/support/home",
+               "visit_count": 0
+            } ],
+            "date_added": "13441031546154893",
+            "date_last_used": "0",
+            "date_modified": "13441797465145062",
+            "guid": "f2457f86-2a4b-4738-94e9-8b4fbf3e841c",
+            "id": "13",
+            "name": "Dell",
+            "source": "unknown",
+            "type": "folder"
+         }, {
+            "date_added": "13333902211580877",
+            "date_last_used": "13416665286556453",
+            "guid": "74bab7e3-c763-4409-b1c0-694db74b48f3",
+            "id": "17",
+            "name": "Gmail",
+            "show_icon": false,
+            "source": "sync",
+            "type": "url",
+            "url": "https://accounts.google.com/b/0/AddMailService",
+            "visit_count": 5
+         }, {
+            "date_added": "13333902211584874",
+            "date_last_used": "13428223249911011",
+            "guid": "6ff3dcdc-dd20-4a4f-9376-f5629a1151b7",
+            "id": "18",
+            "name": "Maps",
+            "show_icon": false,
+            "source": "sync",
+            "type": "url",
+            "url": "https://maps.google.com/",
+            "visit_count": 3
+         }, {
+            "date_added": "13339264204581588",
+            "date_last_used": "0",
+            "guid": "b01a50d4-5dc1-4066-85f2-384fb9a5d89d",
+            "id": "19",
+            "name": "",
+            "show_icon": false,
+            "source": "sync",
+            "type": "url",
+            "url": "file:///C:/Users/laksh/OneDrive/Desktop/PIC%20ppt%20Batch%204.pptx",
+            "visit_count": 0
+         }, {
+            "date_added": "13333902215478599",
+            "date_last_used": "13417329895526903",
+            "guid": "8607540b-a4af-409d-a91b-190d0f0acb19",
+            "id": "20",
+            "name": "YouTube",
+            "show_icon": false,
+            "source": "sync",
+            "type": "url",
+            "url": "https://youtube.com/",
+            "visit_count": 21
+         }, {
             "date_added": "13441031499866836",
             "date_last_used": "0",
             "guid": "d2fa731f-b8cb-4324-adc3-4d198e2b00ed",
@@ -13,53 +111,10 @@
             "type": "url",
             "url": "https://www.mcafee.com/consumer/v/browserfav/dell.html",
             "visit_count": 0
-         }, {
-            "children": [ {
-               "date_added": "13333898776639623",
-               "date_last_used": "0",
-               "guid": "47b4cf67-99fc-4c56-ae86-d97a4b8fe6d6",
-               "id": "8",
-               "name": "Dell Auction",
-               "show_icon": false,
-               "source": "import_fre",
-               "type": "url",
-               "url": "http://www.dellauction.com/",
-               "visit_count": 0
-            }, {
-               "date_added": "13333898776639623",
-               "date_last_used": "0",
-               "guid": "31597a23-fbb4-428a-af1b-0515fc7f0330",
-               "id": "9",
-               "name": "Dell",
-               "show_icon": false,
-               "source": "import_fre",
-               "type": "url",
-               "url": "http://www1.ap.dell.com/content/default.aspx?c=in&l=en&s=gen",
-               "visit_count": 0
-            }, {
-               "date_added": "13333898776639623",
-               "date_last_used": "0",
-               "guid": "21a05d05-15de-47c0-adae-94bb805944c5",
-               "id": "10",
-               "name": "Support.Dell.Com",
-               "show_icon": false,
-               "source": "import_fre",
-               "type": "url",
-               "url": "http://www.dell.com/support/home",
-               "visit_count": 0
-            } ],
-            "date_added": "13441031546154893",
-            "date_last_used": "0",
-            "date_modified": "0",
-            "guid": "455e482c-cd44-4c5d-972c-bc4e338620a4",
-            "id": "7",
-            "name": "Dell",
-            "source": "import_fre",
-            "type": "folder"
          } ],
          "date_added": "13441031498662124",
          "date_last_used": "0",
-         "date_modified": "13441031499866836",
+         "date_modified": "13441797465144715",
          "guid": "0bc5d13f-2cba-5d74-951f-3f233fe6c908",
          "id": "1",
          "name": "Favorites bar",
@@ -100,5 +155,6 @@
          "type": "folder"
       }
    },
+   "sync_metadata": "CkEKHgiIgQISCFG+2HiiAQAAKg4QABgAIAAoBDAAOABAABIAKhhKNHNLcE5YMXY5TlBhSEd4ZUtlL2VnPT1IA6AGDBKtAQgQEqgBChxpcE5VSjNNN1VuZS9SOGJIekRyMm1Xa3g4WFU9EiQ0ZmQwYjM3OC1mOGY4LTQwZWEtOTA4NC04NGNiMTFhOTY5YmQYACAAKAAwr+vm6JUxOMrv5uiVMUDK7+bolTFKHGFhY2d5aDRIczRiSkZ1TTRBclZ1ZzR5SFVwTT1aHyIdtUV6WVJBZlRUOUYyaklyNE5mY3RONkNaL1djYz1lAAAAAMI+AmACEq0BCAwSqAEKHHpyZE5VMW5hKy81YXhsK0dYMS9xQXo5cENBWT0SJDM4Y2ExNGYyLTkwYmUtNGE4Mi1iYzg1LTExMDg0YjliOWNjZhgAIAAoADCyroLfjzM4srmC348zQLK5gt+PM0ocK3dkdG5zNllIR3JCUTN6VVpxbkpYeThNMUVrPVofIh0kUUFWRnhMR3pjMm42ck5QenUrendNN3p1YVhrPWUAAAAAwj4CYAUSjAEIAhKHAQocWWNTVG9udkVTUHdxQ3M0TDJjclZodjY4TDk4PRIkY2ZkNjY0Y2ItYTcwNS01ODNhLWEyMzgtYWUwMTc1OTYzY2QwGAAgACgAMKyu3syVMTjXsN7MlTFA17DezJUxShxvUFZraHdCUmJWNjVLQ1dSMitJT05IV29PdTg9ZQAAAADCPgJgABKMAQgEEocBChx3UkJyWkwrNlBBOWF2S2dqTlA3SlhETGNmdnM9EiRjMDhmNjFkNy1hMjcxLTUyNGUtOWFiMy0xNjhkYTgxY2E2NjkYACAAKAAwuKWUvaQzOImnlL2kM0CJp5S9pDNKHG5teDY1c1FEdnhJOFRnRWV2K0ErbnR0b1NuND1lAAAAAMI+AmAAEowBCAEShwEKHHl4Si82ZnZrZWNyN2twNUVRekI0dFdMcGRiRT0SJDJmYmYwOWQzLWE0NTgtNTMxNi1hYzM5LWZmNzQ3ZDI5ZmQxNhgAIAAoADCrrt7MlTE4s7DezJUxQLOw3syVMUocYVJDV0xnaEY5YjVJbnFLSUR2dUovanZRa0ZjPWUAAAAAwj4CYAASrAEIDxKnAQocSHN0Y2puT0cyd0ZTQlVDcWxvQmJFVW5pS3UwPRIkOTNjMzBhYjctOGNhYy00MzdmLWJkNzYtMWFlYTg2YmFhNzliGAAgACgAMK7r5uiVMTis7+bolTFArO/m6JUxShx6aWx4UEVTZ2hmTW1KUE1KOFlrVU91cldrbVU9Wh4iHGtHVE1ZanU4cUZ1dFZnV2FrTG5BY2pWeEVWOD1lAAAAAMI+AmACEqwBCA4SpwEKHERISGtPSnNmYzcvUm1OL0tWdWxSNmxwZlc3UT0SJGRkYTM5NDVmLWNiNjAtNDNlOC1iYjYzLTVlNWE0NmZlNzdkMRgAIAAoADCt6+bolTE4je/m6JUxQI3v5uiVMUocOHBSR242UlBzTGIycjkySFB1cmkxaFVCTWkwPVoeIhw5YURIZ3NqVFBoaXpVYytnVUVVeVQvcWphVW89ZQAAAADCPgJgAhKsAQgNEqcBChxZWlg3ZEE3WWcvK3pSdzZOMVVxRWFpckFocFU9EiRmMjQ1N2Y4Ni0yYTRiLTQ3MzgtOTRlOS04YjRmYmYzZTg0MWMYACAAKAAwrOvm6JUxOO3u5uiVMUDt7ubolTFKHDZ1NkVOYXRrVGxwM1FwY0VyRlVoRmhyYUdFbz1aHiIcSFJ2MTdtL21CZDJPdUhrVTJXYU5TdnQvVmdBPWUAAAAAwj4CYAASrAEIERKnAQocb2dFNEx1VW15Rml2cmR6WCt0YUx0NzNvMHBBPRIkNzRiYWI3ZTMtYzc2My00NDA5LWIxYzAtNjk0ZGI3NGI0OGYzGAAgACgAMOHT7PbJMzjvoenolTFA76Hp6JUxShw2RTU4RVVoNmMwdmZiVk9pMXl4RjhGR25zZ2s9Wh4iHFhVS2h2M3pGcWpDd2JQWW0rQWM5OElJR3lHcz1l2mneXcI+AmAFEqwBCBISpwEKHGNDdWFDT1k3ZUZCQUkyOWNHWStmMnNLZkwxRT0SJDZmZjNkY2RjLWRkMjAtNGE0Zi05Mzc2LWY1NjI5YTExNTFiNxgAIAAoADC63Y7+9DM40KHp6JUxQNCh6eiVMUocYVhGdHJselhqeEtFandvMVJ0ZGQxZE9zK0hFPVoeIhxqSEU4dm42Zk9FR2NQeGdQa3BjRTZLR2tBSE09ZTXVs6PCPgJgBRKMAQgDEocBChxuamdEdTg4ZUNydlhwODZwRDdmSEdjcUZwODg9EiQ4MmQzNDU4MC1iMzQyLTUxMDktYmI5NS02OTkwODg4ZGQ4MzEYACAAKAAwsa7ezJUxOJWx3syVMUCVsd7MlTFKHHl6TkIwMWNuNTRBN2NSVTB1VCsvUGdtVHRVbz1lAAAAAMI+AmAAEqwBCBQSpwEKHEMxamdLU3hEVndIY1ZlUDIyQW14V1I0UHhGTT0SJDg2MDc1NDBiLWE0YWYtNDA5ZC1hOTFiLTE5MGQwZjBhY2IxORgAIAAoADDxpOGzzDM4r6Hp6JUxQK+h6eiVMUocTlo5bURObHRRd0dwYTR0K2JNMDRkWEt3clV3PVoeIhxraEtNb0FTL1lRbEN1eUJybWFYSnpSR1hCTjA9ZUP4bYDCPgJgBRKtAQgTEqgBChxNMVI0aHJqdkw5VnZOakkzRForVXIwSU5GcWM9EiRiMDFhNTBkNC01ZGMxLTQwNjYtODVmMi0zODRmYjlhNWQ4OWQYACAAKAAwhNCRy6kxOLrRkcupMUC60ZHLqTFKHGQ0L3NaZVNMd1I1TGJWajQyK1NZRkJLQ3Facz1aHyIdazVocXlUUTZZVTIvM3BwbTcxTXdOOFlwa05Tbz1lAAAAAMI+AmAFMAA4AA==",
    "version": 1
 }

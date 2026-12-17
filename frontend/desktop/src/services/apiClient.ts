@@ -484,6 +484,7 @@ export class DesktopAPIClient {
     mode?: BrowserConnectionMode;
     authorized?: boolean;
     cdpUrl?: string | null;
+    tabId?: string | null;
     sessionId?: string | null;
   }): Promise<{
     active: boolean;
@@ -495,8 +496,21 @@ export class DesktopAPIClient {
       mode: params?.mode ?? "user_edge_cdp",
       authorized: params?.authorized ?? true,
       cdp_url: params?.cdpUrl || undefined,
+      tab_id: params?.tabId || undefined,
       session_id: params?.sessionId || undefined,
     });
+  }
+
+  async startBrowserControl(
+    sessionId?: string | null
+  ): Promise<{
+    active: boolean;
+    started: boolean;
+    message: string;
+    browser_state: BrowserTaskState | null;
+  }> {
+    const query = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+    return this.requestJson("POST", `/api/v1/browser/start-control${query}`, {});
   }
 
   async disconnectBrowser(

@@ -5,9 +5,16 @@ from __future__ import annotations
 import inspect
 from typing import Any
 
-from backend.browser.models import BrowserConnectionState, BrowserTaskStatus
+from backend.browser.backend_adapter import PlaywrightEdgeDriver
+from backend.browser.extension_bridge import ExtensionEdgeDriver, get_edge_extension_bridge
+from backend.browser.models import (
+    BrowserConnectionMode,
+    BrowserConnectionState,
+    BrowserTaskStatus,
+)
 from backend.browser.security import is_sensitive_browser_action
 from backend.browser.session_manager import get_browser_session_manager
+from backend.browser.targeting import build_action_lifecycle, classify_browser_failure
 from backend.core.logging import get_logger
 from backend.tools.execution_context import ExecutionContext
 from backend.tools.tool_schema import (
@@ -135,13 +142,112 @@ def _check_browser_control_permission(
             metadata={"connection_state": st.connection_state.value},
         )
 
+    is_real_edge_driver = isinstance(entry.driver, (PlaywrightEdgeDriver, ExtensionEdgeDriver))
+    if (
+        is_real_edge_driver
+        and not st.browser_authorized
+        and st.connection_mode != BrowserConnectionMode.MANAGED_PROFILE
+    ):
+        # Never silently fall back to managed_profile when no Edge session is authorized.
+        detection = mgr.detect_edge_browser(owner_id=st.owner_id)
+        ext_connected = bool(detection.get("extension_connected"))
+        cdp_reachable = bool(detection.get("cdp_reachable"))
+        discovered = list(detection.get("discovered_tabs") or [])
+        with entry.lock:
+            from backend.browser.models import BrowserTabInfo
+
+            if discovered:
+                st.tabs = [
+                    BrowserTabInfo(
+                        tab_id=str(t.get("tab_id") or ""),
+                        title=str(t.get("title") or ""),
+                        url=str(t.get("url") or ""),
+                        is_active=(idx == 0),
+                    )
+                    for idx, t in enumerate(discovered)
+                    if isinstance(t, dict) and t.get("tab_id")
+                ]
+            st.control_active = False
+            st.controller_role = "user"
+            st.connection_state = BrowserConnectionState.AWAITING_AUTHORIZATION
+            if ext_connected:
+                st.connection_message = (
+                    f"Microsoft Edge Extension is connected ({len(discovered)} open tab(s)), "
+                    "but no tab is authorized for this session yet. Select and authorize an Edge tab in Hey Luck first."
+                )
+            elif cdp_reachable:
+                st.connection_message = (
+                    f"Existing Microsoft Edge debugging endpoint detected ({len(discovered)} open tab(s)), "
+                    "but browser control is not authorized yet. Click 'Connect Existing Edge' in Hey Luck first."
+                )
+            else:
+                st.connection_message = (
+                    "Microsoft Edge is not connected via the Hey Luck Edge Extension or local debugging. "
+                    "Connect your existing Edge browser (or explicitly choose Isolated Browser) before automating websites."
+                )
+            st.touch()
+            mgr._save_entry_locked(entry)
+            from backend.browser.session_manager import _broadcast_browser_state
+
+            _broadcast_browser_state(st)
+        return ToolResult(
+            success=False,
+            tool_name=tool_name,
+            error=st.connection_message,
+            verified=False,
+            metadata={
+                "connection_state": st.connection_state.value,
+                "requires_authorization": True,
+                "extension_connected": ext_connected,
+                "cdp_reachable": cdp_reachable,
+                "discovered_tabs": discovered,
+            },
+        )
+
+    if st.connection_mode == BrowserConnectionMode.USER_EDGE_EXTENSION or isinstance(
+        entry.driver, ExtensionEdgeDriver
+    ):
+        bridge = get_edge_extension_bridge()
+        if not bridge.is_extension_connected(owner_id=st.owner_id):
+            mgr.handle_disconnect_failure(
+                "Hey Luck Edge Extension is disconnected. Reconnect the extension in Microsoft Edge.",
+                session_id=st.session_id,
+                owner_id=st.owner_id,
+            )
+            return ToolResult(
+                success=False,
+                tool_name=tool_name,
+                error="Hey Luck Edge Extension is disconnected. Reconnect in Microsoft Edge before continuing.",
+                verified=False,
+                metadata={"connection_state": BrowserConnectionState.DISCONNECTED_AFTER_FAILURE.value},
+            )
+        if enforce_controlled_tab:
+            if not st.controlled_tab_id or not bridge.is_tab_authorized(
+                owner_id=st.owner_id,
+                session_id=st.session_id,
+                tab_id=st.controlled_tab_id,
+            ):
+                return ToolResult(
+                    success=False,
+                    tool_name=tool_name,
+                    error="No authorized Microsoft Edge tab is selected for this session. Select and authorize a tab first.",
+                    verified=False,
+                    metadata={
+                        "connection_state": st.connection_state.value,
+                        "requires_tab_authorization": True,
+                    },
+                )
+            if isinstance(entry.driver, ExtensionEdgeDriver):
+                entry.driver.set_controlled_tab(st.controlled_tab_id)
+
     if enforce_controlled_tab and st.browser_authorized and st.controlled_tab_id:
-        try:
-            tabs, active_id = entry.driver.list_tabs()
-            if st.controlled_tab_id != active_id and any(t.tab_id == st.controlled_tab_id for t in tabs):
-                entry.driver.switch_tab(st.controlled_tab_id)
-        except Exception:
-            pass
+        if not isinstance(entry.driver, ExtensionEdgeDriver):
+            try:
+                tabs, active_id = entry.driver.list_tabs()
+                if st.controlled_tab_id != active_id and any(t.tab_id == st.controlled_tab_id for t in tabs):
+                    entry.driver.switch_tab(st.controlled_tab_id)
+            except Exception:
+                pass
 
     if st.browser_authorized and tool_name != "browser_tabs":
         mgr.mark_controlling(
@@ -174,6 +280,8 @@ def _finalize_driver_control(
             "unreachable",
             "browser connection lost",
             "failed to connect to",
+            "extension is not connected",
+            "extension ws disconnected",
         )
     )
     if is_conn_drop:
@@ -212,10 +320,27 @@ def browser_open_handler(url: str, new_tab: bool = False, goal: str = "") -> Too
     res = entry.driver.open_url(url, new_tab=bool(new_tab))
     state = mgr.sync_from_action(res, session_id=sid, owner_id=owner, action_type="open")
     if res.success and bool(new_tab) and state.browser_authorized and state.active_tab_id:
+        if state.connection_mode == BrowserConnectionMode.USER_EDGE_EXTENSION:
+            get_edge_extension_bridge().authorize_tab(
+                owner_id=owner,
+                session_id=sid,
+                tab_id=state.active_tab_id,
+            )
+            if isinstance(entry.driver, ExtensionEdgeDriver):
+                entry.driver.set_controlled_tab(state.active_tab_id)
         with entry.lock:
             entry.state.controlled_tab_id = state.active_tab_id
             mgr._save_entry_locked(entry)
     _finalize_driver_control(mgr, res, tool_name="browser_open", sid=sid, owner=owner)
+    fail_cat = str(getattr(res, "failure_category", "") or "")
+    lifecycle = dict(getattr(res, "action_lifecycle", None) or {})
+    if not lifecycle:
+        lifecycle = build_action_lifecycle(
+            attempted=True,
+            executed=bool(res.success),
+            expected_change_observed=bool(res.verified),
+            goal_achieved=bool(res.success and res.verified),
+        )
     if res.success:
         if res.verified:
             mgr.record_step(f"Opened {res.title or res.url}", session_id=sid, owner_id=owner)
@@ -224,14 +349,23 @@ def browser_open_handler(url: str, new_tab: bool = False, goal: str = "") -> Too
             tool_name="browser_open",
             result=_format_obs_summary(res.observation, prefix=res.message),
             verified=res.verified,
-            metadata={"url": res.url, "title": res.title, "tab_count": len(state.tabs)},
+            metadata={
+                "url": res.url,
+                "title": res.title,
+                "tab_count": len(state.tabs),
+                "failure_category": fail_cat,
+                "action_lifecycle": lifecycle,
+            },
         )
-    mgr.record_step("", session_id=sid, owner_id=owner, error=res.error)
+    err_str = res.error or f"Failed to open '{url}'."
+    fail_cat = fail_cat or classify_browser_failure(err_str)
+    mgr.record_step("", session_id=sid, owner_id=owner, error=err_str)
     return ToolResult(
         success=False,
         tool_name="browser_open",
-        error=res.error or f"Failed to open '{url}'.",
+        error=err_str,
         verified=False,
+        metadata={"failure_category": fail_cat, "action_lifecycle": lifecycle},
     )
 
 
@@ -346,7 +480,7 @@ def browser_click_handler(target: str, container: str = "") -> ToolResult:
             verified=False,
         )
 
-    el_info = mgr.resolve_element_ref(target, session_id=sid, owner_id=owner)
+    el_info = mgr.resolve_element_ref(target, container=(container or "").strip(), session_id=sid, owner_id=owner)
     resolved_label = " ".join(
         p for p in (target, getattr(el_info, "name", ""), getattr(el_info, "text", "")) if p
     ).lower()
@@ -366,12 +500,22 @@ def browser_click_handler(target: str, container: str = "") -> ToolResult:
     )
     state_after = mgr.sync_from_action(res, session_id=sid, owner_id=owner, action_type="click")
     _finalize_driver_control(mgr, res, tool_name="browser_click", sid=sid, owner=owner)
+    fail_cat = str(getattr(res, "failure_category", "") or "")
+    lifecycle = dict(getattr(res, "action_lifecycle", None) or {})
     if res.success:
         is_cart_add_action = bool(
             "add to cart" in resolved_label
             or "add item" in resolved_label
             or resolved_label.strip() == "add"
             or target.strip().lower() in ("add", "+")
+        )
+        is_cart_remove_action = bool(
+            ("remove" in resolved_label or "delete" in resolved_label)
+            and (
+                "cart" in str(getattr(el_info, "container_text", "") or "").lower()
+                or "cart" in (container or "").lower()
+            )
+            and bool(before_cart.get("items"))
         )
         after_modals = list(res.observation.modals) if res.observation else []
         opened_modal = len(after_modals) > len(before_modals)
@@ -395,26 +539,79 @@ def browser_click_handler(target: str, container: str = "") -> ToolResult:
                     tool_name="browser_click",
                     error=err_msg,
                     verified=False,
-                    metadata={"cart_verification": cart_check.to_dict()},
+                    metadata={
+                        "cart_verification": cart_check.to_dict(),
+                        "failure_category": "no_expected_result",
+                        "action_lifecycle": build_action_lifecycle(
+                            attempted=True,
+                            executed=True,
+                            expected_change_observed=False,
+                            goal_achieved=False,
+                        ),
+                    },
+                )
+        if res.verified and is_cart_remove_action:
+            rem_check = TaskVerifier.verify_browser_cart_removal(
+                removed_item=(container or ""),
+                prior_cart=before_cart,
+                current_cart=state_after.cart_or_form_state,
+            )
+            if not rem_check.verified:
+                err_msg = f"Clicked '{target}', but cart verification could not confirm item removal."
+                mgr.record_step("", session_id=sid, owner_id=owner, error=err_msg)
+                return ToolResult(
+                    success=False,
+                    tool_name="browser_click",
+                    error=err_msg,
+                    verified=False,
+                    metadata={
+                        "cart_removal_verification": rem_check.to_dict(),
+                        "failure_category": "no_expected_result",
+                        "action_lifecycle": build_action_lifecycle(
+                            attempted=True,
+                            executed=True,
+                            expected_change_observed=False,
+                            goal_achieved=False,
+                        ),
+                    },
                 )
 
+        if not lifecycle:
+            lifecycle = build_action_lifecycle(
+                attempted=True,
+                executed=True,
+                expected_change_observed=bool(res.verified),
+                goal_achieved=bool(res.verified),
+            )
         if res.verified:
             mgr.record_step(f"Clicked '{target}'", session_id=sid, owner_id=owner)
         else:
+            fail_cat = fail_cat or "no_expected_result"
             mgr.record_step("", session_id=sid, owner_id=owner, error=res.message or "DOM unchanged after click.")
         return ToolResult(
             success=True,
             tool_name="browser_click",
             result=_format_obs_summary(res.observation, prefix=res.message),
             verified=bool(res.verified),
-            metadata={"url": res.url, "title": res.title, "verified": bool(res.verified)},
+            metadata={
+                "url": res.url,
+                "title": res.title,
+                "verified": bool(res.verified),
+                "failure_category": fail_cat,
+                "action_lifecycle": lifecycle,
+            },
         )
-    mgr.record_step("", session_id=sid, owner_id=owner, error=res.error)
+    err_str = res.error or f"Failed to click '{target}'."
+    fail_cat = fail_cat or classify_browser_failure(err_str)
+    if not lifecycle:
+        lifecycle = build_action_lifecycle(attempted=True, executed=False)
+    mgr.record_step("", session_id=sid, owner_id=owner, error=err_str)
     return ToolResult(
         success=False,
         tool_name="browser_click",
-        error=res.error or f"Failed to click '{target}'.",
+        error=err_str,
         verified=False,
+        metadata={"failure_category": fail_cat, "action_lifecycle": lifecycle},
     )
 
 
@@ -462,6 +659,15 @@ def browser_type_handler(
         action_type="type",
     )
     _finalize_driver_control(mgr, res, tool_name="browser_type", sid=sid, owner=owner)
+    fail_cat = str(getattr(res, "failure_category", "") or "")
+    lifecycle = dict(getattr(res, "action_lifecycle", None) or {})
+    if not lifecycle:
+        lifecycle = build_action_lifecycle(
+            attempted=True,
+            executed=bool(res.success),
+            expected_change_observed=bool(res.verified),
+            goal_achieved=bool(res.success and res.verified),
+        )
     if res.success:
         if res.verified:
             mgr.record_step(
@@ -470,20 +676,30 @@ def browser_type_handler(
                 owner_id=owner,
             )
         else:
+            fail_cat = fail_cat or ("no_expected_result" if submit else "input_resolution_failure")
             mgr.record_step("", session_id=sid, owner_id=owner, error=res.message or "Typed input could not be verified.")
         return ToolResult(
             success=True,
             tool_name="browser_type",
             result=_format_obs_summary(res.observation, prefix=res.message),
             verified=bool(res.verified),
-            metadata={"url": res.url, "submitted": bool(submit), "verified": bool(res.verified)},
+            metadata={
+                "url": res.url,
+                "submitted": bool(submit),
+                "verified": bool(res.verified),
+                "failure_category": fail_cat,
+                "action_lifecycle": lifecycle,
+            },
         )
-    mgr.record_step("", session_id=sid, owner_id=owner, error=res.error)
+    err_str = res.error or f"Failed to type into '{target}'."
+    fail_cat = fail_cat or classify_browser_failure(err_str, default_category="input_resolution_failure")
+    mgr.record_step("", session_id=sid, owner_id=owner, error=err_str)
     return ToolResult(
         success=False,
         tool_name="browser_type",
-        error=res.error or f"Failed to type into '{target}'.",
+        error=err_str,
         verified=False,
+        metadata={"failure_category": fail_cat, "action_lifecycle": lifecycle},
     )
 
 
@@ -503,25 +719,42 @@ def browser_select_option_handler(target: str, value: str, container: str = "") 
     )
     mgr.sync_from_action(res, session_id=sid, owner_id=owner)
     _finalize_driver_control(mgr, res, tool_name="browser_select_option", sid=sid, owner=owner)
-    if res.success:
-        mgr.record_step(
-            f"Selected '{value}' in '{target}'",
-            session_id=sid,
-            owner_id=owner,
-            selected_option=(target, value),
+    fail_cat = str(getattr(res, "failure_category", "") or "")
+    lifecycle = dict(getattr(res, "action_lifecycle", None) or {})
+    if not lifecycle:
+        lifecycle = build_action_lifecycle(
+            attempted=True,
+            executed=bool(res.success),
+            expected_change_observed=bool(res.verified),
+            goal_achieved=bool(res.success and res.verified),
         )
+    if res.success:
+        if res.verified:
+            mgr.record_step(
+                f"Selected '{value}' in '{target}'",
+                session_id=sid,
+                owner_id=owner,
+                selected_option=(target, value),
+            )
+        else:
+            fail_cat = fail_cat or "no_expected_result"
+            mgr.record_step("", session_id=sid, owner_id=owner, error=res.message or "Dropdown option change unverified.")
         return ToolResult(
             success=True,
             tool_name="browser_select_option",
             result=_format_obs_summary(res.observation, prefix=res.message),
-            verified=res.verified,
+            verified=bool(res.verified),
+            metadata={"failure_category": fail_cat, "action_lifecycle": lifecycle},
         )
-    mgr.record_step("", session_id=sid, owner_id=owner, error=res.error)
+    err_str = res.error or f"Failed to select '{value}' in '{target}'."
+    fail_cat = fail_cat or classify_browser_failure(err_str)
+    mgr.record_step("", session_id=sid, owner_id=owner, error=err_str)
     return ToolResult(
         success=False,
         tool_name="browser_select_option",
-        error=res.error or f"Failed to select '{value}' in '{target}'.",
+        error=err_str,
         verified=False,
+        metadata={"failure_category": fail_cat, "action_lifecycle": lifecycle},
     )
 
 
@@ -541,18 +774,34 @@ def browser_scroll_handler(direction: str = "down", amount: int = 500, target: s
     )
     mgr.sync_from_action(res, session_id=sid, owner_id=owner, action_type="scroll")
     _finalize_driver_control(mgr, res, tool_name="browser_scroll", sid=sid, owner=owner)
+    fail_cat = str(getattr(res, "failure_category", "") or "")
+    lifecycle = dict(getattr(res, "action_lifecycle", None) or {})
+    if not lifecycle:
+        lifecycle = build_action_lifecycle(
+            attempted=True,
+            executed=bool(res.success),
+            expected_change_observed=bool(res.verified),
+            goal_achieved=bool(res.success and res.verified),
+        )
     if res.success:
         return ToolResult(
             success=True,
             tool_name="browser_scroll",
             result=_format_obs_summary(res.observation, prefix=res.message),
             verified=bool(res.verified),
+            metadata={
+                "failure_category": fail_cat or ("" if res.verified else "wrong_scroll_container"),
+                "action_lifecycle": lifecycle,
+            },
         )
+    err_str = res.error or "Failed to scroll page."
+    fail_cat = fail_cat or classify_browser_failure(err_str, default_category="wrong_scroll_container")
     return ToolResult(
         success=False,
         tool_name="browser_scroll",
-        error=res.error or "Failed to scroll page.",
+        error=err_str,
         verified=False,
+        metadata={"failure_category": fail_cat, "action_lifecycle": lifecycle},
     )
 
 

@@ -14,7 +14,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from backend.ai import AIProviderError, get_ai_manager
+from backend.ai import AIProviderError, ModelProfileName, build_routing_kwargs, get_ai_manager
 from backend.core.logging import get_logger
 from backend.security import PrivacyBlackoutError, get_security_manager
 
@@ -290,7 +290,15 @@ class VisualizationService:
         )
 
         provider = self._get_provider()
-        raw_json = provider.generate_structured(prompt, _GeneratedVisualizationPayload)
+        raw_json = provider.generate_structured(
+            prompt,
+            _GeneratedVisualizationPayload,
+            **build_routing_kwargs(
+                provider,
+                profile=ModelProfileName.GENERAL,
+                task_category="visualization",
+            ),
+        )
         data = json.loads(raw_json) if isinstance(raw_json, str) else raw_json
         parsed = _GeneratedVisualizationPayload.model_validate(data)
 

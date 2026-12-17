@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "Hey Luck Edge Companion",
+  "version": "1.1.0",
+  "description": "User-authorized local bridge connecting your existing Microsoft Edge tabs to Hey Luck without separate logins or remote debugging flags.",
+  "permissions": [
+    "tabs",
+    "scripting",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Hey Luck Edge Bridge"
+  }
+}

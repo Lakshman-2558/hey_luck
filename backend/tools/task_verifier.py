@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from typing import Any
 from pydantic import BaseModel, Field
@@ -1062,6 +1063,220 @@ class TaskVerifier:
                 "matching_added_items": matching_added,
                 "qty_delta_since_action": qty_delta,
                 "total": (current_cart or {}).get("total", ""),
+            },
+        )
+
+    @staticmethod
+    def verify_browser_cart_removal(
+        *,
+        removed_item: str,
+        prior_cart: dict[str, Any] | None,
+        current_cart: dict[str, Any] | None,
+        action: str = "remove_from_cart",
+    ) -> TaskVerificationResult:
+        """Verify that a requested product actually disappeared or decreased in quantity."""
+        from backend.browser.session_manager import _extract_cart_items, _parse_item_qty, items_match_request
+
+        before_items = _extract_cart_items(prior_cart)
+        after_items = _extract_cart_items(current_cart)
+        target = (removed_item or "").strip()
+        if not before_items:
+            return TaskVerificationResult(
+                action_attempted=action,
+                observation_attempted=True,
+                verified=False,
+                verification_method="browser_cart_removal_inspection",
+                evidence={"reason": "No prior cart items recorded.", "after_items": after_items},
+            )
+        before_qty = sum(
+            _parse_item_qty(it)
+            for it in before_items
+            if not target or items_match_request(target, it)
+        )
+        after_qty = sum(
+            _parse_item_qty(it)
+            for it in after_items
+            if not target or items_match_request(target, it)
+        )
+        verified = after_qty < before_qty or (len(after_items) < len(before_items) and not target)
+        return TaskVerificationResult(
+            action_attempted=action,
+            observation_attempted=True,
+            verified=verified,
+            verification_method="browser_cart_removal_inspection",
+            evidence={
+                "removed_item": target,
+                "before_qty": before_qty,
+                "after_qty": after_qty,
+                "after_items": after_items,
+            },
+        )
+
+    @staticmethod
+    def verify_browser_search(
+        *,
+        query: str,
+        current_url: str,
+        visible_text: str = "",
+        results: list[Any] | None = None,
+        input_value: str = "",
+        action: str = "browser_search",
+    ) -> TaskVerificationResult:
+        """Verify search execution: query reflected in URL/input/text AND results or page change appeared."""
+        q = (query or "").strip().lower()
+        q_tokens = [tok for tok in re.split(r"\s+", q) if len(tok) > 1]
+        url_low = (current_url or "").lower()
+        txt_low = (visible_text or "").lower()
+        inp_low = (input_value or "").lower()
+        query_present = bool(q) and (
+            q in url_low
+            or q in inp_low
+            or q in txt_low
+            or (bool(q_tokens) and all(tok in url_low or tok in txt_low or tok in inp_low for tok in q_tokens))
+        )
+        has_results = bool(results) and len(results) > 0
+        no_results_hint = any(
+            marker in txt_low
+            for marker in ("0 results", "no results found", "nothing found", "search results for")
+        )
+        verified = query_present and (has_results or no_results_hint or ("?" in url_low and ("q=" in url_low or "query=" in url_low or "search" in url_low)))
+        return TaskVerificationResult(
+            action_attempted=action,
+            observation_attempted=True,
+            verified=verified,
+            verification_method="browser_search_outcome_inspection",
+            evidence={
+                "query": query,
+                "query_present": query_present,
+                "results_count": len(results or []),
+                "current_url": current_url,
+            },
+        )
+
+    @staticmethod
+    def verify_browser_navigation(
+        *,
+        expected_url: str,
+        actual_url: str,
+        download_triggered: bool = False,
+        action: str = "browser_navigate",
+    ) -> TaskVerificationResult:
+        """Verify that navigation reached the intended destination rather than failing or staying blank."""
+        import urllib.parse
+
+        exp_parsed = urllib.parse.urlparse((expected_url or "").strip())
+        act_parsed = urllib.parse.urlparse((actual_url or "").strip())
+        act_host = (act_parsed.hostname or "").lower()
+        exp_host = (exp_parsed.hostname or "").lower()
+        host_ok = (not exp_host) or (exp_host == act_host) or act_host.endswith("." + exp_host) or exp_host.endswith("." + act_host)
+        loaded = bool(actual_url and actual_url != "about:blank")
+        verified = bool(download_triggered or (loaded and host_ok))
+        return TaskVerificationResult(
+            action_attempted=action,
+            observation_attempted=True,
+            verified=verified,
+            verification_method="browser_navigation_inspection",
+            evidence={
+                "expected_url": expected_url,
+                "actual_url": actual_url,
+                "host_match": host_ok,
+                "download_triggered": download_triggered,
+            },
+        )
+
+    @staticmethod
+    def verify_browser_option_selected(
+        *,
+        expected_value: str,
+        selected_value: str = "",
+        visible_text: str = "",
+        form_fields: dict[str, Any] | None = None,
+        dom_changed: bool = False,
+        action: str = "browser_select_option",
+    ) -> TaskVerificationResult:
+        """Verify selected dropdown option from actual resulting page/form state."""
+        val = (expected_value or "").strip().lower()
+        sel_low = (selected_value or "").strip().lower()
+        form_match = any(val and val in str(v).lower() for v in (form_fields or {}).values())
+        sel_match = bool(val) and (val in sel_low)
+        text_match = bool(val) and (val in (visible_text or "").lower()) and dom_changed
+        verified = bool(sel_match or form_match or text_match)
+        return TaskVerificationResult(
+            action_attempted=action,
+            observation_attempted=True,
+            verified=verified,
+            verification_method="browser_dropdown_state_inspection",
+            evidence={
+                "expected_value": expected_value,
+                "selected_value": selected_value,
+                "form_match": form_match,
+                "text_match": text_match,
+            },
+        )
+
+    @staticmethod
+    def verify_browser_form_submission(
+        *,
+        before_url: str,
+        after_url: str,
+        before_text: str = "",
+        after_text: str = "",
+        before_modals: list[str] | None = None,
+        after_modals: list[str] | None = None,
+        action: str = "browser_submit_form",
+    ) -> TaskVerificationResult:
+        """Verify a form submission produced confirmation/transition rather than unchanged fields."""
+        url_changed = (after_url or "") != (before_url or "")
+        modals_changed = list(after_modals or []) != list(before_modals or [])
+        after_low = (after_text or "").lower()
+        confirm_keywords = any(
+            tok in after_low
+            for tok in ("submitted", "confirmed", "thank you", "saved", "success", "booked", "order placed", "receipt")
+        )
+        text_shifted = (after_text or "") != (before_text or "")
+        verified = bool(url_changed or confirm_keywords or (modals_changed and text_shifted))
+        return TaskVerificationResult(
+            action_attempted=action,
+            observation_attempted=True,
+            verified=verified,
+            verification_method="browser_form_submission_inspection",
+            evidence={
+                "url_changed": url_changed,
+                "confirm_keywords": confirm_keywords,
+                "modals_changed": modals_changed,
+                "text_shifted": text_shifted,
+            },
+        )
+
+    @staticmethod
+    def verify_browser_scroll(
+        *,
+        direction: str,
+        moved: bool | None = None,
+        before_pos: float = 0.0,
+        after_pos: float = 0.0,
+        before_text: str = "",
+        after_text: str = "",
+        scroll_target: str = "",
+        action: str = "browser_scroll",
+    ) -> TaskVerificationResult:
+        """Verify that scrolling actually changed viewport/container position or revealed new content."""
+        pos_moved = abs(float(after_pos) - float(before_pos)) > 0.5
+        content_shifted = (after_text or "") != (before_text or "")
+        wrong_container = scroll_target == "wrong_scroll_container"
+        verified = (not wrong_container) and bool(moved is True or pos_moved or content_shifted)
+        return TaskVerificationResult(
+            action_attempted=action,
+            observation_attempted=True,
+            verified=verified,
+            verification_method="browser_scroll_delta_inspection",
+            evidence={
+                "direction": direction,
+                "moved": moved,
+                "before_pos": before_pos,
+                "after_pos": after_pos,
+                "scroll_target": scroll_target,
+                "content_shifted": content_shifted,
             },
         )
 

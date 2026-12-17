@@ -14,6 +14,7 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+import weakref
 import zlib
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -32,6 +33,14 @@ from backend.browser.security import (
     sanitize_web_content,
     validate_browser_url,
 )
+from backend.browser.targeting import (
+    build_action_lifecycle,
+    classify_browser_failure,
+    compute_element_fingerprint,
+    is_element_ref,
+    is_same_semantic_element,
+    resolve_target_candidates,
+)
 from backend.core.config import PROJECT_ROOT, get_settings
 from backend.core.logging import get_logger
 
@@ -42,14 +51,22 @@ class BrowserConnectionError(RuntimeError):
     """Raised when connecting to the user's authorized browser fails (never falls back silently)."""
 
 
+class BrowserTargetingError(LookupError):
+    """Structured element targeting error preserving Phase F3 failure_category."""
+
+    def __init__(self, message: str, *, failure_category: str = "target_not_found") -> None:
+        super().__init__(message)
+        self.failure_category = failure_category
+
+
 _EDGE_SETUP_INSTRUCTIONS = (
-    "Microsoft Edge is not exposing an authorized local debugging endpoint on {cdp_url}. "
-    "Modern Edge (v136+) disables remote debugging on the default profile unless explicitly enabled. "
-    "To connect Hey Luck to an existing Edge session safely:\n"
-    "1. Close Edge windows using your target shortcut, OR launch a dedicated Edge window with:\n"
+    "Microsoft Edge is not currently connected via the Hey Luck Edge Companion Extension or a local debugging endpoint on {cdp_url}. "
+    "Modern Edge (v136+) disables remote debugging on the default profile unless explicitly enabled.\n"
+    "Option 1 (Recommended for your normal already-signed-in Edge): Load the unpacked Hey Luck Edge Companion Extension from "
+    "extensions/edge-bridge in edge://extensions (Developer mode) and connect it to Hey Luck.\n"
+    "Option 2 (Explicit CDP): Close Edge windows using your target shortcut, OR launch an authorized Edge window with:\n"
     "   msedge.exe --remote-debugging-port=9222 --user-data-dir=\"%LOCALAPPDATA%\\Microsoft\\Edge\\HeyLuckUserBrowser\"\n"
-    "2. Sign in normally to your websites in that Edge window (cookies & logins stay inside Edge).\n"
-    "3. Click 'Connect Existing Edge' in Hey Luck to discover tabs and select which tab to control."
+    "Then sign in normally inside Edge and click 'Connect Existing Edge' in Hey Luck to discover tabs and select which tab to control."
 )
 
 
@@ -196,6 +213,8 @@ class BrowserActionResult(BaseModel):
     title: str = ""
     message: str = ""
     error: str | None = None
+    failure_category: str = ""
+    action_lifecycle: dict[str, Any] = Field(default_factory=dict)
     observation: PageObservation | None = None
     tabs: list[BrowserTabInfo] = Field(default_factory=list)
     active_tab_id: str | None = None
@@ -274,6 +293,14 @@ _DOM_INSPECT_SCRIPT = r"""
   const getLabel = (el) => {
     const aria = el.getAttribute('aria-label');
     if (aria) return aria.trim();
+    const labelledBy = el.getAttribute('aria-labelledby');
+    if (labelledBy) {
+      const parts = labelledBy.split(/\s+/).map((id) => {
+        const refEl = document.getElementById(id);
+        return refEl ? (refEl.innerText || refEl.textContent || '').trim() : '';
+      }).filter(Boolean);
+      if (parts.length) return parts.join(' ');
+    }
     if (el.id) {
       const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
       if (lbl && lbl.innerText) return lbl.innerText.trim();
@@ -328,6 +355,9 @@ _DOM_INSPECT_SCRIPT = r"""
     '[role="menuitem"]',
     '[role="option"]',
     '[role="tab"]',
+    '[role="checkbox"]',
+    '[role="radio"]',
+    '[role="switch"]',
     '[onclick]',
     '[data-action]',
     '[data-result-item]'
@@ -351,7 +381,10 @@ _DOM_INSPECT_SCRIPT = r"""
     const rawText = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 140);
     const label = getLabel(el).replace(/\s+/g, ' ').slice(0, 140);
     const typeAttr = (el.getAttribute('type') || '').toLowerCase();
-    const val = typeAttr === 'password' ? '' : String(el.value ?? (el.isContentEditable ? rawText : '')).slice(0, 120);
+    const secretRe = /(password|passcode|otp|cvv|cvc|card.?num|secret|token|ssn|api.?key)/i;
+    const hideVal = typeAttr === 'password' || secretRe.test(`${label} ${el.id || ''} ${el.getAttribute('name') || ''}`);
+    const val = hideVal ? '' : String(el.value ?? (el.isContentEditable ? rawText : '')).slice(0, 120);
+    const r = el.getBoundingClientRect();
     elements.push({
       ref,
       role,
@@ -363,9 +396,12 @@ _DOM_INSPECT_SCRIPT = r"""
       containerText: getContainerText(el),
       disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
       tag,
+      elementId: (el.id || '').slice(0, 80),
+      testId: (el.getAttribute('data-testid') || el.getAttribute('data-test-id') || el.getAttribute('data-qa') || '').slice(0, 80),
+      rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
       checked: typeof el.checked === 'boolean' && (typeAttr === 'checkbox' || typeAttr === 'radio') ? el.checked : null
     });
-    if (elements.length >= 100) break;
+    if (elements.length >= 120) break;
   }
 
   // Extract structured search / list results when present
@@ -530,15 +566,48 @@ def _extract_document_text_from_bytes(raw_bytes: bytes, filename: str = "") -> s
     return sanitize_web_content(text, max_chars=2500)
 
 
+class _PersistentProfileHost:
+    """Shares one Playwright worker thread and persistent Edge BrowserContext per user_data_dir."""
+
+    def __init__(self, key: tuple[str, bool], executor: concurrent.futures.ThreadPoolExecutor) -> None:
+        self.key = key
+        self.executor = executor
+        self.pw: Any = None
+        self.browser: Any = None
+        self.context: Any = None
+        self.drivers: weakref.WeakSet[Any] = weakref.WeakSet()
+        self.claimed_initial_pages: set[int] = set()
+        self.lock = threading.RLock()
+
+    def is_alive(self) -> bool:
+        if self.context is None:
+            return False
+        if self.browser is not None:
+            try:
+                if not self.browser.is_connected():
+                    return False
+            except Exception:
+                return False
+        try:
+            _ = self.context.pages
+            return True
+        except Exception:
+            return False
+
+
+_PERSISTENT_HOSTS_LOCK = threading.Lock()
+_PERSISTENT_HOSTS: dict[tuple[str, bool], _PersistentProfileHost] = {}
+
+
 class PlaywrightEdgeDriver(BrowserDriver):
-    """Persistent Playwright-backed browser driver using Edge/Chrome persistent profile or CDP attach."""
+    """Persistent Playwright-backed browser driver using a unified persistent Edge profile or explicit CDP."""
 
     def __init__(
         self,
         *,
         owner_id: str = "local",
         session_id: str | None = None,
-        connection_mode: str = "auto",
+        connection_mode: str = "managed_profile",
         headless: bool | None = None,
         channel: str | None = None,
         user_data_dir: str | None = None,
@@ -555,7 +624,7 @@ class PlaywrightEdgeDriver(BrowserDriver):
         self._owner_id = re.sub(r"[^a-zA-Z0-9_-]", "_", (owner_id or "local").strip() or "local")
         clean_sid = (session_id or "").strip()
         self._session_id = re.sub(r"[^a-zA-Z0-9_-]", "_", clean_sid) if clean_sid else ""
-        self._connection_mode = (connection_mode or "auto").strip().lower()
+        self._connection_mode = (connection_mode or "managed_profile").strip().lower()
         self._channel = (
             channel
             or os.environ.get("HEY_LUCK_BROWSER_CHANNEL", "").strip()
@@ -567,10 +636,11 @@ class PlaywrightEdgeDriver(BrowserDriver):
             if cdp_url is not None
             else (
                 os.environ.get("HEY_LUCK_BROWSER_CDP_URL", "").strip()
-                or settings.browser_cdp_url
+                if self._connection_mode == "user_edge_cdp"
+                else ""
             )
         ).strip()
-        if self._connection_mode == "managed_profile" and cdp_url is None:
+        if self._connection_mode in ("managed_profile", "auto") and cdp_url is None:
             resolved_cdp = ""
         self._cdp_url = resolved_cdp
         self._profile_dir = (
@@ -589,19 +659,11 @@ class PlaywrightEdgeDriver(BrowserDriver):
                 or settings.browser_user_data_dir
             )
         ).strip()
-        is_isolated_named_session = bool(
-            self._session_id and self._session_id not in ("default", f"default_{self._owner_id}")
-        )
+        # Share ONE persistent browser profile per owner across all chat sessions so logins never reset.
         if raw_user_data:
-            base_dir = Path(raw_user_data).expanduser()
-            self._user_data_dir: Path | None = (base_dir / self._session_id) if is_isolated_named_session else base_dir
+            self._user_data_dir: Path | None = Path(raw_user_data).expanduser()
         elif use_persistent_profile:
-            if is_isolated_named_session:
-                self._user_data_dir = (
-                    PROJECT_ROOT / settings.data_dir / "browser_profile" / self._owner_id / self._session_id
-                )
-            else:
-                self._user_data_dir = PROJECT_ROOT / settings.data_dir / "browser_profile" / self._owner_id
+            self._user_data_dir = PROJECT_ROOT / settings.data_dir / "browser_profile" / self._owner_id
         else:
             self._user_data_dir = None
         self._download_dir = (
@@ -615,8 +677,23 @@ class PlaywrightEdgeDriver(BrowserDriver):
         self._attached_over_cdp = False
         self._timeout_ms = timeout_ms
         self._op_lock = threading.Lock()
-        # Playwright sync API objects MUST stay on a single clean OS thread with no foreign asyncio loop.
-        self._executor = self._create_worker_executor()
+        self._shared_host: _PersistentProfileHost | None = None
+        if self._use_persistent_profile and self._user_data_dir is not None and not self._cdp_url:
+            host_key = (str(self._user_data_dir.resolve()), bool(self._headless))
+            with _PERSISTENT_HOSTS_LOCK:
+                host = _PERSISTENT_HOSTS.get(host_key)
+                if host is None:
+                    host = _PersistentProfileHost(host_key, self._create_worker_executor())
+                    _PERSISTENT_HOSTS[host_key] = host
+                elif getattr(host.executor, "_shutdown", False):
+                    host.executor = self._create_worker_executor()
+                with host.lock:
+                    host.drivers.add(self)
+                self._shared_host = host
+            self._executor = host.executor
+        else:
+            # Playwright sync API objects MUST stay on a single clean OS thread with no foreign asyncio loop.
+            self._executor = self._create_worker_executor()
         self._pw: Any = None
         self._browser: Any = None
         self._context: Any = None
@@ -629,6 +706,7 @@ class PlaywrightEdgeDriver(BrowserDriver):
         self._pending_downloads: list[Any] = []
         self._downloads: list[dict[str, Any]] = []
         self._last_elements_by_page: dict[int, dict[str, PageElementInfo]] = {}
+        self._last_observations_by_page: dict[int, PageObservation] = {}
         self._closed = False
         self._lock = threading.RLock()
 
@@ -661,8 +739,21 @@ class PlaywrightEdgeDriver(BrowserDriver):
                 if self._closed:
                     raise RuntimeError("Browser driver has been closed.")
                 executor = self._executor
+                if getattr(executor, "_shutdown", False):
+                    executor = self._create_worker_executor()
+                    self._executor = executor
+                    if self._shared_host is not None:
+                        self._shared_host.executor = executor
             timeout_sec = max(20.0, (self._timeout_ms / 1000.0) + 10.0)
-            fut = executor.submit(fn, *args, **kwargs)
+            try:
+                fut = executor.submit(fn, *args, **kwargs)
+            except RuntimeError:
+                with self._lock:
+                    executor = self._create_worker_executor()
+                    self._executor = executor
+                    if self._shared_host is not None:
+                        self._shared_host.executor = executor
+                fut = executor.submit(fn, *args, **kwargs)
             try:
                 return fut.result(timeout=timeout_sec)
             except concurrent.futures.TimeoutError as exc:
@@ -682,6 +773,8 @@ class PlaywrightEdgeDriver(BrowserDriver):
                     except Exception:
                         pass
                     self._executor = self._create_worker_executor()
+                    if self._shared_host is not None:
+                        self._shared_host.executor = self._executor
                 raise TimeoutError(f"Browser operation timed out after {timeout_sec:.0f}s.") from exc
 
     def _is_context_alive_on_thread(self) -> bool:
@@ -756,6 +849,34 @@ class PlaywrightEdgeDriver(BrowserDriver):
         return self._tabs[self._active_tab_id]
 
     def _ensure_browser_on_thread(self) -> Any:
+        if self._shared_host is not None and not self._attached_over_cdp:
+            with self._shared_host.lock:
+                if self._shared_host.is_alive():
+                    self._pw = self._shared_host.pw
+                    self._browser = self._shared_host.browser
+                    self._context = self._shared_host.context
+                    alive = [tid for tid in self._tab_order if tid in self._tabs and not self._tabs[tid].is_closed()]
+                    if alive:
+                        self._tab_order = alive
+                        if self._active_tab_id not in alive:
+                            self._active_tab_id = alive[-1]
+                        return self._tabs[self._active_tab_id]
+                    # Claim an unclaimed blank startup tab if available, otherwise open a fresh tab
+                    existing_pages = [p for p in (getattr(self._context, "pages", []) or []) if not p.is_closed()]
+                    for p in existing_pages:
+                        if id(p) not in self._shared_host.claimed_initial_pages:
+                            self._shared_host.claimed_initial_pages.add(id(p))
+                            tid = f"tab_{uuid.uuid4().hex[:6]}"
+                            self._page_to_tab_id[id(p)] = tid
+                            self._tabs[tid] = p
+                            self._tab_order.append(tid)
+                            self._active_tab_id = tid
+                            self._attach_page_listeners(tid, p)
+                            return p
+                    page = self._create_tab_on_thread()
+                    self._shared_host.claimed_initial_pages.add(id(page))
+                    return page
+
         if self._is_context_alive_on_thread():
             if self._attached_over_cdp:
                 adopted = self._adopt_existing_pages_on_thread(select_preferred=False)
@@ -780,7 +901,10 @@ class PlaywrightEdgeDriver(BrowserDriver):
 
         self._pw = sync_playwright().start()
         self._attached_over_cdp = False
-        launch_args = ["--disable-blink-features=AutomationControlled"]
+        launch_args = [
+            "--disable-blink-features=AutomationControlled",
+            "--window-size=1440,900" if self._headless else "--start-maximized",
+        ]
         if self._profile_dir:
             launch_args.append(f"--profile-directory={self._profile_dir}")
 
@@ -805,7 +929,7 @@ class PlaywrightEdgeDriver(BrowserDriver):
                 self._context = contexts[0]
             else:
                 self._context = self._browser.new_context(
-                    viewport={"width": 1280, "height": 800},
+                    no_viewport=True,
                     accept_downloads=True,
                 )
             try:
@@ -825,34 +949,46 @@ class PlaywrightEdgeDriver(BrowserDriver):
             self._user_data_dir.mkdir(parents=True, exist_ok=True)
             persistent_kwargs: dict[str, Any] = {
                 "headless": self._headless,
-                "viewport": {"width": 1280, "height": 800},
+                "no_viewport": True,
                 "accept_downloads": True,
                 "args": launch_args,
             }
-            try:
-                self._context = self._pw.chromium.launch_persistent_context(
-                    user_data_dir=str(self._user_data_dir),
-                    channel=self._channel,
-                    **persistent_kwargs,
-                )
-            except Exception as exc:
-                low_err = str(exc).lower()
-                if any(k in low_err for k in ("processsingleton", "already in use", "singletonlock", "user data directory")):
-                    raise RuntimeError(
-                        f"Browser profile '{self._user_data_dir}' is locked by an already-open browser window. "
-                        "Close that browser window, use Hey Luck's dedicated persistent profile, or set HEY_LUCK_BROWSER_CDP_URL."
-                    ) from exc
-                logger.warning(
-                    "Playwright persistent launch with channel='%s' failed (%s); falling back to default chromium.",
-                    self._channel,
-                    exc,
-                )
-                self._context = self._pw.chromium.launch_persistent_context(
-                    user_data_dir=str(self._user_data_dir),
-                    **persistent_kwargs,
-                )
+            launch_error: Exception | None = None
+            attempts: list[dict[str, Any]] = []
+            if not self._headless:
+                attempts.append({"channel": self._channel, "chromium_sandbox": True})
+            attempts.append({"channel": self._channel})
+            attempts.append({})
+
+            for opts in attempts:
+                try:
+                    self._context = self._pw.chromium.launch_persistent_context(
+                        user_data_dir=str(self._user_data_dir),
+                        **opts,
+                        **persistent_kwargs,
+                    )
+                    launch_error = None
+                    break
+                except Exception as exc:
+                    low_err = str(exc).lower()
+                    if any(k in low_err for k in ("processsingleton", "already in use", "singletonlock", "user data directory")):
+                        raise RuntimeError(
+                            f"Browser profile '{self._user_data_dir}' is locked by an already-open browser window. "
+                            "Close that lingering browser window so Hey Luck can reopen your persistent Edge profile cleanly."
+                        ) from exc
+                    launch_error = exc
+                    logger.debug("Playwright persistent launch attempt %s failed: %s", opts or "default_chromium", exc)
+            if launch_error is not None:
+                raise launch_error
+
             self._browser = getattr(self._context, "browser", None)
             self._context.set_default_timeout(self._timeout_ms)
+            if self._shared_host is not None:
+                with self._shared_host.lock:
+                    self._shared_host.pw = self._pw
+                    self._shared_host.browser = self._browser
+                    self._shared_host.context = self._context
+                    self._shared_host.claimed_initial_pages.clear()
             self._tabs.clear()
             self._tab_order.clear()
             existing_pages = [p for p in (getattr(self._context, "pages", []) or []) if not p.is_closed()]
@@ -861,10 +997,16 @@ class PlaywrightEdgeDriver(BrowserDriver):
                     tid = f"tab_{uuid.uuid4().hex[:6]}"
                     self._tabs[tid] = p
                     self._tab_order.append(tid)
+                    self._page_to_tab_id[id(p)] = tid
                     self._attach_page_listeners(tid, p)
+                    if self._shared_host is not None:
+                        self._shared_host.claimed_initial_pages.add(id(p))
                 self._active_tab_id = self._tab_order[0]
                 return self._tabs[self._active_tab_id]
-            return self._create_tab_on_thread()
+            page = self._create_tab_on_thread()
+            if self._shared_host is not None:
+                self._shared_host.claimed_initial_pages.add(id(page))
+            return page
 
         launch_kwargs: dict[str, Any] = {
             "headless": self._headless,
@@ -877,7 +1019,7 @@ class PlaywrightEdgeDriver(BrowserDriver):
             self._browser = self._pw.chromium.launch(**launch_kwargs)
 
         self._context = self._browser.new_context(
-            viewport={"width": 1280, "height": 800},
+            no_viewport=True,
             accept_downloads=True,
         )
         self._context.set_default_timeout(self._timeout_ms)
@@ -1015,22 +1157,55 @@ class PlaywrightEdgeDriver(BrowserDriver):
         self._flush_pending_downloads_on_thread()
 
         raw = page.evaluate(_DOM_INSPECT_SCRIPT, annotate_refs)
-        elements = [
-            PageElementInfo(
-                ref=str(el.get("ref") or ""),
-                role=str(el.get("role") or "element"),
-                name=sanitize_web_content(str(el.get("name") or ""), max_chars=140),
-                text=sanitize_web_content(str(el.get("text") or ""), max_chars=140),
-                placeholder=sanitize_web_content(str(el.get("placeholder") or ""), max_chars=100),
-                value=sanitize_web_content(str(el.get("value") or ""), max_chars=120),
-                href=str(el.get("href") or ""),
-                container_text=sanitize_web_content(str(el.get("containerText") or ""), max_chars=140),
-                disabled=bool(el.get("disabled", False)),
-                tag=str(el.get("tag") or ""),
-                checked=el.get("checked"),
+        obs_id = f"obs_{uuid.uuid4().hex[:12]}"
+        elements: list[PageElementInfo] = []
+        for el in (raw.get("elements") or []):
+            role = str(el.get("role") or "element")
+            tag = str(el.get("tag") or "")
+            name = sanitize_web_content(str(el.get("name") or ""), max_chars=140)
+            text = sanitize_web_content(str(el.get("text") or ""), max_chars=140)
+            placeholder = sanitize_web_content(str(el.get("placeholder") or ""), max_chars=100)
+            container_text = sanitize_web_content(str(el.get("containerText") or ""), max_chars=140)
+            href = str(el.get("href") or "")
+            element_id = str(el.get("elementId") or el.get("element_id") or "")[:80]
+            test_id = str(el.get("testId") or el.get("test_id") or "")[:80]
+            raw_rect = el.get("rect") if isinstance(el.get("rect"), dict) else {}
+            rect = {
+                k: float(raw_rect[k])
+                for k in ("x", "y", "width", "height")
+                if k in raw_rect and isinstance(raw_rect[k], (int, float))
+            }
+            fp = str(el.get("fingerprint") or "") or compute_element_fingerprint(
+                role=role,
+                tag=tag,
+                name=name,
+                text=text,
+                placeholder=placeholder,
+                element_id=element_id,
+                test_id=test_id,
+                container_text=container_text,
+                href=href,
             )
-            for el in (raw.get("elements") or [])
-        ]
+            elements.append(
+                PageElementInfo(
+                    ref=str(el.get("ref") or ""),
+                    role=role,
+                    name=name,
+                    text=text,
+                    placeholder=placeholder,
+                    value=sanitize_web_content(str(el.get("value") or ""), max_chars=120),
+                    href=href,
+                    container_text=container_text,
+                    disabled=bool(el.get("disabled", False)),
+                    tag=tag,
+                    checked=el.get("checked"),
+                    element_id=element_id,
+                    test_id=test_id,
+                    fingerprint=fp,
+                    observation_id=obs_id,
+                    rect=rect,
+                )
+            )
         if annotate_refs:
             self._last_elements_by_page[id(page)] = {
                 el.ref.lower(): el for el in elements if el.ref
@@ -1109,7 +1284,7 @@ class PlaywrightEdgeDriver(BrowserDriver):
             except Exception as exc:
                 logger.debug("Screenshot capture warning: %s", exc)
 
-        return PageObservation(
+        obs_obj = PageObservation(
             url=str(raw.get("url") or page.url or "about:blank"),
             title=sanitize_web_content(str(raw.get("title") or ""), max_chars=200),
             visible_text=visible_clean,
@@ -1123,7 +1298,12 @@ class PlaywrightEdgeDriver(BrowserDriver):
             has_captcha_or_auth_gate=has_gate,
             captcha_or_auth_reason=gate_reason,
             screenshot_b64=shot_b64,
+            observation_id=obs_id,
+            tab_id=self._active_tab_id,
         )
+        if annotate_refs:
+            self._last_observations_by_page[id(page)] = obs_obj
+        return obs_obj
 
     def _pick_best_locator(self, candidate_loc: Any) -> Any | None:
         """Select the first visible candidate when multiple matches exist."""
@@ -1134,12 +1314,18 @@ class PlaywrightEdgeDriver(BrowserDriver):
         if not isinstance(cnt, int) or cnt <= 0:
             return None
         if cnt == 1:
-            return candidate_loc.first
+            single = candidate_loc.first
+            try:
+                if single.is_visible() is False:
+                    return None
+            except Exception:
+                pass
+            return single
         limit = min(cnt, 8)
         for i in range(limit):
             item = candidate_loc.nth(i)
             try:
-                if item.is_visible():
+                if item.is_visible() is not False:
                     return item
             except Exception:
                 return item
@@ -1211,8 +1397,13 @@ class PlaywrightEdgeDriver(BrowserDriver):
             pass
         return None
 
-    def _resolve_in_scope_on_thread(self, scope: Any, clean: str) -> Any | None:
-        for role in ("button", "link", "textbox", "searchbox", "combobox", "menuitem", "option", "tab", "checkbox", "radio"):
+    def _resolve_in_scope_on_thread(self, scope: Any, clean: str, *, input_only: bool = False) -> Any | None:
+        roles = (
+            ("textbox", "searchbox", "combobox", "spinbutton", "button")
+            if input_only
+            else ("button", "link", "menuitem", "option", "tab", "checkbox", "radio", "switch", "combobox", "textbox", "searchbox")
+        )
+        for role in roles:
             try:
                 loc = self._pick_best_locator(scope.get_by_role(role, name=clean, exact=False))
                 if loc is not None:
@@ -1220,7 +1411,7 @@ class PlaywrightEdgeDriver(BrowserDriver):
             except Exception:
                 pass
 
-        for getter_name in ("get_by_label", "get_by_placeholder", "get_by_text"):
+        for getter_name in ("get_by_label", "get_by_placeholder"):
             getter = getattr(scope, getter_name, None)
             if getter is None:
                 continue
@@ -1231,6 +1422,38 @@ class PlaywrightEdgeDriver(BrowserDriver):
             except Exception:
                 pass
 
+        if clean.startswith(("#", ".", "[")):
+            try:
+                loc = self._pick_best_locator(scope.locator(clean))
+                if loc is not None:
+                    return loc
+            except Exception:
+                pass
+
+        if not input_only:
+            try:
+                tid_loc = self._pick_best_locator(scope.locator(f'[data-testid="{clean}"]'))
+                if tid_loc is not None:
+                    return tid_loc
+            except Exception:
+                pass
+            get_txt = getattr(scope, "get_by_text", None)
+            if get_txt is not None:
+                try:
+                    loc = self._pick_best_locator(get_txt(clean, exact=True))
+                    if loc is not None:
+                        try:
+                            tag_res = loc.evaluate(
+                                "el => { const c = el && el.closest ? el.closest('a,button,input,select,textarea,[role=\"button\"],[role=\"link\"],[role=\"menuitem\"],[role=\"option\"],[role=\"tab\"],[onclick]') : null; return c ? c.tagName.toLowerCase() : (el && el.tagName ? el.tagName.toLowerCase() : ''); }"
+                            )
+                        except Exception:
+                            tag_res = None
+                        # Reject plain descriptive paragraphs/headings in real DOMs
+                        if not isinstance(tag_res, str) or tag_res not in ("p", "h1", "h2", "h3", "h4", "h5", "h6", "article", "section"):
+                            return loc
+                except Exception:
+                    pass
+
         try:
             loc = self._pick_best_locator(scope.locator(clean))
             if loc is not None:
@@ -1239,7 +1462,15 @@ class PlaywrightEdgeDriver(BrowserDriver):
             pass
         return None
 
-    def _resolve_locator_on_thread(self, page: Any, target: str, *, container: str = "") -> Any:
+    def _resolve_locator_on_thread(
+        self,
+        page: Any,
+        target: str,
+        *,
+        container: str = "",
+        input_only: bool = False,
+        live_observation: PageObservation | None = None,
+    ) -> Any:
         raw_target = (target or "").strip()
         clean_container = (container or "").strip()
         if " >> " in raw_target and not clean_container:
@@ -1249,59 +1480,134 @@ class PlaywrightEdgeDriver(BrowserDriver):
         else:
             clean = raw_target
         if not clean:
-            raise ValueError("Target element reference or label cannot be empty.")
+            raise BrowserTargetingError(
+                "Target element reference or label cannot be empty.",
+                failure_category="input_resolution_failure" if input_only else "target_not_found",
+            )
 
         cached_map = self._last_elements_by_page.get(id(page), {})
-        cached_info = cached_map.get(clean.lower()) if clean.lower().startswith("e") and clean[1:].isdigit() else None
+        cached_info = cached_map.get(clean.lower()) if is_element_ref(clean) else None
+        live_elements = list(live_observation.elements or []) if live_observation is not None else []
 
-        # 1. Exact semantic ref handle assigned during inspect_page (e.g. "e3")
-        if clean.lower().startswith("e") and clean[1:].isdigit() and not clean_container:
+        # 1. Semantic ref handle assigned during inspect_page (e.g. "e3") with stale-ref verification
+        if is_element_ref(clean) and not clean_container:
+            live_match = next(
+                (el for el in live_elements if (el.ref or "").strip().lower() == clean.lower()),
+                None,
+            )
+            if cached_info is not None and live_match is not None:
+                if not is_same_semantic_element(cached_info, live_match):
+                    raise BrowserTargetingError(
+                        f"Stale element reference '{clean}': previously '{cached_info.name or cached_info.text}', now '{live_match.name or live_match.text}' (stale_element_ref).",
+                        failure_category="stale_element_ref",
+                    )
+            if live_match is not None and live_match.disabled:
+                raise BrowserTargetingError(
+                    f"Target element '{clean}' ({live_match.name or live_match.text}) is disabled (element_disabled).",
+                    failure_category="element_disabled",
+                )
             loc = page.locator(f'[data-hlk-ref="{clean.lower()}"]').first
             try:
                 if loc.count() > 0:
                     return loc
             except Exception:
                 pass
-            # Ref became stale after SPA re-render: re-resolve semantically from cached snapshot!
-            if cached_info is not None:
-                fallback_container = cached_info.container_text[:60] if cached_info.container_text else ""
+            # Ref disappeared after SPA re-render: recover ONLY when exact same semantic + container identity can be resolved
+            if cached_info is not None and cached_info.container_text:
+                fallback_container = cached_info.container_text[:60]
                 fallback_name = cached_info.name or cached_info.text or cached_info.placeholder
                 if fallback_name:
-                    if fallback_container:
-                        c_scope = self._find_container_scope_on_thread(page, fallback_container)
-                        if c_scope is not None:
-                            scoped_loc = self._resolve_in_scope_on_thread(c_scope, fallback_name)
-                            if scoped_loc is not None:
-                                return scoped_loc
-                    sem_loc = self._resolve_in_scope_on_thread(page, fallback_name)
-                    if sem_loc is not None:
-                        return sem_loc
+                    c_scope = self._find_container_scope_on_thread(page, fallback_container)
+                    if c_scope is not None:
+                        scoped_loc = self._resolve_in_scope_on_thread(c_scope, fallback_name, input_only=input_only)
+                        if scoped_loc is not None:
+                            return scoped_loc
+            raise BrowserTargetingError(
+                f"Stale element reference '{clean}' is no longer attached to the page (stale_element_ref).",
+                failure_category="stale_element_ref",
+            )
 
-        # 2. Container-scoped targeting (disambiguates repeated controls like multiple "ADD" buttons)
+        # 2. Check structured observation for ambiguity or disabled states before choosing first match
+        if live_elements and not clean.startswith(("#", ".", "[")):
+            cand, cand_cat, cand_err = resolve_target_candidates(
+                live_elements,
+                clean,
+                container=clean_container,
+                input_only=input_only,
+            )
+            if cand is None and cand_cat in ("ambiguous_target", "element_disabled"):
+                raise BrowserTargetingError(cand_err, failure_category=cand_cat)
+            if cand_cat == "element_disabled":
+                raise BrowserTargetingError(cand_err, failure_category="element_disabled")
+
+        # 3. Container-scoped targeting (disambiguates repeated controls like multiple "ADD" buttons)
         effective_container = clean_container or (cached_info.container_text[:60] if cached_info and cached_info.container_text else "")
         if effective_container:
             target_label = clean
             if cached_info is not None:
                 target_label = cached_info.name or cached_info.text or cached_info.placeholder or clean
             c_scope = self._find_container_scope_on_thread(page, effective_container)
+            if c_scope is None and clean_container:
+                raise BrowserTargetingError(
+                    f"Container '{clean_container}' could not be found on the page (target_not_found).",
+                    failure_category="target_not_found",
+                )
             if c_scope is not None:
-                if clean.lower().startswith("e") and clean[1:].isdigit():
+                if is_element_ref(clean):
                     ref_in_scope = c_scope.locator(f'[data-hlk-ref="{clean.lower()}"]').first
                     try:
                         if ref_in_scope.count() > 0:
                             return ref_in_scope
                     except Exception:
                         pass
-                scoped_loc = self._resolve_in_scope_on_thread(c_scope, target_label)
+                scoped_loc = self._resolve_in_scope_on_thread(c_scope, target_label, input_only=input_only)
                 if scoped_loc is not None:
                     return scoped_loc
 
-        # 3. Page-wide semantic accessibility / label / placeholder / text / CSS lookup
-        found = self._resolve_in_scope_on_thread(page, clean)
+        # 4. Page-wide semantic accessibility / label / placeholder / CSS lookup
+        found = self._resolve_in_scope_on_thread(page, clean, input_only=input_only)
         if found is not None:
             return found
 
-        raise LookupError(f"Could not find interactive element matching '{clean}' on the current page.")
+        raise BrowserTargetingError(
+            f"Could not find interactive element matching '{clean}' on the current page.",
+            failure_category="input_resolution_failure" if input_only else "target_not_found",
+        )
+
+    def _find_clickable_search_trigger_on_thread(
+        self,
+        page: Any,
+        target: str,
+        *,
+        container: str = "",
+    ) -> Any | None:
+        """Locate a clickable trigger (e.g., Swiggy 'Search for restaurant, item or more' link/card) when no input exists yet."""
+        clean = (target or "").strip()
+        if not clean or is_element_ref(clean) or clean.startswith(("#", ".", "[")):
+            return None
+        scope = self._find_container_scope_on_thread(page, container) if (container or "").strip() else page
+        if scope is None:
+            return None
+        for role in ("link", "button", "search"):
+            try:
+                loc = self._pick_best_locator(scope.get_by_role(role, name=clean, exact=False))
+                if loc is not None:
+                    return loc
+            except Exception:
+                pass
+        get_txt = getattr(scope, "get_by_text", None)
+        if get_txt is not None:
+            try:
+                loc = self._pick_best_locator(get_txt(clean, exact=False))
+                if loc is not None:
+                    is_clickable = loc.evaluate(
+                        "el => { if (!el) return false; const p = el.closest('a,button,[role=\"button\"],[role=\"link\"],[role=\"search\"],[tabindex]'); if (p) return true; const t = (el.tagName || '').toLowerCase(); return !['p','h1','h2','h3','h4','h5','h6','article','section'].includes(t) && /search/i.test((el.innerText || el.textContent || '')); }"
+                    )
+                    if is_clickable is True:
+                        return loc
+            except Exception:
+                pass
+        return None
 
     def _dismiss_blocking_overlay_on_thread(self, page: Any) -> bool:
         """Attempt non-destructive dismissal of overlays/popups blocking pointer clicks."""
@@ -1351,7 +1657,29 @@ class PlaywrightEdgeDriver(BrowserDriver):
             pass
         return ""
 
-    def _cleanup_on_thread(self) -> None:
+    def _cleanup_on_thread(self, *, force_host_close: bool = False) -> None:
+        if self._shared_host is not None and not self._attached_over_cdp and not force_host_close:
+            with self._shared_host.lock:
+                still_in_use = any(d is not self for d in self._shared_host.drivers)
+            # Close only this driver's own tabs if sibling drivers still use the shared persistent browser.
+            for p in list(self._tabs.values()):
+                try:
+                    self._shared_host.claimed_initial_pages.discard(id(p))
+                    if still_in_use and not p.is_closed():
+                        p.close()
+                except Exception:
+                    pass
+            if still_in_use:
+                self._tabs.clear()
+                self._tab_order.clear()
+                self._page_to_tab_id.clear()
+                self._listened_page_ids.clear()
+                self._active_tab_id = None
+                self._context = None
+                self._browser = None
+                self._pw = None
+                return
+
         if self._attached_over_cdp:
             # Detach cleanly without closing the user's running external browser window.
             for obj, method in ((self._browser, "close"), (self._pw, "stop")):
@@ -1367,6 +1695,12 @@ class PlaywrightEdgeDriver(BrowserDriver):
                         getattr(obj, method)()
                     except Exception:
                         pass
+        if self._shared_host is not None:
+            with self._shared_host.lock:
+                self._shared_host.context = None
+                self._shared_host.browser = None
+                self._shared_host.pw = None
+                self._shared_host.claimed_initial_pages.clear()
         self._tabs.clear()
         self._tab_order.clear()
         self._page_to_tab_id.clear()
@@ -1496,11 +1830,66 @@ class PlaywrightEdgeDriver(BrowserDriver):
             )
             before_checked = {el.ref: el.checked for el in before_obs.elements if el.checked is not None}
             before_forms = dict(before_obs.form_fields)
-            loc = self._resolve_locator_on_thread(page, target, container=container)
+            loc = self._resolve_locator_on_thread(
+                page,
+                target,
+                container=container,
+                live_observation=before_obs,
+            )
             try:
                 loc.scroll_into_view_if_needed(timeout=3000)
             except Exception:
                 pass
+            # Real DOM pre-click validation: check disabled state, sticky header obstruction & elementFromPoint interception
+            try:
+                pre_check = loc.evaluate(
+                    """el => {
+                      if (!el) return null;
+                      const dis = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
+                      if (dis) return { ok: false, reason: 'element_disabled' };
+                      el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+                      let rect = el.getBoundingClientRect();
+                      for (const hdr of document.querySelectorAll("header, nav, [style*='sticky'], [style*='fixed']")) {
+                        const hst = window.getComputedStyle(hdr);
+                        if (hst && (hst.position === 'fixed' || hst.position === 'sticky')) {
+                          const hr = hdr.getBoundingClientRect();
+                          if (hr.top <= 4 && hr.bottom > rect.top && hr.height < window.innerHeight * 0.45 && !hdr.contains(el)) {
+                            window.scrollBy(0, -(hr.bottom - rect.top + 16));
+                            rect = el.getBoundingClientRect();
+                            break;
+                          }
+                        }
+                      }
+                      const cx = Math.min(Math.max(rect.left + rect.width / 2, 1), window.innerWidth - 2);
+                      const cy = Math.min(Math.max(rect.top + rect.height / 2, 1), window.innerHeight - 2);
+                      const top = document.elementFromPoint(cx, cy);
+                      const intercepted = Boolean(top && top !== el && !el.contains(top) && !top.contains(el));
+                      return { ok: !intercepted, reason: intercepted ? 'click_intercepted' : '', topTag: top ? top.tagName : '' };
+                    }"""
+                )
+            except Exception:
+                pre_check = None
+            if isinstance(pre_check, dict):
+                if pre_check.get("reason") == "element_disabled":
+                    raise BrowserTargetingError(f"Element '{target}' is disabled (element_disabled).", failure_category="element_disabled")
+                if pre_check.get("reason") == "click_intercepted":
+                    self._dismiss_blocking_overlay_on_thread(page)
+                    loc = self._resolve_locator_on_thread(page, target, container=container, live_observation=before_obs)
+                    try:
+                        recheck = loc.evaluate(
+                            """el => {
+                              const r = el.getBoundingClientRect();
+                              const top = document.elementFromPoint(r.left + r.width/2, r.top + r.height/2);
+                              return Boolean(top && top !== el && !el.contains(top) && !top.contains(el));
+                            }"""
+                        )
+                    except Exception:
+                        recheck = False
+                    if recheck is True:
+                        raise BrowserTargetingError(
+                            f"Click on '{target}' intercepted by page overlay/header (click_intercepted).",
+                            failure_category="click_intercepted",
+                        )
             try:
                 loc.click(timeout=5000)
             except Exception as click_exc:
@@ -1567,6 +1956,13 @@ class PlaywrightEdgeDriver(BrowserDriver):
                         else f"Clicked '{target}' (DOM unchanged; unverified)"
                     )
                 ),
+                failure_category="" if changed else "no_expected_result",
+                action_lifecycle=build_action_lifecycle(
+                    attempted=True,
+                    executed=True,
+                    expected_change_observed=changed,
+                    goal_achieved=changed,
+                ),
                 observation=after_obs,
                 tabs=tabs,
                 active_tab_id=active_id,
@@ -1574,8 +1970,23 @@ class PlaywrightEdgeDriver(BrowserDriver):
 
         try:
             return self._run(_op)
+        except BrowserTargetingError as exc:
+            return BrowserActionResult(
+                success=False,
+                verified=False,
+                error=f"Click on '{target}' failed: {exc}",
+                failure_category=exc.failure_category,
+                action_lifecycle=build_action_lifecycle(attempted=True, executed=False),
+            )
         except Exception as exc:
-            return BrowserActionResult(success=False, verified=False, error=f"Click on '{target}' failed: {exc}")
+            err_str = f"Click on '{target}' failed: {exc}"
+            return BrowserActionResult(
+                success=False,
+                verified=False,
+                error=err_str,
+                failure_category=classify_browser_failure(err_str),
+                action_lifecycle=build_action_lifecycle(attempted=True, executed=False),
+            )
 
     def type_text(
         self,
@@ -1595,7 +2006,53 @@ class PlaywrightEdgeDriver(BrowserDriver):
                 include_screenshot=False,
                 annotate_refs=False,
             )
-            loc = self._resolve_locator_on_thread(page, target, container=container)
+            try:
+                loc = self._resolve_locator_on_thread(
+                    page,
+                    target,
+                    container=container,
+                    input_only=True,
+                    live_observation=before_obs,
+                )
+            except BrowserTargetingError as orig_err:
+                if orig_err.failure_category != "input_resolution_failure":
+                    raise
+                trigger_loc = self._find_clickable_search_trigger_on_thread(
+                    page,
+                    target,
+                    container=container,
+                )
+                if trigger_loc is None:
+                    raise
+                trigger_loc.click(timeout=4000)
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=2500)
+                except Exception:
+                    pass
+                page.wait_for_timeout(250)
+                editable_selector = (
+                    'input:not([type="hidden"]):not([type="button"]):not([type="submit"]), textarea, '
+                    '[contenteditable="true"], [contenteditable=""], [role="searchbox"], [role="textbox"]'
+                )
+                revealed: Any | None = None
+                try:
+                    revealed = self._resolve_locator_on_thread(page, target, container=container, input_only=True)
+                except BrowserTargetingError:
+                    revealed = None
+                if revealed is None:
+                    revealed = self._pick_best_locator(page.locator(f'input[type="search"], [role="searchbox"], [role="dialog"] {editable_selector}'))
+                if revealed is None:
+                    try:
+                        focused_loc = page.locator(":focus").first
+                        if focused_loc.count() > 0 and focused_loc.evaluate(
+                            "el => Boolean(el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable))"
+                        ):
+                            revealed = focused_loc
+                    except Exception:
+                        revealed = None
+                if revealed is None:
+                    raise orig_err
+                loc = revealed
             try:
                 loc.scroll_into_view_if_needed(timeout=3000)
             except Exception:
@@ -1697,6 +2154,13 @@ class PlaywrightEdgeDriver(BrowserDriver):
                     + (" and submitted" if submit else "")
                     + ("" if verified else " (outcome unverified)")
                 ),
+                failure_category="" if verified else ("no_expected_result" if submit else "input_resolution_failure"),
+                action_lifecycle=build_action_lifecycle(
+                    attempted=True,
+                    executed=True,
+                    expected_change_observed=verified,
+                    goal_achieved=verified,
+                ),
                 observation=obs,
                 tabs=tabs,
                 active_tab_id=active_id,
@@ -1704,8 +2168,23 @@ class PlaywrightEdgeDriver(BrowserDriver):
 
         try:
             return self._run(_op)
+        except BrowserTargetingError as exc:
+            return BrowserActionResult(
+                success=False,
+                verified=False,
+                error=f"Typing into '{target}' failed: {exc}",
+                failure_category=exc.failure_category,
+                action_lifecycle=build_action_lifecycle(attempted=True, executed=False),
+            )
         except Exception as exc:
-            return BrowserActionResult(success=False, verified=False, error=f"Typing into '{target}' failed: {exc}")
+            err_str = f"Typing into '{target}' failed: {exc}"
+            return BrowserActionResult(
+                success=False,
+                verified=False,
+                error=err_str,
+                failure_category=classify_browser_failure(err_str, default_category="input_resolution_failure"),
+                action_lifecycle=build_action_lifecycle(attempted=True, executed=False),
+            )
 
     def select_option(self, target: str, value: str, *, container: str = "") -> BrowserActionResult:
         def _op() -> BrowserActionResult:
@@ -1717,17 +2196,31 @@ class PlaywrightEdgeDriver(BrowserDriver):
                 include_screenshot=False,
                 annotate_refs=False,
             )
-            loc = self._resolve_locator_on_thread(page, target, container=container)
+            loc = self._resolve_locator_on_thread(
+                page,
+                target,
+                container=container,
+                live_observation=before_obs,
+            )
             try:
                 tag_name = loc.evaluate("el => (el && el.tagName ? el.tagName.toLowerCase() : '')")
             except Exception:
                 tag_name = "select"
 
             selected: Any = None
+            confirmed_text = ""
             if not isinstance(tag_name, str) or tag_name == "select":
                 selected = loc.select_option(label=value, timeout=4000)
                 if not selected:
                     selected = loc.select_option(value=value, timeout=4000)
+                try:
+                    actual_sel = loc.evaluate(
+                        "el => el && el.options && el.selectedIndex >= 0 ? (el.options[el.selectedIndex].text || el.value || '') : (el ? el.value || '' : '')"
+                    )
+                    if isinstance(actual_sel, str):
+                        confirmed_text = actual_sel.strip()
+                except Exception:
+                    pass
             else:
                 # Custom ARIA / React combobox dropdown: open trigger then pick option matching value
                 loc.click(timeout=4000)
@@ -1742,10 +2235,21 @@ class PlaywrightEdgeDriver(BrowserDriver):
                         )
                     )
                 if opt is None:
-                    raise LookupError(f"Option '{value}' not found inside custom dropdown '{target}'.")
+                    raise BrowserTargetingError(
+                        f"Option '{value}' not found inside custom dropdown '{target}'.",
+                        failure_category="target_not_found",
+                    )
                 opt.click(timeout=4000)
                 page.wait_for_timeout(150)
                 selected = [value]
+                try:
+                    trig_txt = loc.evaluate(
+                        "el => (el && (el.value || el.innerText || el.getAttribute('aria-label') || '') || '').trim()"
+                    )
+                    if isinstance(trig_txt, str):
+                        confirmed_text = trig_txt
+                except Exception:
+                    pass
 
             obs = self._inspect_page_on_thread(
                 page,
@@ -1764,13 +2268,31 @@ class PlaywrightEdgeDriver(BrowserDriver):
                 before_elements_count=len(before_obs.elements),
                 after_elements_count=len(obs.elements),
             )
-            verified = bool(selected) and (value.lower() in (obs.visible_text or "").lower() or dom_res.verified or isinstance(selected, list))
+            val_low = value.strip().lower()
+            form_confirmed = any(val_low in str(v).lower() for v in (obs.form_fields or {}).values())
+            trigger_confirmed = val_low in confirmed_text.lower()
+            verified = bool(selected) and (
+                trigger_confirmed or form_confirmed or (val_low in (obs.visible_text or "").lower() and dom_res.verified)
+            )
+            if not verified and isinstance(tag_name, str) and tag_name == "select" and bool(selected) and not confirmed_text:
+                verified = bool(val_low in (obs.visible_text or "").lower() or dom_res.verified)
             return BrowserActionResult(
                 success=True,
                 verified=verified,
                 url=obs.url,
                 title=obs.title,
-                message=f"Selected option '{value}' in '{target}'",
+                message=(
+                    f"Selected option '{value}' in '{target}'"
+                    if verified
+                    else f"Option selection '{value}' in '{target}' could not be verified"
+                ),
+                failure_category="" if verified else "no_expected_result",
+                action_lifecycle=build_action_lifecycle(
+                    attempted=True,
+                    executed=True,
+                    expected_change_observed=verified,
+                    goal_achieved=verified,
+                ),
                 observation=obs,
                 tabs=tabs,
                 active_tab_id=active_id,
@@ -1778,8 +2300,23 @@ class PlaywrightEdgeDriver(BrowserDriver):
 
         try:
             return self._run(_op)
+        except BrowserTargetingError as exc:
+            return BrowserActionResult(
+                success=False,
+                verified=False,
+                error=f"Selecting option '{value}' in '{target}' failed: {exc}",
+                failure_category=exc.failure_category,
+                action_lifecycle=build_action_lifecycle(attempted=True, executed=False),
+            )
         except Exception as exc:
-            return BrowserActionResult(success=False, verified=False, error=f"Selecting option '{value}' in '{target}' failed: {exc}")
+            err_str = f"Selecting option '{value}' in '{target}' failed: {exc}"
+            return BrowserActionResult(
+                success=False,
+                verified=False,
+                error=err_str,
+                failure_category=classify_browser_failure(err_str),
+                action_lifecycle=build_action_lifecycle(attempted=True, executed=False),
+            )
 
     def scroll(self, direction: str = "down", amount: int = 500, *, target: str = "") -> BrowserActionResult:
         def _op() -> BrowserActionResult:
@@ -1796,7 +2333,7 @@ class PlaywrightEdgeDriver(BrowserDriver):
             clean_target = (target or "").strip()
 
             scroll_res = page.evaluate(
-                """({dir, amt, targetSel}) => {
+                r"""({dir, amt, targetSel}) => {
                   const canScroll = (el) => {
                     if (!el) return false;
                     const st = window.getComputedStyle(el);
@@ -1814,10 +2351,34 @@ class PlaywrightEdgeDriver(BrowserDriver):
                   };
 
                   if (targetSel) {
-                    const explicit = document.querySelector(`[data-hlk-ref="${targetSel.toLowerCase()}"]`) || document.querySelector(targetSel);
-                    if (explicit && explicit.scrollHeight > explicit.clientHeight + 4) {
+                    let explicit = null;
+                    if (/^e\d+$/i.test(targetSel)) {
+                      explicit = document.querySelector(`[data-hlk-ref="${targetSel.toLowerCase()}"]`);
+                    } else {
+                      try { explicit = document.querySelector(targetSel); } catch {}
+                      if (!explicit) {
+                        const needle = targetSel.toLowerCase();
+                        for (const c of document.querySelectorAll('div, section, ul, aside, main, [role="dialog"]')) {
+                          if (canScroll(c) && (c.innerText || '').toLowerCase().includes(needle)) {
+                            explicit = c;
+                            break;
+                          }
+                        }
+                      }
+                    }
+                    if (explicit && canScroll(explicit)) {
                       return { ...applyScroll(explicit), target: 'explicit' };
                     }
+                    if (explicit) {
+                      let cur = explicit.parentElement;
+                      while (cur && cur !== document.body && cur !== document.documentElement) {
+                        if (canScroll(cur)) {
+                          return { ...applyScroll(cur), target: 'explicit-ancestor' };
+                        }
+                        cur = cur.parentElement;
+                      }
+                    }
+                    return { moved: false, before: 0, after: 0, target: 'wrong_scroll_container' };
                   }
 
                   // Try modal/dialog scrollable container first if visible
@@ -1885,15 +2446,23 @@ class PlaywrightEdgeDriver(BrowserDriver):
             )
             moved = bool(scroll_res.get("moved")) if isinstance(scroll_res, dict) and "moved" in scroll_res else dom_res.verified
             scroll_target = scroll_res.get("target", "window") if isinstance(scroll_res, dict) else "window"
+            verified_scroll = bool(moved or dom_res.verified)
             return BrowserActionResult(
                 success=True,
-                verified=bool(moved or dom_res.verified),
+                verified=verified_scroll,
                 url=obs.url,
                 title=obs.title,
                 message=(
                     f"Scrolled {dir_low} ({scroll_target})"
-                    if (moved or dom_res.verified)
+                    if verified_scroll
                     else f"Scrolled {dir_low} (at boundary or non-scrollable)"
+                ),
+                failure_category="" if verified_scroll else "wrong_scroll_container",
+                action_lifecycle=build_action_lifecycle(
+                    attempted=True,
+                    executed=True,
+                    expected_change_observed=verified_scroll,
+                    goal_achieved=verified_scroll,
                 ),
                 observation=obs,
                 tabs=tabs,
@@ -2041,10 +2610,21 @@ class PlaywrightEdgeDriver(BrowserDriver):
             if self._closed:
                 return
             self._closed = True
+        should_shutdown_executor = True
+        if self._shared_host is not None:
+            with _PERSISTENT_HOSTS_LOCK:
+                with self._shared_host.lock:
+                    self._shared_host.drivers.discard(self)
+                    remaining = len(self._shared_host.drivers)
+                if remaining == 0:
+                    _PERSISTENT_HOSTS.pop(self._shared_host.key, None)
+                else:
+                    should_shutdown_executor = False
         try:
             fut = self._executor.submit(self._cleanup_on_thread)
             fut.result(timeout=5.0)
         except Exception:
             pass
         finally:
-            self._executor.shutdown(wait=False)
+            if should_shutdown_executor:
+                self._executor.shutdown(wait=False)

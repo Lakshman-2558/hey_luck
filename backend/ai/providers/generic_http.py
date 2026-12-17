@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from backend.ai.base import AIProvider
 from backend.ai.types import (
     AIProviderError,
+    ProviderMetadata,
     ProviderTimeoutError,
     ProviderType,
     ProviderUnavailableError,
@@ -41,6 +42,7 @@ class GenericHTTPProvider(AIProvider):
         self._assistant_name = assistant_name
         self._timeout_sec = float(timeout_sec)
         self._supports_tools = bool(supports_tools)
+        self._last_used_model = self._model_name
 
     @property
     def supports_tools(self) -> bool:
@@ -61,6 +63,27 @@ class GenericHTTPProvider(AIProvider):
     @property
     def model_name(self) -> str:
         return self._model_name
+
+    @property
+    def supports_vision(self) -> bool:
+        return False
+
+    def get_metadata(
+        self,
+        latency: float = 0.0,
+        fallback_used: bool = False,
+        success: bool = True,
+        error: str | None = None,
+    ) -> ProviderMetadata:
+        return ProviderMetadata(
+            provider_type=self.provider_type.value,
+            provider_name=self.provider_name,
+            model=self._last_used_model or self._model_name,
+            latency=latency,
+            fallback_used=fallback_used,
+            success=success,
+            error=error,
+        )
 
     def is_available(self) -> bool:
         try:
@@ -83,10 +106,19 @@ class GenericHTTPProvider(AIProvider):
         history: list[dict[str, str]] | None = None,
         memory_brief: str | None = None,
         tools: list[dict[str, Any]] | None = None,
+        *,
+        model_override: str | None = None,
+        temperature: float | None = None,
+        max_output_tokens: int | None = None,
+        timeout_sec: float | None = None,
     ) -> tuple[str | None, list[dict[str, Any]]]:
         cleaned = (message or "").strip()
         if not cleaned:
             raise AIProviderError("Message cannot be empty.")
+
+        target_model = (model_override or "").strip() or self._model_name
+        effective_timeout = float(timeout_sec) if timeout_sec is not None else self._timeout_sec
+        self._last_used_model = target_model
 
         messages = []
         if memory_brief:
@@ -97,10 +129,14 @@ class GenericHTTPProvider(AIProvider):
         messages.append({"role": "user", "content": cleaned})
 
         payload: dict[str, Any] = {
-            "model": self._model_name,
+            "model": target_model,
             "messages": messages,
             "stream": False,
         }
+        if temperature is not None:
+            payload["temperature"] = float(temperature)
+        if max_output_tokens is not None:
+            payload["max_tokens"] = int(max_output_tokens)
         if tools:
             if not self._supports_tools:
                 raise NotImplementedError(
@@ -112,7 +148,7 @@ class GenericHTTPProvider(AIProvider):
                 payload["tools"] = openai_tools
 
         try:
-            with httpx.Client(timeout=self._timeout_sec) as client:
+            with httpx.Client(timeout=effective_timeout) as client:
                 res = client.post(f"{self._base_url}/chat/completions", headers=self._get_headers(), json=payload)
                 if res.status_code != 200:
                     raise AIProviderError(f"HTTP Provider error ({res.status_code}): {res.text}")
@@ -120,7 +156,7 @@ class GenericHTTPProvider(AIProvider):
         except httpx.ConnectError as exc:
             raise ProviderUnavailableError(f"Cannot connect to {self._base_url}: {exc}") from exc
         except httpx.TimeoutException as exc:
-            raise ProviderTimeoutError(f"Provider timed out after {self._timeout_sec}s") from exc
+            raise ProviderTimeoutError(f"Provider timed out after {effective_timeout}s") from exc
         except AIProviderError:
             raise
         except Exception as exc:
@@ -156,10 +192,19 @@ class GenericHTTPProvider(AIProvider):
         message: str,
         history: list[dict[str, str]] | None = None,
         memory_brief: str | None = None,
+        *,
+        model_override: str | None = None,
+        temperature: float | None = None,
+        max_output_tokens: int | None = None,
+        timeout_sec: float | None = None,
     ) -> Iterator[str]:
         cleaned = (message or "").strip()
         if not cleaned:
             raise AIProviderError("Message cannot be empty.")
+
+        target_model = (model_override or "").strip() or self._model_name
+        effective_timeout = float(timeout_sec) if timeout_sec is not None else self._timeout_sec
+        self._last_used_model = target_model
 
         messages = []
         if memory_brief:
@@ -169,15 +214,19 @@ class GenericHTTPProvider(AIProvider):
                 messages.append({"role": turn.get("role", "user"), "content": turn["content"]})
         messages.append({"role": "user", "content": cleaned})
 
-        payload = {
-            "model": self._model_name,
+        payload: dict[str, Any] = {
+            "model": target_model,
             "messages": messages,
             "stream": True,
         }
+        if temperature is not None:
+            payload["temperature"] = float(temperature)
+        if max_output_tokens is not None:
+            payload["max_tokens"] = int(max_output_tokens)
 
         buffer = ""
         try:
-            with httpx.Client(timeout=self._timeout_sec) as client:
+            with httpx.Client(timeout=effective_timeout) as client:
                 with client.stream("POST", f"{self._base_url}/chat/completions", headers=self._get_headers(), json=payload) as response:
                     if response.status_code != 200:
                         raise AIProviderError(f"Stream error ({response.status_code})")
@@ -212,14 +261,23 @@ class GenericHTTPProvider(AIProvider):
         self,
         prompt: str,
         response_schema: type[BaseModel],
+        *,
+        model_override: str | None = None,
+        temperature: float | None = None,
+        max_output_tokens: int | None = None,
+        timeout_sec: float | None = None,
     ) -> str:
         cleaned = (prompt or "").strip()
         if not cleaned:
             raise AIProviderError("Prompt cannot be empty.")
 
+        target_model = (model_override or "").strip() or self._model_name
+        effective_timeout = float(timeout_sec) if timeout_sec is not None else self._timeout_sec
+        self._last_used_model = target_model
+
         schema = response_schema.model_json_schema()
-        payload = {
-            "model": self._model_name,
+        payload: dict[str, Any] = {
+            "model": target_model,
             "messages": [
                 {"role": "system", "content": f"Output valid JSON conforming to: {json.dumps(schema)}"},
                 {"role": "user", "content": cleaned},
@@ -227,9 +285,13 @@ class GenericHTTPProvider(AIProvider):
             "response_format": {"type": "json_object"},
             "stream": False,
         }
+        if temperature is not None:
+            payload["temperature"] = float(temperature)
+        if max_output_tokens is not None:
+            payload["max_tokens"] = int(max_output_tokens)
 
         try:
-            with httpx.Client(timeout=self._timeout_sec) as client:
+            with httpx.Client(timeout=effective_timeout) as client:
                 res = client.post(f"{self._base_url}/chat/completions", headers=self._get_headers(), json=payload)
                 if res.status_code != 200:
                     raise AIProviderError(f"Structured error ({res.status_code}): {res.text}")

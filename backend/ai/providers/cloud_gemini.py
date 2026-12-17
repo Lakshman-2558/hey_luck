@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 import time
 from typing import Any, Iterator
 from pydantic import BaseModel
@@ -13,6 +15,7 @@ from google.genai import types
 from backend.ai.base import AIProvider
 from backend.ai.types import (
     AIProviderError,
+    ModelCapability,
     ProviderMetadata,
     ProviderQuotaExceededError,
     ProviderTimeoutError,
@@ -27,7 +30,7 @@ FREE_TIER_FALLBACKS = (
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-flash-lite-latest",
-    "gemini-flash-latest",
+    "gemini-3.5-flash",
 )
 
 
@@ -43,6 +46,8 @@ class CloudGeminiProvider(AIProvider):
     ) -> None:
         self._api_key = (api_key or "").strip()
         self._model_name = model_name or "gemini-3.5-flash-lite"
+        self._last_used_model = self._model_name
+        self._last_fallback_reason: str | None = None
         self._assistant_name = assistant_name
         self._timeout_ms = int(timeout_sec * 1000)
         self._client: genai.Client | None = None
@@ -75,6 +80,51 @@ class CloudGeminiProvider(AIProvider):
     def model_name(self) -> str:
         return self._model_name
 
+    @property
+    def last_used_model(self) -> str:
+        return self._last_used_model
+
+    @property
+    def supports_vision(self) -> bool:
+        return True
+
+    def supports_capability(
+        self,
+        capability: ModelCapability | str,
+        *,
+        model_name: str | None = None,
+    ) -> bool:
+        _ = model_name
+        cap = capability.value if isinstance(capability, ModelCapability) else str(capability).strip().lower()
+        return cap in {
+            ModelCapability.CHAT.value,
+            ModelCapability.STREAMING.value,
+            ModelCapability.TOOLS.value,
+            ModelCapability.STRUCTURED.value,
+            ModelCapability.VISION.value,
+            ModelCapability.AUDIO.value,
+            ModelCapability.REASONING.value,
+            ModelCapability.CODING.value,
+        }
+
+    def get_metadata(
+        self,
+        latency: float = 0.0,
+        fallback_used: bool = False,
+        success: bool = True,
+        error: str | None = None,
+    ) -> ProviderMetadata:
+        return ProviderMetadata(
+            provider_type=self.provider_type.value,
+            provider_name=self.provider_name,
+            model=self._last_used_model or self._model_name,
+            latency=latency,
+            fallback_used=fallback_used or (self._last_used_model != self._model_name and bool(self._last_fallback_reason)),
+            success=success,
+            error=error,
+            fallback_reason=self._last_fallback_reason,
+        )
+
     def is_available(self) -> bool:
         return self._client is not None and self._is_key_valid(self._api_key)
 
@@ -90,7 +140,8 @@ class CloudGeminiProvider(AIProvider):
             "Use conversation history to stay on task. "
             "If a Known long-term profile lists their name, use it — do not say you don't know it. "
             "You have real computer-control and browsing tools (controlling applications, browsers, documents, media, reminders, web research). "
-            "Execute the appropriate tools when the user requests an action. "
+            "Execute the appropriate tools via native function calling when the user requests an action. "
+            "NEVER write tool calls as raw JSON or markdown code blocks in your text reply. "
             "NEVER reply with only a promise or acknowledgment (such as 'Sure, let me look into that', 'Give me a moment', or 'I will work on that') without actually invoking the needed tools or delivering the answer in the same response. "
             "If you acknowledge an action, include the tool call(s) immediately so execution proceeds without stopping. "
             "Only ask a clarifying question if essential parameters are genuinely missing and cannot be inferred from context. "
@@ -112,6 +163,11 @@ class CloudGeminiProvider(AIProvider):
         history: list[dict[str, str]] | None = None,
         memory_brief: str | None = None,
         tools: list[dict[str, Any]] | None = None,
+        *,
+        model_override: str | None = None,
+        temperature: float | None = None,
+        max_output_tokens: int | None = None,
+        timeout_sec: float | None = None,
     ) -> tuple[str | None, list[dict[str, Any]]]:
         if not self.is_available():
             raise ProviderUnavailableError("Cloud Gemini provider is not configured or unavailable.")
@@ -120,14 +176,24 @@ class CloudGeminiProvider(AIProvider):
         if not cleaned:
             raise AIProviderError("Message cannot be empty.")
 
+        primary_model = (model_override or "").strip() or self._model_name
+        self._last_used_model = primary_model
+        self._last_fallback_reason = None
+
         contents = self._build_contents(cleaned, history or [], memory_brief=memory_brief)
-        models_to_try = _models_to_try(self._model_name)
+        models_to_try = _models_to_try(primary_model, self._model_name)
         last_error: Exception | None = None
 
         config_kwargs: dict[str, Any] = {
             "system_instruction": self._compose_system_instruction(memory_brief),
             "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
         }
+        if temperature is not None:
+            config_kwargs["temperature"] = float(temperature)
+        if max_output_tokens is not None:
+            config_kwargs["max_output_tokens"] = int(max_output_tokens)
+        if timeout_sec is not None:
+            config_kwargs["http_options"] = types.HttpOptions(timeout=int(float(timeout_sec) * 1000))
         if tools:
             if isinstance(tools, list) and tools and isinstance(tools[0], dict) and "name" in tools[0]:
                 config_kwargs["tools"] = [{"function_declarations": tools}]
@@ -151,25 +217,12 @@ class CloudGeminiProvider(AIProvider):
                     contents=contents,
                     config=gen_config,
                 )
-            except genai_errors.ClientError as exc:
-                if _is_quota_error(exc) and model_name != models_to_try[-1]:
-                    logger.warning("Quota hit on %s — trying next free-tier model", model_name)
+            except Exception as exc:
+                if self._should_fallback_model(
+                    exc, model_name=model_name, is_last=(model_name == models_to_try[-1]), operation="reply"
+                ):
                     last_error = exc
                     continue
-                if _is_quota_error(exc):
-                    raise ProviderQuotaExceededError(_friendly_client_error(exc, model_name)) from exc
-                raise AIProviderError(_friendly_client_error(exc, model_name)) from exc
-            except TimeoutError as exc:
-                raise ProviderTimeoutError(
-                    "Gemini took too long to reply (timeout). Try again in a moment."
-                ) from exc
-            except Exception as exc:
-                name = type(exc).__name__
-                if "Timeout" in name or "timeout" in str(exc).lower():
-                    raise ProviderTimeoutError(
-                        "Gemini took too long to reply (timeout). Try again in a moment."
-                    ) from exc
-                raise AIProviderError(f"Gemini API error: {exc}") from exc
 
             function_calls: list[dict[str, Any]] = []
             if getattr(response, "function_calls", None):
@@ -180,9 +233,16 @@ class CloudGeminiProvider(AIProvider):
                     })
 
             text = (getattr(response, "text", None) or "").strip()
+            if not function_calls and text and tools:
+                declared_names = _collect_declared_tool_names(tools)
+                parsed_calls, _ = parse_text_tool_calls(text, declared_names)
+                if parsed_calls:
+                    function_calls = parsed_calls
+                    text = ""
             if not text and not function_calls:
                 raise AIProviderError("Gemini returned an empty response.")
 
+            self._last_used_model = model_name
             logger.info(
                 "Gemini reply (chars=%s, function_calls=%s, model=%s)",
                 len(text),
@@ -192,13 +252,20 @@ class CloudGeminiProvider(AIProvider):
             return (text if text else None, function_calls)
 
         assert last_error is not None
-        raise ProviderQuotaExceededError(_friendly_client_error(last_error, self._model_name)) from last_error
+        if _is_quota_error(last_error):
+            raise ProviderQuotaExceededError(_friendly_client_error(last_error, primary_model)) from last_error
+        raise AIProviderError(_friendly_client_error(last_error, primary_model)) from last_error
 
     def generate_reply_stream(
         self,
         message: str,
         history: list[dict[str, str]] | None = None,
         memory_brief: str | None = None,
+        *,
+        model_override: str | None = None,
+        temperature: float | None = None,
+        max_output_tokens: int | None = None,
+        timeout_sec: float | None = None,
     ) -> Iterator[str]:
         if not self.is_available():
             raise ProviderUnavailableError("Cloud Gemini provider is not configured or unavailable.")
@@ -207,13 +274,24 @@ class CloudGeminiProvider(AIProvider):
         if not cleaned:
             raise AIProviderError("Message cannot be empty.")
 
-        contents = self._build_contents(cleaned, history or [], memory_brief=memory_brief)
-        gen_config = types.GenerateContentConfig(
-            system_instruction=self._compose_system_instruction(memory_brief),
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-        )
+        primary_model = (model_override or "").strip() or self._model_name
+        self._last_used_model = primary_model
+        self._last_fallback_reason = None
 
-        models_to_try = _models_to_try(self._model_name)
+        contents = self._build_contents(cleaned, history or [], memory_brief=memory_brief)
+        config_kwargs: dict[str, Any] = {
+            "system_instruction": self._compose_system_instruction(memory_brief),
+            "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
+        }
+        if temperature is not None:
+            config_kwargs["temperature"] = float(temperature)
+        if max_output_tokens is not None:
+            config_kwargs["max_output_tokens"] = int(max_output_tokens)
+        if timeout_sec is not None:
+            config_kwargs["http_options"] = types.HttpOptions(timeout=int(float(timeout_sec) * 1000))
+        gen_config = types.GenerateContentConfig(**config_kwargs)
+
+        models_to_try = _models_to_try(primary_model, self._model_name)
         buffer = ""
 
         for model_name in models_to_try:
@@ -240,21 +318,23 @@ class CloudGeminiProvider(AIProvider):
                 if buffer.strip():
                     yield buffer.strip()
                     buffer = ""
+                self._last_used_model = model_name
                 return
-            except genai_errors.ClientError as exc:
-                if _is_quota_error(exc) and model_name != models_to_try[-1]:
-                    logger.warning("Quota hit on %s during streaming — trying next model", model_name)
-                    continue
-                if _is_quota_error(exc):
-                    raise ProviderQuotaExceededError(_friendly_client_error(exc, model_name)) from exc
-                raise AIProviderError(_friendly_client_error(exc, model_name)) from exc
             except Exception as exc:
-                raise AIProviderError(f"Gemini streaming error: {exc}") from exc
+                if self._should_fallback_model(
+                    exc, model_name=model_name, is_last=(model_name == models_to_try[-1]), operation="streaming"
+                ):
+                    continue
 
     def generate_structured(
         self,
         prompt: str,
         response_schema: type[BaseModel],
+        *,
+        model_override: str | None = None,
+        temperature: float | None = None,
+        max_output_tokens: int | None = None,
+        timeout_sec: float | None = None,
     ) -> str:
         if not self.is_available():
             raise ProviderUnavailableError("Cloud Gemini provider is not configured or unavailable.")
@@ -263,13 +343,24 @@ class CloudGeminiProvider(AIProvider):
         if not cleaned:
             raise AIProviderError("Prompt cannot be empty.")
 
-        gen_config = types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=response_schema,
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-        )
+        primary_model = (model_override or "").strip() or self._model_name
+        self._last_used_model = primary_model
+        self._last_fallback_reason = None
 
-        models_to_try = _models_to_try(self._model_name)
+        config_kwargs: dict[str, Any] = {
+            "response_mime_type": "application/json",
+            "response_schema": response_schema,
+            "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
+        }
+        if temperature is not None:
+            config_kwargs["temperature"] = float(temperature)
+        if max_output_tokens is not None:
+            config_kwargs["max_output_tokens"] = int(max_output_tokens)
+        if timeout_sec is not None:
+            config_kwargs["http_options"] = types.HttpOptions(timeout=int(float(timeout_sec) * 1000))
+        gen_config = types.GenerateContentConfig(**config_kwargs)
+
+        models_to_try = _models_to_try(primary_model, self._model_name)
         last_error: Exception | None = None
 
         for model_name in models_to_try:
@@ -281,35 +372,25 @@ class CloudGeminiProvider(AIProvider):
                     contents=cleaned,
                     config=gen_config,
                 )
-            except genai_errors.ClientError as exc:
-                if _is_quota_error(exc) and model_name != models_to_try[-1]:
-                    logger.warning("Quota hit on %s — trying next free-tier model", model_name)
+            except Exception as exc:
+                if self._should_fallback_model(
+                    exc, model_name=model_name, is_last=(model_name == models_to_try[-1]), operation="structured"
+                ):
                     last_error = exc
                     continue
-                if _is_quota_error(exc):
-                    raise ProviderQuotaExceededError(_friendly_client_error(exc, model_name)) from exc
-                raise AIProviderError(_friendly_client_error(exc, model_name)) from exc
-            except TimeoutError as exc:
-                raise ProviderTimeoutError(
-                    "Gemini took too long to reply (timeout). Try again in a moment."
-                ) from exc
-            except Exception as exc:
-                name = type(exc).__name__
-                if "Timeout" in name or "timeout" in str(exc).lower():
-                    raise ProviderTimeoutError(
-                        "Gemini took too long to reply (timeout). Try again in a moment."
-                    ) from exc
-                raise AIProviderError(f"Gemini API structured error: {exc}") from exc
 
             text = (getattr(response, "text", None) or "").strip()
             if not text:
                 raise AIProviderError("Gemini returned an empty structured response.")
 
+            self._last_used_model = model_name
             logger.info("Gemini structured reply (chars=%s, model=%s)", len(text), model_name)
             return text
 
         assert last_error is not None
-        raise ProviderQuotaExceededError(_friendly_client_error(last_error, self._model_name)) from last_error
+        if _is_quota_error(last_error):
+            raise ProviderQuotaExceededError(_friendly_client_error(last_error, primary_model)) from last_error
+        raise AIProviderError(_friendly_client_error(last_error, primary_model)) from last_error
 
     @property
     def supports_audio_transcription(self) -> bool:
@@ -393,6 +474,10 @@ class CloudGeminiProvider(AIProvider):
         prompt: str,
         *,
         mime_type: str = "image/jpeg",
+        model_override: str | None = None,
+        temperature: float | None = None,
+        max_output_tokens: int | None = None,
+        timeout_sec: float | None = None,
     ) -> str:
         """Multimodal image understanding using Gemini with raw image bytes."""
         if not self.is_available():
@@ -411,24 +496,38 @@ class CloudGeminiProvider(AIProvider):
         if not cleaned_prompt:
             cleaned_prompt = "Describe the visible objects, text, colors, and scene. If something is unclear, explicitly say what cannot be determined."
 
+        primary_model = (model_override or "").strip() or self._model_name
+        self._last_used_model = primary_model
+        self._last_fallback_reason = None
+
         image_part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
         contents = [cleaned_prompt, image_part]
 
-        models_to_try = _models_to_try(self._model_name)
+        config_kwargs: dict[str, Any] = {}
+        if temperature is not None:
+            config_kwargs["temperature"] = float(temperature)
+        if max_output_tokens is not None:
+            config_kwargs["max_output_tokens"] = int(max_output_tokens)
+        if timeout_sec is not None:
+            config_kwargs["http_options"] = types.HttpOptions(timeout=int(float(timeout_sec) * 1000))
+        gen_config = types.GenerateContentConfig(**config_kwargs) if config_kwargs else None
+
+        models_to_try = _models_to_try(primary_model, self._model_name)
         last_error: Exception | None = None
 
         for model_name in models_to_try:
             t0 = time.perf_counter()
             try:
-                response = self._client.models.generate_content(
-                    model=model_name,
-                    contents=contents,
-                )
+                call_kwargs: dict[str, Any] = {"model": model_name, "contents": contents}
+                if gen_config is not None:
+                    call_kwargs["config"] = gen_config
+                response = self._client.models.generate_content(**call_kwargs)
                 latency = time.perf_counter() - t0
                 text = (response.text or "").strip()
+                self._last_used_model = model_name
                 self._last_metadata = self.get_metadata(
                     latency=latency,
-                    fallback_used=(model_name != self._model_name),
+                    fallback_used=(model_name != primary_model),
                     success=True,
                 )
                 logger.info(
@@ -438,21 +537,50 @@ class CloudGeminiProvider(AIProvider):
                     latency,
                 )
                 return text
-            except genai_errors.ClientError as exc:
-                last_error = exc
-                latency = time.perf_counter() - t0
-                if _is_quota_error(exc):
-                    logger.warning("Gemini model %s hit quota (429) during vision analysis, trying fallback", model_name)
-                    continue
-                logger.error("Gemini vision client error on %s: %s", model_name, exc)
-                raise AIProviderError(_friendly_client_error(exc, model_name)) from exc
             except Exception as exc:
-                last_error = exc
-                logger.warning("Gemini vision error on %s: %s", model_name, exc)
-                continue
+                if self._should_fallback_model(
+                    exc, model_name=model_name, is_last=(model_name == models_to_try[-1]), operation="vision"
+                ):
+                    last_error = exc
+                    continue
 
         assert last_error is not None
-        raise ProviderQuotaExceededError(_friendly_client_error(last_error, self._model_name)) from last_error
+        if isinstance(last_error, genai_errors.ClientError) and _is_quota_error(last_error):
+            raise ProviderQuotaExceededError(_friendly_client_error(last_error, primary_model)) from last_error
+        raise AIProviderError(f"Gemini vision error: {last_error}") from last_error
+
+    def _should_fallback_model(
+        self,
+        exc: Exception,
+        *,
+        model_name: str,
+        is_last: bool,
+        operation: str,
+    ) -> bool:
+        """Handle Gemini error classification and return True when next fallback model should run."""
+        if isinstance(exc, TimeoutError) or "Timeout" in type(exc).__name__ or "timeout" in str(exc).lower():
+            raise ProviderTimeoutError(
+                f"Gemini took too long during {operation} (timeout). Try again in a moment."
+            ) from exc
+
+        is_quota = _is_quota_error(exc)
+        is_not_found = _is_model_not_found_error(exc)
+        is_transient = _is_transient_server_error(exc)
+        if (is_quota or is_not_found or is_transient) and not is_last:
+            reason = (
+                "quota_429"
+                if is_quota
+                else ("model_not_found" if is_not_found else "transient_server_error")
+            )
+            logger.warning("Gemini %s fallback on %s (%s) — trying next model", operation, model_name, reason)
+            self._last_fallback_reason = f"{model_name}:{reason}"
+            return True
+
+        if is_quota:
+            raise ProviderQuotaExceededError(_friendly_client_error(exc, model_name)) from exc
+        if isinstance(exc, genai_errors.ClientError):
+            raise AIProviderError(_friendly_client_error(exc, model_name)) from exc
+        raise AIProviderError(f"Gemini {operation} error: {exc}") from exc
 
     def _compose_system_instruction(self, memory_brief: str | None) -> str:
         if not memory_brief or not memory_brief.strip():
@@ -482,16 +610,96 @@ class CloudGeminiProvider(AIProvider):
             if not text:
                 continue
             gemini_role = "user" if role == "user" else "model"
+            if gemini_role == "model" and looks_like_text_tool_call(text):
+                # Never feed accidental raw JSON tool blobs back into model context.
+                continue
             contents.append(types.Content(role=gemini_role, parts=[types.Part(text=text)]))
         contents.append(types.Content(role="user", parts=[types.Part(text=message)]))
         return contents
 
 
-def _models_to_try(primary: str) -> list[str]:
-    ordered = [primary]
-    for name in FREE_TIER_FALLBACKS:
-        if name not in ordered:
-            ordered.append(name)
+_RAW_TOOL_JSON_HINT_RE = re.compile(
+    r'(?:^|\n)\s*(?:```(?:json)?\s*)?(?:\[\s*)?\{\s*"(?:tool|name)"\s*:\s*"[a-zA-Z0-9_]+"',
+    re.IGNORECASE,
+)
+
+
+def _collect_declared_tool_names(tools: list[dict[str, Any]] | None) -> set[str]:
+    names: set[str] = set()
+    for item in tools or []:
+        if not isinstance(item, dict):
+            continue
+        if isinstance(item.get("name"), str) and item["name"].strip():
+            names.add(item["name"].strip())
+        decls = item.get("function_declarations")
+        if isinstance(decls, list):
+            for d in decls:
+                if isinstance(d, dict) and isinstance(d.get("name"), str) and d["name"].strip():
+                    names.add(d["name"].strip())
+    return names
+
+
+def looks_like_text_tool_call(text: str | None) -> bool:
+    """Return True when text appears to be a raw/truncated JSON tool invocation."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    if _RAW_TOOL_JSON_HINT_RE.search(raw):
+        return True
+    low = raw.lower()
+    if ('"tool"' in low or '"function_call"' in low) and ('"arguments"' in low or '"args"' in low):
+        return True
+    return False
+
+
+def parse_text_tool_calls(
+    text: str | None,
+    allowed_tool_names: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Parse valid JSON tool calls emitted as text and flag malformed/truncated tool JSON."""
+    raw = (text or "").strip()
+    if not raw:
+        return [], False
+
+    stripped = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.I)
+    stripped = re.sub(r"\s*```$", "", stripped).strip()
+    is_json_candidate = stripped.startswith(("[", "{")) or looks_like_text_tool_call(raw)
+    if not is_json_candidate:
+        return [], False
+
+    parsed: Any = None
+    try:
+        parsed = json.loads(stripped)
+    except Exception:
+        return [], looks_like_text_tool_call(raw)
+
+    items = parsed if isinstance(parsed, list) else [parsed]
+    calls: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        tname = str(item.get("tool") or item.get("name") or "").strip()
+        if not tname:
+            continue
+        if allowed_tool_names is not None and tname not in allowed_tool_names:
+            continue
+        targs = item.get("arguments")
+        if targs is None:
+            targs = item.get("args")
+        if not isinstance(targs, dict):
+            targs = {}
+        calls.append({"name": tname, "args": targs})
+    if calls:
+        return calls, False
+    return [], looks_like_text_tool_call(raw)
+
+
+def _models_to_try(primary: str, default_model: str | None = None) -> list[str]:
+    ordered: list[str] = []
+    for candidate in (primary, default_model, *FREE_TIER_FALLBACKS):
+        clean = (candidate or "").strip()
+        if clean and clean not in ordered:
+            ordered.append(clean)
     return ordered
 
 
@@ -499,6 +707,20 @@ def _is_quota_error(exc: genai_errors.ClientError) -> bool:
     code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
     message = str(exc)
     return code == 429 or "RESOURCE_EXHAUSTED" in message or "429" in message
+
+
+def _is_model_not_found_error(exc: genai_errors.ClientError) -> bool:
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    message = str(exc)
+    return code == 404 or "NOT_FOUND" in message or "no longer available" in message
+
+
+def _is_transient_server_error(exc: Exception) -> bool:
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    message = str(exc).upper()
+    return code in (503, 504) or any(
+        tok in message for tok in ("503", "UNAVAILABLE", "504", "DEADLINE_EXCEEDED", "HIGH DEMAND")
+    )
 
 
 def _friendly_client_error(exc: genai_errors.ClientError, model: str) -> str:

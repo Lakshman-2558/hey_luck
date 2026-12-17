@@ -66,6 +66,10 @@ class PlanValidator:
             val_result = self._tool_validator.validate(schema, step.arguments)
             if not val_result.valid:
                 issues.append(f"Step '{step.id}' invalid arguments: {val_result.error}")
+            elif hasattr(self._tool_validator, "validate_transactional_context"):
+                tx_val = self._tool_validator.validate_transactional_context(schema, step.arguments)
+                if not tx_val.valid:
+                    issues.append(f"Step '{step.id}' blocked: {tx_val.error}")
 
             # Check Dependencies Existence
             for dep_id in step.dependencies:

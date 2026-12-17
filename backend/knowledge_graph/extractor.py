@@ -15,6 +15,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from backend.ai import ModelProfileName, build_routing_kwargs
 from backend.ai.base import AIProvider
 from backend.core.logging import get_logger
 from backend.knowledge_graph.models import Entity, Relationship, Subgraph
@@ -99,7 +100,15 @@ class EntityRelationshipExtractor:
             f"Text:\n\"\"\"{text}\"\"\"\n"
         )
 
-        raw_result = self._provider.generate_structured(prompt, response_schema=ExtractedGraphPayload)
+        raw_result = self._provider.generate_structured(
+            prompt,
+            response_schema=ExtractedGraphPayload,
+            **build_routing_kwargs(
+                self._provider,
+                profile=ModelProfileName.FAST_CHAT,
+                task_category="kg_extraction",
+            ),
+        )
         
         # Handle string or parsed response
         if isinstance(raw_result, ExtractedGraphPayload):

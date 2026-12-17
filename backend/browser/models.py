@@ -46,6 +46,7 @@ class BrowserConnectionState(str, Enum):
 class BrowserConnectionMode(str, Enum):
     """Explicit browser connection mode chosen or authorized by the user."""
 
+    USER_EDGE_EXTENSION = "user_edge_extension"
     USER_EDGE_CDP = "user_edge_cdp"
     MANAGED_PROFILE = "managed_profile"
 
@@ -74,6 +75,11 @@ class PageElementInfo(BaseModel):
     disabled: bool = False
     tag: str = ""
     checked: bool | None = None
+    element_id: str = ""
+    test_id: str = ""
+    fingerprint: str = ""
+    observation_id: str = ""
+    rect: dict[str, float] = Field(default_factory=dict)
 
 
 class SearchResultItem(BaseModel):
@@ -105,6 +111,8 @@ class PageObservation(BaseModel):
     has_captcha_or_auth_gate: bool = False
     captcha_or_auth_reason: str = ""
     screenshot_b64: str | None = None
+    observation_id: str = Field(default_factory=lambda: f"obs_{uuid.uuid4().hex[:12]}")
+    tab_id: str | None = None
     observed_at: str = Field(default_factory=_utc_now_iso)
 
 
@@ -143,13 +151,13 @@ class BrowserTaskState(BaseModel):
     selected_options: dict[str, Any] = Field(default_factory=dict)
     cart_or_form_state: dict[str, Any] = Field(default_factory=dict)
     status: BrowserTaskStatus = BrowserTaskStatus.IDLE
-    connection_state: BrowserConnectionState = BrowserConnectionState.DISCONNECTED
-    connection_mode: BrowserConnectionMode = BrowserConnectionMode.USER_EDGE_CDP
-    browser_authorized: bool = False
+    connection_state: BrowserConnectionState = BrowserConnectionState.CONNECTED
+    connection_mode: BrowserConnectionMode = BrowserConnectionMode.MANAGED_PROFILE
+    browser_authorized: bool = True
     control_active: bool = False
     controlled_tab_id: str | None = None
     controller_role: str = "user"  # "user" | "hey_luck"
-    connection_message: str = ""
+    connection_message: str = "Using Hey Luck persistent Microsoft Edge browser."
     cdp_endpoint: str = ""
     errors: list[str] = Field(default_factory=list)
     recovery_attempts: int = 0

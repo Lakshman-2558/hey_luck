@@ -11,6 +11,8 @@ from pydantic import BaseModel
 from backend.ai.base import AIProvider
 from backend.ai.types import (
     AIProviderError,
+    ModelCapability,
+    ProviderMetadata,
     ProviderTimeoutError,
     ProviderType,
     ProviderUnavailableError,
@@ -18,6 +20,19 @@ from backend.ai.types import (
 from backend.core.logging import get_logger
 
 logger = get_logger(__name__)
+
+_OLLAMA_VISION_TOKENS = (
+    "llava",
+    "bakllava",
+    "moondream",
+    "minicpm-v",
+    "vision",
+    "qwen2-vl",
+    "qwen2.5vl",
+    "qwen2.5-vl",
+    "gemma3",
+    "pixtral",
+)
 
 
 class LocalOllamaProvider(AIProvider):
@@ -32,6 +47,7 @@ class LocalOllamaProvider(AIProvider):
     ) -> None:
         self._base_url = (base_url or "http://127.0.0.1:11434").rstrip("/")
         self._model_name = model_name or "llama3.2:latest"
+        self._last_used_model = self._model_name
         self._assistant_name = assistant_name
         self._timeout_sec = float(timeout_sec)
         self._system_instruction = self._build_system_prompt()
@@ -51,6 +67,46 @@ class LocalOllamaProvider(AIProvider):
     @property
     def model_name(self) -> str:
         return self._model_name
+
+    @property
+    def supports_vision(self) -> bool:
+        return self._is_vision_model(self._model_name)
+
+    @staticmethod
+    def _is_vision_model(model_name: str | None) -> bool:
+        low = (model_name or "").strip().lower()
+        return any(tok in low for tok in _OLLAMA_VISION_TOKENS)
+
+    def supports_capability(
+        self,
+        capability: ModelCapability | str,
+        *,
+        model_name: str | None = None,
+    ) -> bool:
+        cap = capability.value if isinstance(capability, ModelCapability) else str(capability).strip().lower()
+        target_model = (model_name or "").strip() or self._model_name
+        if cap == ModelCapability.VISION.value:
+            return self._is_vision_model(target_model)
+        if cap == ModelCapability.AUDIO.value:
+            return False
+        return super().supports_capability(cap, model_name=target_model)
+
+    def get_metadata(
+        self,
+        latency: float = 0.0,
+        fallback_used: bool = False,
+        success: bool = True,
+        error: str | None = None,
+    ) -> ProviderMetadata:
+        return ProviderMetadata(
+            provider_type=self.provider_type.value,
+            provider_name=self.provider_name,
+            model=self._last_used_model or self._model_name,
+            latency=latency,
+            fallback_used=fallback_used,
+            success=success,
+            error=error,
+        )
 
     def is_available(self) -> bool:
         """Check if local Ollama daemon is active and responding."""
@@ -135,17 +191,33 @@ class LocalOllamaProvider(AIProvider):
         history: list[dict[str, str]] | None = None,
         memory_brief: str | None = None,
         tools: list[dict[str, Any]] | None = None,
+        *,
+        model_override: str | None = None,
+        temperature: float | None = None,
+        max_output_tokens: int | None = None,
+        timeout_sec: float | None = None,
     ) -> tuple[str | None, list[dict[str, Any]]]:
         cleaned = (message or "").strip()
         if not cleaned:
             raise AIProviderError("Message cannot be empty.")
 
+        target_model = (model_override or "").strip() or self._model_name
+        effective_timeout = float(timeout_sec) if timeout_sec is not None else self._timeout_sec
+        self._last_used_model = target_model
+
         messages = self._build_messages(cleaned, history, memory_brief)
         payload: dict[str, Any] = {
-            "model": self._model_name,
+            "model": target_model,
             "messages": messages,
             "stream": False,
         }
+        options: dict[str, Any] = {}
+        if temperature is not None:
+            options["temperature"] = float(temperature)
+        if max_output_tokens is not None:
+            options["num_predict"] = int(max_output_tokens)
+        if options:
+            payload["options"] = options
 
         # If tools provided, normalize to OpenAI/Ollama schema format
         if tools:
@@ -155,18 +227,18 @@ class LocalOllamaProvider(AIProvider):
                 payload["tools"] = openai_tools
 
         try:
-            with httpx.Client(timeout=self._timeout_sec) as client:
+            with httpx.Client(timeout=effective_timeout) as client:
                 res = client.post(f"{self._base_url}/api/chat", json=payload)
                 if res.status_code != 200:
                     err_body = res.text or ""
                     if res.status_code == 400 and "does not support tools" in err_body.lower():
-                        raise AIProviderError(f"Ollama model '{self._model_name}' does not support tool calling.")
+                        raise AIProviderError(f"Ollama model '{target_model}' does not support tool calling.")
                     raise AIProviderError(f"Ollama error ({res.status_code}): {err_body}")
                 data = res.json()
         except httpx.ConnectError as exc:
             raise ProviderUnavailableError(f"Cannot connect to local Ollama at {self._base_url}: {exc}") from exc
         except httpx.TimeoutException as exc:
-            raise ProviderTimeoutError(f"Local Ollama timed out after {self._timeout_sec}s") from exc
+            raise ProviderTimeoutError(f"Local Ollama timed out after {effective_timeout}s") from exc
         except AIProviderError:
             raise
         except Exception as exc:
@@ -202,21 +274,37 @@ class LocalOllamaProvider(AIProvider):
         message: str,
         history: list[dict[str, str]] | None = None,
         memory_brief: str | None = None,
+        *,
+        model_override: str | None = None,
+        temperature: float | None = None,
+        max_output_tokens: int | None = None,
+        timeout_sec: float | None = None,
     ) -> Iterator[str]:
         cleaned = (message or "").strip()
         if not cleaned:
             raise AIProviderError("Message cannot be empty.")
 
+        target_model = (model_override or "").strip() or self._model_name
+        effective_timeout = float(timeout_sec) if timeout_sec is not None else self._timeout_sec
+        self._last_used_model = target_model
+
         messages = self._build_messages(cleaned, history, memory_brief)
         payload: dict[str, Any] = {
-            "model": self._model_name,
+            "model": target_model,
             "messages": messages,
             "stream": True,
         }
+        options: dict[str, Any] = {}
+        if temperature is not None:
+            options["temperature"] = float(temperature)
+        if max_output_tokens is not None:
+            options["num_predict"] = int(max_output_tokens)
+        if options:
+            payload["options"] = options
 
         buffer = ""
         try:
-            with httpx.Client(timeout=self._timeout_sec) as client:
+            with httpx.Client(timeout=effective_timeout) as client:
                 with client.stream("POST", f"{self._base_url}/api/chat", json=payload) as response:
                     if response.status_code != 200:
                         raise AIProviderError(f"Ollama stream error ({response.status_code})")
@@ -252,14 +340,23 @@ class LocalOllamaProvider(AIProvider):
         self,
         prompt: str,
         response_schema: type[BaseModel],
+        *,
+        model_override: str | None = None,
+        temperature: float | None = None,
+        max_output_tokens: int | None = None,
+        timeout_sec: float | None = None,
     ) -> str:
         cleaned = (prompt or "").strip()
         if not cleaned:
             raise AIProviderError("Prompt cannot be empty.")
 
+        target_model = (model_override or "").strip() or self._model_name
+        effective_timeout = float(timeout_sec) if timeout_sec is not None else self._timeout_sec
+        self._last_used_model = target_model
+
         schema_dict = response_schema.model_json_schema()
-        payload = {
-            "model": self._model_name,
+        payload: dict[str, Any] = {
+            "model": target_model,
             "messages": [
                 {
                     "role": "system",
@@ -270,9 +367,16 @@ class LocalOllamaProvider(AIProvider):
             "format": "json",
             "stream": False,
         }
+        options: dict[str, Any] = {}
+        if temperature is not None:
+            options["temperature"] = float(temperature)
+        if max_output_tokens is not None:
+            options["num_predict"] = int(max_output_tokens)
+        if options:
+            payload["options"] = options
 
         try:
-            with httpx.Client(timeout=self._timeout_sec) as client:
+            with httpx.Client(timeout=effective_timeout) as client:
                 res = client.post(f"{self._base_url}/api/chat", json=payload)
                 if res.status_code != 200:
                     raise AIProviderError(f"Ollama structured error ({res.status_code}): {res.text}")
@@ -295,24 +399,44 @@ class LocalOllamaProvider(AIProvider):
         prompt: str,
         *,
         mime_type: str = "image/jpeg",
+        model_override: str | None = None,
+        temperature: float | None = None,
+        max_output_tokens: int | None = None,
+        timeout_sec: float | None = None,
     ) -> str:
         """Analyze image locally using Ollama multimodal vision models (e.g. llava, llama3.2-vision)."""
         import base64
+
+        target_model = (model_override or "").strip() or self._model_name
+        if not self._is_vision_model(target_model):
+            raise NotImplementedError(
+                f"Local Ollama model '{target_model}' does not support vision analysis."
+            )
+
+        effective_timeout = float(timeout_sec) if timeout_sec is not None else self._timeout_sec
+        self._last_used_model = target_model
 
         cleaned_prompt = (prompt or "").strip()
         if not cleaned_prompt:
             cleaned_prompt = "Describe the visible objects, text, colors, and scene. If something is unclear, explicitly say what cannot be determined."
 
         b64_image = base64.b64encode(image_bytes).decode("utf-8")
-        payload = {
-            "model": self._model_name,
+        payload: dict[str, Any] = {
+            "model": target_model,
             "prompt": cleaned_prompt,
             "images": [b64_image],
             "stream": False,
         }
+        options: dict[str, Any] = {}
+        if temperature is not None:
+            options["temperature"] = float(temperature)
+        if max_output_tokens is not None:
+            options["num_predict"] = int(max_output_tokens)
+        if options:
+            payload["options"] = options
 
         try:
-            with httpx.Client(timeout=self._timeout_sec) as client:
+            with httpx.Client(timeout=effective_timeout) as client:
                 res = client.post(f"{self._base_url}/api/generate", json=payload)
                 if res.status_code != 200:
                     raise AIProviderError(f"Ollama vision error ({res.status_code}): {res.text}")

@@ -3,10 +3,54 @@
 from __future__ import annotations
 
 import os
+import re
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
 from backend.tools.tool_schema import ToolSchema
+
+
+_TRANSACTIONAL_BROWSER_TOOLS = frozenset({
+    "browser_open",
+    "browser_type",
+    "browser_click",
+    "browser_select_result",
+    "browser_select_option",
+    "browser_confirm_submit",
+    "open_website",
+    "open_browser",
+    "navigate_browser",
+    "search_web",
+    "research_web",
+    "search_amazon",
+})
+_SEARCH_URL_QUERY_KEYS = ("query", "q", "k", "search", "keyword", "keywords", "term", "search_query")
+_TERM_STOPWORDS = frozenset({
+    "the", "a", "an", "for", "with", "and", "or", "in", "on", "of", "to", "from", "at",
+    "order", "add", "buy", "get", "find", "search", "food", "dish", "item", "menu", "restaurant",
+    "please", "now", "extra", "spicy", "mild", "hot", "veg", "vegetarian", "non",
+})
+_NON_SEARCH_FIELD_HINTS = (
+    "address", "street", "flat", "door", "landmark", "pincode", "zip", "phone", "mobile",
+    "email", "name", "otp", "cvv", "card", "coupon", "promo", "note", "instruction",
+    "date", "time", "guest", "people", "party", "quantity", "qty",
+)
+_GENERIC_UI_ACTION_LABELS = frozenset({
+    "add", "add to cart", "add item", "+", "-", "buy now", "checkout", "proceed to checkout",
+    "view cart", "cart", "place order", "confirm", "confirm booking", "reserve", "book now",
+    "continue", "proceed", "next", "apply", "search", "filters", "filter", "sort", "sort by",
+    "restaurants", "dishes", "back", "go back", "close", "done", "ok", "save",
+})
+_NON_PRODUCT_UI_TOKENS = frozenset({
+    "add", "cart", "buy", "now", "checkout", "proceed", "view", "place", "order", "confirm",
+    "continue", "next", "apply", "search", "filter", "filters", "sort", "price", "low", "high",
+    "rating", "ratings", "star", "stars", "review", "reviews", "delivery", "free", "prime",
+    "size", "small", "medium", "large", "xl", "xxl", "color", "colour", "black", "white",
+    "blue", "red", "green", "silver", "grey", "gray", "quantity", "qty", "pay", "upi", "cod",
+    "card", "cash", "wallet", "address", "home", "work", "submit", "book", "reserve", "table",
+    "remove", "delete", "update", "save", "close", "cancel", "back", "menu",
+})
 
 
 class ValidationResult:
@@ -131,6 +175,53 @@ class ToolValidator:
         except Exception as e:
             return False, None, f"Invalid path syntax '{path_str}': {e}"
 
+    @staticmethod
+    def _extract_url_search_query(url_or_text: str) -> str:
+        raw = (url_or_text or "").strip()
+        if not raw:
+            return ""
+        try:
+            parsed = urllib.parse.urlparse(raw)
+            params = urllib.parse.parse_qs(parsed.query)
+            for key in _SEARCH_URL_QUERY_KEYS:
+                vals = params.get(key)
+                if vals and str(vals[0]).strip():
+                    return str(vals[0]).strip()
+            path_low = (parsed.path or "").lower()
+            if "/search/" in path_low:
+                tail = parsed.path.split("/search/", 1)[-1].strip("/")
+                return urllib.parse.unquote_plus(tail.split("/")[0]).strip()
+        except Exception:
+            pass
+        return ""
+
+    @staticmethod
+    def _term_matches_confirmed(candidate: str, confirmed_phrases: list[str]) -> bool:
+        clean_cand = re.sub(r"\s+", " ", (candidate or "").strip().lower())
+        if not clean_cand or clean_cand in _GENERIC_UI_ACTION_LABELS:
+            return True
+        cand_tokens = {
+            tok
+            for tok in re.findall(r"[a-z0-9]+", clean_cand)
+            if tok not in _TERM_STOPWORDS and len(tok) >= 2
+        }
+        if not cand_tokens:
+            return True
+        for phrase in confirmed_phrases:
+            clean_p = re.sub(r"\s+", " ", (phrase or "").strip().lower())
+            if not clean_p:
+                continue
+            if clean_p in clean_cand or clean_cand in clean_p:
+                return True
+            p_tokens = {
+                tok
+                for tok in re.findall(r"[a-z0-9]+", clean_p)
+                if tok not in _TERM_STOPWORDS and len(tok) >= 2
+            }
+            if p_tokens and (p_tokens.issubset(cand_tokens) or cand_tokens.issubset(p_tokens) or bool(p_tokens & cand_tokens)):
+                return True
+        return False
+
     def validate_path_safe(
         self, path_str: str, allow_known_folders: bool = True
     ) -> tuple[bool, Path | None, str | None]:
@@ -187,3 +278,234 @@ class ToolValidator:
             return True, resolved, None
         except Exception as e:
             return False, None, f"Invalid path syntax '{path_str}': {e}"
+
+    @staticmethod
+    def _extract_url_search_query(url_or_text: str) -> str:
+        raw = (url_or_text or "").strip()
+        if not raw:
+            return ""
+        try:
+            parsed = urllib.parse.urlparse(raw)
+            params = urllib.parse.parse_qs(parsed.query)
+            for key in _SEARCH_URL_QUERY_KEYS:
+                vals = params.get(key)
+                if vals and str(vals[0]).strip():
+                    return str(vals[0]).strip()
+            path_low = (parsed.path or "").lower()
+            if "/search/" in path_low:
+                tail = parsed.path.split("/search/", 1)[-1].strip("/")
+                return urllib.parse.unquote_plus(tail.split("/")[0]).strip()
+        except Exception:
+            pass
+        return ""
+
+    @staticmethod
+    def _term_matches_confirmed(candidate: str, confirmed_phrases: list[str]) -> bool:
+        clean_cand = re.sub(r"\s+", " ", (candidate or "").strip().lower())
+        if not clean_cand or clean_cand in _GENERIC_UI_ACTION_LABELS:
+            return True
+        cand_tokens = {
+            tok
+            for tok in re.findall(r"[a-z0-9]+", clean_cand)
+            if tok not in _TERM_STOPWORDS and len(tok) >= 2
+        }
+        if not cand_tokens:
+            return True
+        for phrase in confirmed_phrases:
+            clean_p = re.sub(r"\s+", " ", (phrase or "").strip().lower())
+            if not clean_p:
+                continue
+            if clean_p in clean_cand or clean_cand in clean_p:
+                return True
+            p_tokens = {
+                tok
+                for tok in re.findall(r"[a-z0-9]+", clean_p)
+                if tok not in _TERM_STOPWORDS and len(tok) >= 2
+            }
+            if p_tokens and (p_tokens.issubset(cand_tokens) or cand_tokens.issubset(p_tokens) or bool(p_tokens & cand_tokens)):
+                return True
+        return False
+
+    def validate_transactional_context(self, schema: ToolSchema, arguments: dict[str, Any]) -> ValidationResult:
+        """Enforce deterministic preference provenance before executing transactional browser tools."""
+        if schema.name not in _TRANSACTIONAL_BROWSER_TOOLS:
+            return ValidationResult(valid=True)
+
+        from backend.ai.routing import _CONCRETE_FOOD_RE, build_transactional_context
+        from backend.ai.types import TransactionalContext
+        from backend.tools.execution_context import ExecutionContext
+
+        sid = ExecutionContext.get_current_session_id() or "default"
+        exec_ctx = ExecutionContext.for_session(sid)
+        owner_id = str(exec_ctx.get_metadata("owner_id") or "local")
+
+        tx_ctx: TransactionalContext | None = None
+        tx_raw = exec_ctx.get_metadata("transactional_context")
+        if isinstance(tx_raw, dict) and tx_raw:
+            try:
+                tx_ctx = TransactionalContext(**tx_raw)
+            except Exception:
+                tx_ctx = None
+
+        b_mgr = None
+        b_state = None
+        try:
+            from backend.browser.session_manager import get_browser_session_manager
+
+            b_mgr = get_browser_session_manager()
+            b_state = b_mgr.get_state(session_id=sid, owner_id=owner_id)
+        except Exception:
+            b_mgr = None
+            b_state = None
+
+        if tx_ctx is None and b_state is not None:
+            b_tx_raw = (b_state.domain_context or {}).get("transactional_context")
+            if isinstance(b_tx_raw, dict) and b_tx_raw:
+                try:
+                    tx_ctx = TransactionalContext(**b_tx_raw)
+                except Exception:
+                    tx_ctx = None
+            elif b_state.original_goal and not b_state.original_goal.lower().startswith(("open ", "interact with ")):
+                inferred_tx, _ = build_transactional_context(b_state.original_goal)
+                if inferred_tx.workflow_type != "none":
+                    if b_state.requested_items:
+                        for it in b_state.requested_items:
+                            if it and it not in inferred_tx.confirmed_terms:
+                                inferred_tx.confirmed_terms.append(it)
+                        if inferred_tx.workflow_type in ("food_ordering", "ecommerce_shopping"):
+                            inferred_tx.missing_slots = []
+                            inferred_tx.has_sufficient_details = True
+                    tx_ctx = inferred_tx
+
+        if tx_ctx is None or tx_ctx.workflow_type == "none":
+            return ValidationResult(valid=True)
+
+        confirmed_phrases: list[str] = [p for p in tx_ctx.confirmed_terms if str(p).strip()]
+        for slot in tx_ctx.slots.values():
+            if slot.confirmed and slot.value and slot.value not in confirmed_phrases:
+                confirmed_phrases.append(slot.value)
+        if b_state is not None and b_state.requested_items:
+            for item in b_state.requested_items:
+                if item and item not in confirmed_phrases:
+                    confirmed_phrases.append(item)
+
+        # 1. Missing essential transactional preferences -> block searching, clicking items, typing dishes, submitting
+        if not tx_ctx.has_sufficient_details or tx_ctx.missing_slots:
+            missing_desc = ", ".join(tx_ctx.missing_slots or ["required preferences"])
+            return ValidationResult(
+                valid=False,
+                error=(
+                    f"Blocked '{schema.name}' during {tx_ctx.workflow_type}: "
+                    f"missing confirmed user preferences ({missing_desc}). Ask the user first."
+                ),
+            )
+
+        # 2. Details exist -> verify transactional arguments do not substitute an unconfirmed dish/product
+        if schema.name == "browser_type":
+            target_low = str(arguments.get("target") or "").strip().lower()
+            text_val = str(arguments.get("text") or "").strip()
+            text_low = text_val.lower()
+            is_numeric_only = bool(re.fullmatch(r"[\d\s+\-().]+", text_val))
+            is_non_search_field = any(h in target_low for h in _NON_SEARCH_FIELD_HINTS) and not any(
+                s in target_low for s in ("search", "query", "find", "dish", "food", "product", "item", "restaurant")
+            )
+            if (
+                text_val
+                and not is_numeric_only
+                and not is_non_search_field
+                and tx_ctx.workflow_type in ("food_ordering", "ecommerce_shopping")
+                and confirmed_phrases
+                and not self._term_matches_confirmed(text_low, confirmed_phrases)
+            ):
+                return ValidationResult(
+                    valid=False,
+                    error=(
+                        f"Blocked unconfirmed search/input '{text_val}' in '{schema.name}': "
+                        f"only user-confirmed terms {confirmed_phrases} are authorized."
+                    ),
+                )
+
+        elif schema.name in ("browser_open", "open_website", "open_browser", "navigate_browser", "search_web", "research_web", "search_amazon"):
+            query_val = str(arguments.get("query") or arguments.get("video_title") or "").strip()
+            if not query_val and arguments.get("url"):
+                query_val = self._extract_url_search_query(str(arguments.get("url") or ""))
+            if (
+                query_val
+                and tx_ctx.workflow_type in ("food_ordering", "ecommerce_shopping")
+                and confirmed_phrases
+                and not self._term_matches_confirmed(query_val, confirmed_phrases)
+            ):
+                return ValidationResult(
+                    valid=False,
+                    error=(
+                        f"Blocked unconfirmed query '{query_val}' via '{schema.name}': "
+                        f"only user-confirmed terms {confirmed_phrases} are authorized."
+                    ),
+                )
+
+        elif schema.name in ("browser_click", "browser_select_result", "browser_confirm_submit"):
+            check_parts: list[tuple[str, bool]] = []
+            for field_name in ("target", "container", "reference", "summary"):
+                raw_v = str(arguments.get(field_name) or "").strip()
+                if raw_v:
+                    check_parts.append((raw_v, field_name in ("container", "reference")))
+
+            for part, is_card_field in check_parts:
+                part_low = re.sub(r"\s+", " ", part.lower()).strip()
+                if part_low in _GENERIC_UI_ACTION_LABELS:
+                    continue
+                resolved_from_ref = False
+                if re.fullmatch(r"e\d+", part_low):
+                    if b_mgr is not None:
+                        el = b_mgr.resolve_element_ref(part, session_id=sid, owner_id=owner_id)
+                        if el is not None:
+                            resolved = " ".join(
+                                p for p in (el.name, el.text, getattr(el, "container_text", "")) if p
+                            ).strip()
+                            if resolved:
+                                part = resolved
+                                part_low = re.sub(r"\s+", " ", resolved.lower()).strip()
+                                resolved_from_ref = True
+                            else:
+                                continue
+                        else:
+                            continue
+                    else:
+                        continue
+                if ">>" in part:
+                    part = part.split(">>", 1)[0].strip()
+                    part_low = part.lower()
+                    is_card_field = True
+                if (
+                    tx_ctx.workflow_type == "food_ordering"
+                    and _CONCRETE_FOOD_RE.search(part_low)
+                    and confirmed_phrases
+                    and not self._term_matches_confirmed(part_low, confirmed_phrases)
+                ):
+                    return ValidationResult(
+                        valid=False,
+                        error=(
+                            f"Blocked unconfirmed food item '{part}' in '{schema.name}': "
+                            f"conflicts with confirmed preferences {confirmed_phrases}."
+                        ),
+                    )
+                if (
+                    tx_ctx.workflow_type == "ecommerce_shopping"
+                    and confirmed_phrases
+                    and (schema.name == "browser_select_result" or is_card_field or resolved_from_ref)
+                ):
+                    part_words = {
+                        w for w in re.findall(r"[a-z0-9]+", part_low)
+                        if len(w) > 2 and w not in _TERM_STOPWORDS and w not in _NON_PRODUCT_UI_TOKENS and not w.isdigit()
+                    }
+                    # Only block when candidate contains multiple non-UI product identity tokens with zero overlap
+                    if len(part_words) >= 2 and not self._term_matches_confirmed(part_low, confirmed_phrases):
+                        return ValidationResult(
+                            valid=False,
+                            error=(
+                                f"Blocked unconfirmed product '{part}' in '{schema.name}': "
+                                f"conflicts with confirmed preferences {confirmed_phrases}."
+                            ),
+                        )
+
+        return ValidationResult(valid=True)

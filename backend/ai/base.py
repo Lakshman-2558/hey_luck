@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 from typing import Any, Iterator
 from pydantic import BaseModel
 
-from backend.ai.types import ProviderMetadata, ProviderType
+from backend.ai.types import ModelCapability, ProviderMetadata, ProviderType
 
 
 class AIProvider(ABC):
@@ -76,8 +76,50 @@ class AIProvider(ABC):
         return "gemini"
 
     @property
+    def supports_streaming(self) -> bool:
+        """Whether this provider implements streaming generation."""
+        return type(self).generate_reply_stream is not AIProvider.generate_reply_stream
+
+    @property
+    def supports_structured(self) -> bool:
+        """Whether this provider implements structured JSON output."""
+        return type(self).generate_structured is not AIProvider.generate_structured
+
+    @property
+    def supports_vision(self) -> bool:
+        """Whether this provider natively supports multimodal image analysis."""
+        return type(self).analyze_image is not AIProvider.analyze_image
+
+    @property
     def supports_audio_transcription(self) -> bool:
         """Whether this provider natively supports audio-to-text transcription."""
+        return False
+
+    def supports_capability(
+        self,
+        capability: ModelCapability | str,
+        *,
+        model_name: str | None = None,
+    ) -> bool:
+        """Check whether this provider (and optional model override) supports a capability."""
+        _ = model_name
+        cap = capability.value if isinstance(capability, ModelCapability) else str(capability).strip().lower()
+        if cap == ModelCapability.VISION.value:
+            return bool(self.supports_vision)
+        if cap == ModelCapability.AUDIO.value:
+            return bool(self.supports_audio_transcription)
+        if cap == ModelCapability.TOOLS.value:
+            return bool(self.supports_tools)
+        if cap == ModelCapability.STREAMING.value:
+            return bool(self.supports_streaming)
+        if cap == ModelCapability.STRUCTURED.value:
+            return bool(self.supports_structured)
+        if cap in (
+            ModelCapability.CHAT.value,
+            ModelCapability.REASONING.value,
+            ModelCapability.CODING.value,
+        ):
+            return True
         return False
 
     def transcribe_audio(

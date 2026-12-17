@@ -9,7 +9,15 @@ from pydantic import BaseModel, Field
 
 from backend.agent.goal_model import Goal, GoalStatus
 from backend.agent.plan_model import Plan, PlanStep
-from backend.ai import AIProvider, AIProviderError, get_ai_manager
+from backend.ai import (
+    AIProvider,
+    AIProviderError,
+    IntentRouter,
+    ModelProfileName,
+    build_routing_kwargs,
+    get_ai_manager,
+    select_tool_schemas,
+)
 from backend.core.logging import get_logger
 from backend.tools.tool_registry import ToolRegistry
 
@@ -27,9 +35,6 @@ class GeneratedStepPayload(BaseModel):
 
     description: str = Field(..., description="Human description of step action")
     tool_name: str = Field(..., description="Target tool name to invoke")
-    arguments: dict[str, Any] = Field(
-        default_factory=dict, description="Key-value parameters for the tool"
-    )
     arguments_json: str = Field(
         default="{}",
         description="JSON string of key-value parameters for the tool (e.g. '{\"text\": \"Hello World\"}')",
@@ -132,10 +137,19 @@ class Planner:
         """Decomposes a Goal into a structured Plan."""
         goal.mark_planning()
 
-        # 1. Format available tool declarations for LLM prompt context
-        schemas = self._registry.list_schemas()
-        if not schemas:
+        # 1. Format scoped tool declarations for LLM prompt context (always preserving custom tools)
+        all_schemas = self._registry.list_schemas()
+        if not all_schemas:
             raise PlannerError("Cannot create plan: ToolRegistry has no registered tools.")
+
+        plan_route = IntentRouter.route(
+            goal.description,
+            operation="plan",
+            context_brief=context_brief,
+            registry=self._registry,
+        )
+        scoped_schemas = select_tool_schemas(self._registry, plan_route, include_system_tools=True)
+        schemas = scoped_schemas if scoped_schemas else all_schemas
 
         tool_descriptions = []
         for s in schemas:
@@ -187,8 +201,26 @@ class Planner:
         )
 
         try:
-            raw_json = self._provider.generate_structured(prompt, GeneratedPlanPayload)
-            parsed_payload = GeneratedPlanPayload.model_validate_json(raw_json)
+            raw_json = self._provider.generate_structured(
+                prompt,
+                GeneratedPlanPayload,
+                **build_routing_kwargs(
+                    self._provider,
+                    profile=ModelProfileName.REASONING,
+                    task_category="planning",
+                ),
+            )
+            raw_data = json.loads(raw_json)
+            if isinstance(raw_data, dict) and isinstance(raw_data.get("steps"), list):
+                for s_item in raw_data["steps"]:
+                    if (
+                        isinstance(s_item, dict)
+                        and isinstance(s_item.get("arguments"), dict)
+                        and s_item["arguments"]
+                        and not str(s_item.get("arguments_json") or "").strip("{} \t\n\r")
+                    ):
+                        s_item["arguments_json"] = json.dumps(s_item["arguments"])
+            parsed_payload = GeneratedPlanPayload.model_validate(raw_data)
         except Exception as exc:
             logger.warning("AI structured plan generation failed/timed out, attempting rule fallback: %s", exc)
             parsed_payload = self._fallback_rule_planner(goal)
@@ -239,7 +271,12 @@ class Planner:
     def _fallback_rule_planner(self, goal: Goal) -> GeneratedPlanPayload:
         """Rule-based heuristic fallback for simple single/dual tool requests."""
         import re
-        desc = goal.description.lower()
+        raw_desc = re.split(
+            r"\s*\((?:Already completed and verified steps:|Note: Previous attempt)",
+            goal.description,
+            maxsplit=1,
+        )[0].strip() or goal.description
+        desc = raw_desc.lower()
 
         # Check Indian Railways Train Tracking & Status requests first
         if "train" in desc or re.search(r"\b\d{5}\b", desc):
@@ -318,8 +355,13 @@ class Planner:
 
         # Check YouTube playback
         if ("play " in desc and "youtube" in desc) or desc.startswith("youtube ") or "play video" in desc or "open youtube" in desc:
+            if str((goal.metadata or {}).get("failed_tool") or "") == "search_youtube_and_play":
+                return GeneratedPlanPayload(
+                    reasoning="Refusing identical search_youtube_and_play repeat after unverified playback",
+                    steps=[],
+                )
             import re
-            cleaned_query = re.sub(r"(?i)\b(open\s+youtube\s+and\s+play|play\s+on\s+youtube|play\s+in\s+youtube|open\s+youtube\s+and|open\s+youtube|play|on\s+youtube|in\s+youtube|youtube|video)\b", "", goal.description).strip()
+            cleaned_query = re.sub(r"(?i)\b(open\s+youtube\s+and\s+play|play\s+on\s+youtube|play\s+in\s+youtube|open\s+youtube\s+and|open\s+youtube|play|on\s+youtube|in\s+youtube|youtube|video)\b", "", raw_desc).strip()
             cleaned_query = re.sub(r"^(and\s+|to\s+)", "", cleaned_query, flags=re.IGNORECASE).strip()
             if not cleaned_query:
                 return GeneratedPlanPayload(
@@ -415,6 +457,66 @@ class Planner:
                     )
                 ],
             )
+
+        # Check Transactional Ordering / Booking / Interactive Shopping BEFORE generic web fallbacks
+        from backend.ai.routing import build_transactional_context
+
+        tx_ctx, _ = build_transactional_context(goal.description)
+        is_pure_amazon_search = bool(
+            "amazon" in desc
+            and not any(w in desc for w in ("add to cart", "cart", "checkout", "buy ", "purchase ", "order "))
+        )
+        if tx_ctx.workflow_type != "none" and not is_pure_amazon_search:
+            if not tx_ctx.has_sufficient_details or tx_ctx.missing_slots:
+                missing_desc = ", ".join(tx_ctx.missing_slots or ["required preferences"])
+                return GeneratedPlanPayload(
+                    reasoning=f"Missing required {tx_ctx.workflow_type} preferences ({missing_desc}); clarification required",
+                    steps=[],
+                )
+            has_persistent_browser = (
+                self._registry.has_tool("browser_open") and self._registry.has_tool("browser_inspect")
+            )
+            if has_persistent_browser:
+                target_url = "https://www.swiggy.com"
+                if "zomato" in desc:
+                    target_url = "https://www.zomato.com"
+                elif "blinkit" in desc:
+                    target_url = "https://blinkit.com"
+                elif "zepto" in desc:
+                    target_url = "https://www.zeptonow.com"
+                elif "instamart" in desc:
+                    target_url = "https://www.swiggy.com/instamart"
+                elif "flipkart" in desc:
+                    target_url = "https://www.flipkart.com"
+                elif "myntra" in desc:
+                    target_url = "https://www.myntra.com"
+                elif "ajio" in desc:
+                    target_url = "https://www.ajio.com"
+                elif "meesho" in desc:
+                    target_url = "https://www.meesho.com"
+                elif "nykaa" in desc:
+                    target_url = "https://www.nykaa.com"
+                elif "amazon" in desc or tx_ctx.workflow_type == "ecommerce_shopping":
+                    target_url = "https://www.amazon.in"
+                elif tx_ctx.workflow_type == "restaurant_booking":
+                    target_url = "https://www.zomato.com"
+
+                return GeneratedPlanPayload(
+                    reasoning=f"Rule fallback: start persistent browser {tx_ctx.workflow_type} workflow safely",
+                    steps=[
+                        GeneratedStepPayload(
+                            description=f"Open {target_url} for {tx_ctx.workflow_type}",
+                            tool_name="browser_open",
+                            arguments_json=json.dumps({"url": target_url, "goal": goal.description}),
+                        ),
+                        GeneratedStepPayload(
+                            description="Inspect interactive elements and current cart/page state",
+                            tool_name="browser_inspect",
+                            arguments_json="{}",
+                            dependencies=["step_1"],
+                        ),
+                    ],
+                )
 
         # Check Amazon search - ALWAYS use search_amazon, never generic search_web
         if "amazon" in desc:

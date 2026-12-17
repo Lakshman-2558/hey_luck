@@ -10,6 +10,7 @@ import io
 from abc import ABC, abstractmethod
 from typing import Any
 
+from backend.ai import ModelProfileName, build_routing_kwargs
 from backend.core.logging import get_logger
 from backend.vision.models import OCRResult
 
@@ -187,7 +188,19 @@ class AIProviderOCREngine(BaseOCREngine):
                 "If no text is visible or readable, output NOTHING."
             )
 
-            raw_text = self._provider.analyze_image(image_bytes, prompt, mime_type="image/jpeg") or ""
+            raw_text = (
+                self._provider.analyze_image(
+                    image_bytes,
+                    prompt,
+                    mime_type="image/jpeg",
+                    **build_routing_kwargs(
+                        self._provider,
+                        profile=ModelProfileName.VISION,
+                        task_category="ocr",
+                    ),
+                )
+                or ""
+            )
             cleaned = raw_text.strip()
             if cleaned.startswith("```"):
                 lines = cleaned.splitlines()
