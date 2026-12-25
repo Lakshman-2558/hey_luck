@@ -95,6 +95,11 @@ class AIProvider(ABC):
         """Whether this provider natively supports audio-to-text transcription."""
         return False
 
+    @property
+    def supports_image_generation(self) -> bool:
+        """Whether this provider natively supports raster image generation."""
+        return type(self).generate_image is not AIProvider.generate_image
+
     def supports_capability(
         self,
         capability: ModelCapability | str,
@@ -141,6 +146,15 @@ class AIProvider(ABC):
     ) -> str:
         """Analyze an image using a multimodal model (optional capability)."""
         raise NotImplementedError("This provider does not support direct image analysis.")
+
+    def generate_image(
+        self,
+        prompt: str,
+        *,
+        aspect_ratio: str = "16:9",
+    ) -> tuple[bytes, str]:
+        """Generate raster image bytes and MIME type (optional capability)."""
+        raise NotImplementedError("This provider does not support raster image generation.")
 
     def get_metadata(
         self,

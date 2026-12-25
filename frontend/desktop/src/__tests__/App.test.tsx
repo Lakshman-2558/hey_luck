@@ -161,6 +161,47 @@ describe("Hey Luck Desktop UI & Lifecycle", () => {
     });
   });
 
+  it("renders generated raster images in Visualization Workspace and supports image download", async () => {
+    const imageSpec: VisualizationSpec = {
+      id: "viz_img_1",
+      title: "Cybernetic Owl",
+      subtitle: "Generated illustration",
+      type: "image",
+      kind: "image",
+      image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      summary: "A cybernetic owl illustration.",
+    };
+
+    const client = createMockClient({
+      detectVisualization: vi.fn().mockResolvedValue({
+        requested: true,
+        kind: "image",
+        reason: "Explicit image request",
+        confidence: 0.96,
+      }),
+      generateVisualization: vi.fn().mockResolvedValue(imageSpec),
+    });
+
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    try {
+      render(<App client={client} disableWebSocket />);
+
+      const input = await screen.findByLabelText("Message Hey Luck");
+      fireEvent.change(input, { target: { value: "Generate an image of a cybernetic owl" } });
+      fireEvent.click(screen.getByLabelText("Send message"));
+
+      expect(await screen.findByTestId("visualization-workspace")).toBeInTheDocument();
+      const img = await screen.findByAltText("Cybernetic Owl");
+      expect(img).toHaveAttribute("src", imageSpec.image_url);
+
+      const downloadBtn = screen.getByLabelText("Download Image");
+      fireEvent.click(downloadBtn);
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      clickSpy.mockRestore();
+    }
+  });
+
   it("starts and stops real backend mic session and triggers keepalive stop on window close", async () => {
     const client = createMockClient();
     render(<App client={client} disableWebSocket />);

@@ -7,6 +7,7 @@ validated VisualizationSpec via the provider-agnostic AIProviderManager.
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import uuid
@@ -155,10 +156,20 @@ _DIAGRAM_PATTERNS: tuple[tuple[re.Pattern[str], VisualizationKind], ...] = (
     (re.compile(r"\b(architecture|system\s*design|infra(structure)?\s*diagram|pipeline\s*diagram|microservices?\s*diagram)\b", re.I), "architecture"),
     (re.compile(r"\b(sequence\s*diagram|call\s*flow|request\s*flow)\b", re.I), "sequence"),
     (re.compile(r"\b(mind\s*map|concept\s*map)\b", re.I), "mindmap"),
-    (re.compile(r"\b(diagram|er\s*diagram|class\s*diagram|state\s*diagram|block\s*diagram|gantt)\b", re.I), "diagram"),
+    (re.compile(r"\b(diagram|er\s*diagram|class\s*diagram|state\s*diagram|block\s*diagram|uml|gantt)\b", re.I), "diagram"),
     (re.compile(r"\b(bar\s*chart|line\s*chart|pie\s*chart|area\s*chart|histogram|scatter\s*plot|chart|graph|plot)\b", re.I), "chart"),
-    (re.compile(r"\b(visual\s*explanation|visualize|visualise|visually|show\s+me\s+(how|a\s+visual)|illustrate|draw\s+(a|an|the|me)|render\s+(a|an)|generate\s+(an?\s+)?(image|diagram|chart|visual))\b", re.I), "visual_explanation"),
-    (re.compile(r"\b(create|make|build|generate|show)\s+(an?\s+)?(image|picture|diagram|flowchart|chart|architecture)\b", re.I), "visual_explanation"),
+    (
+        re.compile(
+            r"\b(generate|create|make|draw|paint|sketch|render|design|produce|show)\b"
+            r"(?:\s+(?:me|us))?(?:\s+(?:a|an|the|some))?(?:\s+[a-z0-9'_-]+){0,6}\s+"
+            r"(image|images|picture|pictures|pic|pics|photo|photograph|artwork|illustration|portrait|wallpaper|logo|poster|icon|drawing|painting|sketch|scene)\b",
+            re.I,
+        ),
+        "image",
+    ),
+    (re.compile(r"\b(draw|paint|sketch)\s+(?:me\s+)?(?:a|an|the)\b", re.I), "image"),
+    (re.compile(r"\b(visual\s*explanation|visualize|visualise|visually|show\s+me\s+(how|a\s+visual)|illustrate|render\s+(a|an)|generate\s+(an?\s+)?visual)\b", re.I), "visual_explanation"),
+    (re.compile(r"\b(create|make|build|generate|show)\s+(an?\s+)?(visual|infographic)\b", re.I), "visual_explanation"),
 )
 
 
@@ -180,9 +191,16 @@ def detect_visualization_intent(
     if not msg:
         return VisualizationIntent(requested=False, kind="none", reason="Empty prompt.", confidence=0.0)
 
-    # Avoid false positives on ordinary email/file/app action commands
-    if re.search(r"\b(show\s+me\s+my\s+(emails?|inbox|calendar|reminders?|files?)|open\s+(youtube|chrome|gmail|notepad))\b", msg, re.I):
-        return VisualizationIntent(requested=False, kind="none", reason="Standard action command.", confidence=0.0)
+    # Avoid false positives on ordinary email/file/app/camera-analysis commands
+    if re.search(
+        r"\b(show\s+me\s+my\s+(emails?|inbox|calendar|reminders?|files?|photos?|pictures?|images?|screenshots?)|"
+        r"open\s+(youtube|chrome|edge|gmail|notepad)|"
+        r"what(?:'s|\s+is)\s+in\s+(?:this|the)\s+(?:image|photo|picture)|"
+        r"(?:analyze|describe|read|inspect|upload|attach)\s+(?:this|the|my|an?)\s+(?:image|photo|picture|screenshot))\b",
+        msg,
+        re.I,
+    ):
+        return VisualizationIntent(requested=False, kind="none", reason="Standard action/analysis command.", confidence=0.0)
 
     for pattern, kind in _DIAGRAM_PATTERNS:
         if pattern.search(msg):
@@ -207,7 +225,32 @@ def sanitize_svg(raw_svg: str) -> str:
     cleaned = _SVG_JS_URI_RE.sub("", cleaned)
     if "<svg" not in cleaned.lower():
         return ""
+    if "viewbox" not in cleaned.lower():
+        cleaned = re.sub(r"<svg\b", '<svg viewBox="0 0 800 480"', cleaned, count=1, flags=re.I)
     return cleaned
+
+
+def _sanitize_mermaid(raw_code: str) -> str:
+    """Normalize Mermaid syntax returned by models so client rendering succeeds reliably."""
+    code = (raw_code or "").strip()
+    code = re.sub(r"^```(?:mermaid)?\s*|\s*```$", "", code, flags=re.IGNORECASE).strip()
+    if "\\n" in code and "\n" not in code:
+        code = code.replace("\\n", "\n")
+
+    def _quote_label(m: re.Match[str]) -> str:
+        node_id, label = m.group(1), m.group(2).strip()
+        if not label or (label.startswith('"') and label.endswith('"')):
+            return m.group(0)
+        if any(ch in label for ch in ("(", ")", ":", "/", "&", ",")):
+            safe_lbl = label.replace('"', "'")
+            return f'{node_id}["{safe_lbl}"]'
+        return m.group(0)
+
+    # Quote unquoted node labels containing punctuation inside flowchart blocks like A[API (v1)]
+    first_line = code.splitlines()[0].strip().lower() if code else ""
+    if first_line.startswith(("flowchart", "graph")):
+        code = re.sub(r"\b([A-Za-z0-9_-]+)\[([^\]\"]+)\]", _quote_label, code)
+    return code
 
 
 def extract_visualization_from_reply(reply: str, title_hint: str = "") -> VisualizationSpec | None:
@@ -275,6 +318,54 @@ class VisualizationService:
 
         intent = detect_visualization_intent(cleaned_msg, assistant_reply)
         target_kind = preferred_kind or (intent.kind if intent.requested else "visual_explanation")
+        provider = self._get_provider()
+
+        # 2. For explicit image requests, try real raster image generation first, then SVG fallback
+        svg_fallback_reason = ""
+        if target_kind == "image":
+            can_gen_img = callable(getattr(provider, "generate_image", None)) and (
+                getattr(provider, "supports_image_generation", True) is not False
+            )
+            if can_gen_img:
+                try:
+                    img_res = provider.generate_image(cleaned_msg)
+                    if isinstance(img_res, tuple) and len(img_res) == 2 and img_res[0]:
+                        img_bytes, mime_type = img_res
+                        b64 = base64.b64encode(img_bytes).decode("ascii")
+                        short_title = re.sub(
+                            r"^(?:please\s+|can\s+you\s+)?(?:generate|create|make|draw|paint|sketch|render|show)\s+(?:me\s+)?(?:an?\s+)?(?:image|picture|photo|artwork|illustration|portrait|wallpaper|logo|poster)\s+(?:of\s+)?",
+                            "",
+                            cleaned_msg,
+                            flags=re.I,
+                        ).strip(" .!?")
+                        title = (short_title or cleaned_msg)[:64].strip().capitalize() or "Generated Image"
+                        return VisualizationSpec(
+                            title=title,
+                            subtitle="Generated in Hey Luck Visualization Workspace",
+                            summary=(assistant_reply[:280].strip() if assistant_reply else f"Visual render for: {cleaned_msg[:120]}"),
+                            type="image",
+                            kind="image",
+                            image_url=f"data:{mime_type or 'image/png'};base64,{b64}",
+                            source="ai",
+                        )
+                except PrivacyBlackoutError:
+                    raise
+                except (NotImplementedError, AIProviderError) as img_exc:
+                    logger.info("Raster image generation unavailable (%s); falling back to structured SVG visual.", img_exc)
+                    svg_fallback_reason = "Vector illustration (raster image quota or model unavailable)"
+                except Exception as img_exc:
+                    logger.info("Raster image generation fallback triggered (%s).", img_exc)
+                    svg_fallback_reason = "Vector illustration fallback"
+            else:
+                svg_fallback_reason = "Vector illustration (active provider has no raster image model)"
+
+        svg_directive = (
+            "- IMPORTANT: The user requested a visual image/illustration and raster generation is unavailable, "
+            "so you MUST choose render_type='svg' (and NEVER 'steps') and craft a rich, detailed, multi-layered dark-theme SVG illustration "
+            "(viewBox='0 0 800 480', crisp gradients, shapes, icons, composition, readable labels #E2E8F0, blue #60A5FA & purple #A78BFA accents).\n"
+            if target_kind == "image"
+            else "- For 'visual_explanation' or spatial/conceptual illustrations where neither Mermaid nor charts fit best: use render_type='svg' with crisp dark-UI SVG markup (viewBox='0 0 800 480', light text #E2E8F0, blue #60A5FA and purple #A78BFA accents, clean geometry and labels, NO <script> tags), OR render_type='steps' for interactive step-by-step explanations.\n"
+        )
 
         prompt = (
             "Create a structured, high-clarity visual specification for the user's request.\n"
@@ -285,11 +376,10 @@ class VisualizationService:
             "- For 'flowchart', 'architecture', 'sequence', 'diagram', or 'mindmap': use render_type='mermaid'. "
             "Output valid Mermaid syntax without ``` fences. Quote node labels containing spaces, parentheses, or punctuation, e.g. A[\"API Gateway (FastAPI)\"].\n"
             "- For 'chart': use render_type='chart' with 4-10 realistic or context-accurate chart_rows (label, value, optional secondary_value) and set chart_type ('bar', 'line', 'area', or 'pie').\n"
-            "- For 'visual_explanation' or spatial/conceptual illustrations where neither Mermaid nor charts fit best: use render_type='svg' with crisp dark-UI SVG markup (viewBox='0 0 800 480', light text #E2E8F0, blue #60A5FA and purple #A78BFA accents, clean geometry and labels, NO <script> tags), OR render_type='steps' for interactive step-by-step explanations.\n"
-            "- Never produce placeholder text like 'TODO' or 'Sample'. Make the visual genuinely informative."
+            + svg_directive
+            + "- Never produce placeholder text like 'TODO' or 'Sample'. Make the visual genuinely informative."
         )
 
-        provider = self._get_provider()
         raw_json = provider.generate_structured(
             prompt,
             _GeneratedVisualizationPayload,
@@ -302,14 +392,16 @@ class VisualizationService:
         data = json.loads(raw_json) if isinstance(raw_json, str) else raw_json
         parsed = _GeneratedVisualizationPayload.model_validate(data)
 
-        return self._to_spec(parsed, fallback_title=cleaned_msg[:64])
+        spec = self._to_spec(parsed, fallback_title=cleaned_msg[:64])
+        if svg_fallback_reason and spec.type == "svg":
+            spec.subtitle = svg_fallback_reason
+        return spec
 
     @staticmethod
     def _to_spec(payload: _GeneratedVisualizationPayload, fallback_title: str) -> VisualizationSpec:
         title = (payload.title or fallback_title).strip() or "Visual Workspace"
         if payload.render_type == "mermaid":
-            code = (payload.mermaid_code or "").strip()
-            code = re.sub(r"^```(?:mermaid)?\s*|\s*```$", "", code, flags=re.IGNORECASE).strip()
+            code = _sanitize_mermaid(payload.mermaid_code or "")
             if not code:
                 raise AIProviderError("AI provider returned an empty Mermaid diagram.")
             return VisualizationSpec(

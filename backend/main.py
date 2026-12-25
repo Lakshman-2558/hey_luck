@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend.api.routes import auth, browser, chat, devices, health, mobile, platform, security_routes, sessions, stream, visualizations, voice
+from backend.api.routes import auth, browser, chat, devices, health, mcp, mobile, platform, security_routes, sessions, stream, visualizations, voice
 from backend.core.config import get_settings
 from backend.core.logging import get_logger, setup_logging
 from backend.core.network import get_wifi_ip
@@ -50,7 +50,23 @@ async def lifespan(app: FastAPI):
             )
     except Exception as exc:
         logger.error("[STARTUP] Failed during browser session startup reconciliation: %s", exc)
+    try:
+        cfg = get_settings()
+        if cfg.mcp_enabled:
+            from backend.mcp.client import MCPClientManager
+            orchestrator = get_chat_orchestrator()
+            mcp_mgr = MCPClientManager.get_instance(registry=orchestrator._tool_registry)
+            mcp_statuses = mcp_mgr.load_config_file(cfg.mcp_servers_config_path, connect_enabled=True)
+            if mcp_statuses:
+                logger.info("[STARTUP] Loaded %d MCP server config(s).", len(mcp_statuses))
+    except Exception as exc:
+        logger.error("[STARTUP] Failed loading MCP server configuration: %s", exc)
     yield
+    try:
+        from backend.mcp.client import MCPClientManager
+        MCPClientManager.get_instance().shutdown()
+    except Exception as exc:
+        logger.warning("[SHUTDOWN] Failed shutting down MCP client manager: %s", exc)
     try:
         service = ReminderService.get_instance()
         service.stop_scheduler()
@@ -120,6 +136,7 @@ app.include_router(browser.router)
 app.include_router(browser.extension_ws_router)
 app.include_router(devices.router)
 app.include_router(chat.router)
+app.include_router(mcp.router)
 app.include_router(sessions.router)
 app.include_router(platform.router)
 app.include_router(mobile.router)

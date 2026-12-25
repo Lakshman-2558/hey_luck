@@ -59,7 +59,17 @@ export const VisualizationWorkspace: React.FC<VisualizationWorkspaceProps> = ({
     }
   }, [spec]);
 
-  const handleDownloadSvg = useCallback(() => {
+  const handleDownloadVisual = useCallback(() => {
+    if (spec?.type === "image" && spec.image_url) {
+      const mimeMatch = /^data:image\/([a-zA-Z0-9+.-]+);/i.exec(spec.image_url);
+      const rawExt = mimeMatch ? mimeMatch[1].toLowerCase() : "png";
+      const ext = rawExt === "jpeg" ? "jpg" : rawExt.replace(/\+xml$/, "");
+      const link = document.createElement("a");
+      link.href = spec.image_url;
+      link.download = `${(spec.title || "hey-luck-image").toLowerCase().replace(/[^a-z0-9]+/g, "-")}.${ext}`;
+      link.click();
+      return;
+    }
     const svg = renderedSvg || spec?.svg_markup;
     if (!svg) return;
     const blob = new Blob([svg], { type: "image/svg+xml;charset=utf-8" });
@@ -148,13 +158,13 @@ export const VisualizationWorkspace: React.FC<VisualizationWorkspaceProps> = ({
               >
                 {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
               </Button>
-              {(renderedSvg || spec.svg_markup) && (
+              {(renderedSvg || spec.svg_markup || (spec.type === "image" && spec.image_url)) && (
                 <Button
                   variant="ghost"
                   size="icon-sm"
-                  title="Export SVG"
-                  aria-label="Export SVG"
-                  onClick={handleDownloadSvg}
+                  title={spec.type === "image" ? "Download Image" : "Export SVG"}
+                  aria-label={spec.type === "image" ? "Download Image" : "Export SVG"}
+                  onClick={handleDownloadVisual}
                 >
                   <Download className="h-3.5 w-3.5" />
                 </Button>

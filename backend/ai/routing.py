@@ -1804,6 +1804,9 @@ def select_tool_schemas(
     if blackout_active:
         for dom in BLACKOUT_BLOCKED_DOMAINS:
             blocked_names.update(TOOL_DOMAIN_MAP.get(dom, ()))
+        for schema in all_schemas:
+            if schema.name.startswith("mcp__"):
+                blocked_names.add(schema.name)
 
     if force_all or not domains:
         result = list(all_schemas)

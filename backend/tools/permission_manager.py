@@ -110,9 +110,14 @@ class PermissionManager:
 
         # 1. Absolute BLACKOUT Enforcement (Overrides any previous confirmation)
         if sec_mgr.is_blackout:
-            if schema.name in BLACKOUT_PROHIBITED_TOOLS or level in (
-                PermissionLevel.CONFIRMATION_REQUIRED,
-                PermissionLevel.HIGH_RISK,
+            if (
+                schema.name in BLACKOUT_PROHIBITED_TOOLS
+                or schema.name.startswith("mcp__")
+                or level
+                in (
+                    PermissionLevel.CONFIRMATION_REQUIRED,
+                    PermissionLevel.HIGH_RISK,
+                )
             ):
                 return PermissionDecision(
                     allowed=False,

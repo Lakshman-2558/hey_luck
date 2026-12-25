@@ -381,7 +381,7 @@ class AIProviderManager(AIProvider):
             # AIMode.AUTO: profile preference + actual tool/task complexity (NOT bare bool(tools))
             prefer_cloud = (
                 profile_cfg.preferred_provider == "cloud"
-                or operation in ("plan", "vision", "audio")
+                or operation in ("plan", "vision", "audio", "image")
                 or (profile_cfg.preferred_provider == "auto" and classification.tools_required)
             )
             if prefer_cloud:
@@ -568,14 +568,20 @@ class AIProviderManager(AIProvider):
         **kwargs: Any,
     ) -> Any:
         if _accepts_routing_kwargs(fn):
-            if model_override:
+            try:
+                params = inspect.signature(fn).parameters
+                accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            except Exception:
+                params = {}
+                accepts_var_kw = False
+            if model_override and (accepts_var_kw or "model_override" in params):
                 kwargs["model_override"] = model_override
             if profile_cfg is not None:
-                if profile_cfg.temperature is not None:
+                if profile_cfg.temperature is not None and (accepts_var_kw or "temperature" in params):
                     kwargs["temperature"] = profile_cfg.temperature
-                if profile_cfg.max_output_tokens is not None:
+                if profile_cfg.max_output_tokens is not None and (accepts_var_kw or "max_output_tokens" in params):
                     kwargs["max_output_tokens"] = profile_cfg.max_output_tokens
-                if profile_cfg.timeout_sec is not None:
+                if profile_cfg.timeout_sec is not None and (accepts_var_kw or "timeout_sec" in params):
                     kwargs["timeout_sec"] = profile_cfg.timeout_sec
         return fn(*args, **kwargs)
 
@@ -963,6 +969,59 @@ class AIProviderManager(AIProvider):
                 prompt,
                 mime_type=mime_type,
                 model_override=model_ov,
+                profile_cfg=profile_cfg,
+            ),
+        )
+
+    def generate_image(
+        self,
+        prompt: str,
+        *,
+        aspect_ratio: str = "16:9",
+        profile: ModelProfileName | str | None = None,
+        task_category: str | None = None,
+    ) -> tuple[bytes, str]:
+        """Generate a raster image via an image-capable AIProvider, enforcing BLACKOUT."""
+        if self._is_blackout():
+            from backend.security.types import PrivacyBlackoutError
+            raise PrivacyBlackoutError("Cloud image generation is prohibited in BLACKOUT mode.")
+
+        candidates, classification, profile_cfg, req_caps, reason, is_blackout, any_avail = (
+            self._plan_candidates(
+                operation="image",
+                text=prompt,
+                profile=profile or ModelProfileName.GENERAL,
+                task_category=task_category or "image_generation",
+            )
+        )
+        img_candidates = [
+            (prov, None, is_fb)
+            for prov, _ov, is_fb in candidates
+            if bool(getattr(prov, "supports_image_generation", False))
+        ]
+        if not img_candidates:
+            if any_avail:
+                raise NotImplementedError("Selected AI provider(s) do not support raster image generation.")
+            self._handle_no_candidates(
+                operation="image",
+                classification=classification,
+                reason=reason,
+                is_blackout=is_blackout,
+                any_available=any_avail,
+                required_caps=req_caps,
+            )
+            raise ProviderUnavailableError("No AI provider is available for image generation.")
+
+        return self._run_with_fallback(
+            operation="image",
+            candidates=img_candidates,
+            classification=classification,
+            profile_cfg=profile_cfg,
+            selection_reason=reason,
+            invoke_fn=lambda prov, _model_ov: self._invoke_provider_call(
+                prov.generate_image,
+                prompt,
+                aspect_ratio=aspect_ratio,
                 profile_cfg=profile_cfg,
             ),
         )

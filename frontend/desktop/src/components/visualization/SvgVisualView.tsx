@@ -44,7 +44,7 @@ export const SvgVisualView: React.FC<SvgVisualViewProps> = ({ svgMarkup, zoom })
     <div className="flex h-full w-full items-center justify-center overflow-auto p-6">
       <div
         data-testid="svg-visual-container"
-        className="origin-center transition-transform duration-200 [&_svg]:max-h-full [&_svg]:max-w-full"
+        className="flex w-full max-w-[820px] items-center justify-center origin-center transition-transform duration-200 [&_svg]:h-auto [&_svg]:w-full [&_svg]:max-h-[520px]"
         style={{ transform: `scale(${zoom})` }}
         dangerouslySetInnerHTML={{ __html: safeSvg }}
       />

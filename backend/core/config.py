@@ -26,6 +26,10 @@ class Settings(BaseSettings):
 
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_image_model: str = Field(
+        default="gemini-2.5-flash-image",
+        validation_alias=AliasChoices("GEMINI_IMAGE_MODEL", "gemini_image_model"),
+    )
 
     # AI Engine Configuration: auto | local | cloud | local_only | cloud_only
     ai_mode: str = "auto"
@@ -170,6 +174,12 @@ class Settings(BaseSettings):
     train_stale_threshold_seconds: float = 900.0
     train_expired_threshold_seconds: float = 2700.0
     train_provider_timeout_seconds: float = 4.0
+
+    # Hybrid MCP (Model Context Protocol) Integration Configuration
+    mcp_enabled: bool = True
+    mcp_servers_config_path: str = "data/mcp_servers.json"
+    mcp_server_enabled: bool = True
+    mcp_default_timeout_seconds: float = 15.0
 
     @model_validator(mode="after")
     def _sync_single_env_defaults(self) -> "Settings":
