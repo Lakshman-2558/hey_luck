@@ -1,3 +1,5 @@
-2026/12/16-17:39:08.335 2580 Reusing MANIFEST D:\Hey Luck\data\browser_profile\local\Default\Sync Data\LevelDB/MANIFEST-000001
-2026/12/16-17:39:08.365 2580 Recovering log #3
-2026/12/16-17:39:08.371 2580 Reusing old log D:\Hey Luck\data\browser_profile\local\Default\Sync Data\LevelDB/000003.log 
+2026/12/25-20:22:36.738 5638 Recovering log #29
+2026/12/25-20:22:36.745 5638 Level-0 table #31: started
+2026/12/25-20:22:36.758 5638 Level-0 table #31: 1126 bytes OK
+2026/12/25-20:22:36.810 5638 Delete type=0 #29
+2026/12/25-20:22:36.811 5638 Delete type=3 #27

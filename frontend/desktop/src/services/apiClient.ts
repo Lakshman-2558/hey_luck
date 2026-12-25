@@ -1,6 +1,7 @@
 import type {
   BrowserConnectionMode,
   BrowserTaskState,
+  CameraAnalyzeResponse,
   ChatResponse,
   DeviceSummary,
   EdgeDetectionStatus,
@@ -381,6 +382,12 @@ export class DesktopAPIClient {
     return this.requestJson<VoiceStatus>("POST", "/api/v1/voice/interrupt");
   }
 
+  async setWakeWordEnabled(enabled: boolean): Promise<VoiceStatus> {
+    return this.requestJson<VoiceStatus>("POST", "/api/v1/voice/wake-word", {
+      enabled,
+    });
+  }
+
   async speakVoice(text: string, language?: string | null): Promise<VoiceStatus> {
     return this.requestJson<VoiceStatus>("POST", "/api/v1/voice/speak", {
       text,
@@ -393,6 +400,20 @@ export class DesktopAPIClient {
       audio: base64Audio,
       language: language || undefined,
     });
+  }
+
+  async analyzeCameraFrame(
+    frameDataUrl: string,
+    prompt?: string
+  ): Promise<CameraAnalyzeResponse> {
+    return this.requestJson<CameraAnalyzeResponse>(
+      "POST",
+      "/api/v1/mobile/camera/analyze",
+      {
+        frame: frameDataUrl,
+        prompt: prompt || "Analyze this image and describe what you see, including key objects and text.",
+      }
+    );
   }
 
   async listSessions(includeArchived = false): Promise<SessionSummary[]> {

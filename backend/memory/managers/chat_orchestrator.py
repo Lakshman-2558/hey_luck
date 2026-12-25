@@ -2150,10 +2150,27 @@ class ChatOrchestrator:
     ) -> str:
         """Execute multi-step tool loop with cancellation checks, progress updates, and truthful verification."""
         sid = (session_id or "").strip() or "default"
-        has_browser_activity = any(
-            isinstance(fc, dict) and str(fc.get("name", "")).startswith("browser_")
-            for fc in (initial_function_calls or [])
+        _browser_tool_names = {
+            "search_amazon",
+            "open_website",
+            "open_browser",
+            "navigate_browser",
+            "search_web",
+            "research_web",
+        }
+        _browser_intent_re = __import__("re").compile(
+            r"\b(order|buy|shop|add\s+to\s+cart|checkout|amazon|flipkart|zomato|swiggy|blinkit|zepto|myntra|meesho|bigbasket|website|browser)\b",
+            __import__("re").I,
         )
+
+        def _is_browser_tool(name: str) -> bool:
+            n = str(name or "").strip().lower()
+            return n.startswith("browser_") or n in _browser_tool_names
+
+        has_browser_activity = any(
+            isinstance(fc, dict) and _is_browser_tool(str(fc.get("name", "")))
+            for fc in (initial_function_calls or [])
+        ) or bool(_browser_intent_re.search(user_request or ""))
         if not has_browser_activity:
             try:
                 from backend.browser.session_manager import get_browser_session_manager
@@ -2163,7 +2180,7 @@ class ChatOrchestrator:
                 )
             except Exception:
                 pass
-        max_tool_iterations = 10 if has_browser_activity else 5
+        max_tool_iterations = 20 if has_browser_activity else 5
         iteration = 0
         all_tools_executed: list[str] = []
         cumulative_tool_results: list[str] = []
@@ -2211,11 +2228,17 @@ class ChatOrchestrator:
 
                 tool_name = fc.get("name", "")
                 args = fc.get("args", {})
+                if _is_browser_tool(tool_name) and not has_browser_activity:
+                    has_browser_activity = True
+                    max_tool_iterations = 20
                 logger.info("Executing tool call request [iter %d]: %s(%s)", iteration, tool_name, args)
                 all_tools_executed.append(tool_name)
                 try:
                     from backend.api.routes.stream import broadcast_agent_state_sync
-                    broadcast_agent_state_sync("EXECUTING", {"tool": tool_name})
+                    broadcast_agent_state_sync(
+                        "PERFORMING_TASK",
+                        {"tool": tool_name, "message": f"Running {tool_name}..."},
+                    )
                 except Exception:
                     pass
 
@@ -2492,31 +2515,41 @@ class ChatOrchestrator:
         self._set_tools_executed(sid, all_tools_executed)
 
         if function_calls:
-            partial = "; ".join(cumulative_tool_results) if cumulative_tool_results else "No steps completed."
-            response_text = format_policy_message(
-                "max_steps_stopped",
-                user_message=user_request,
-                detected_language=language,
-                steps=max_tool_iterations,
-                progress=partial,
+            response_text = self._summarize_tool_progress_for_user(
+                user_request=user_request,
+                cumulative_tool_results=cumulative_tool_results,
+                tools_executed=all_tools_executed,
+                recent_history=recent_history,
+                memory_brief=memory_brief,
+                language=language,
+                stopped_reason=f"reached the {max_tool_iterations}-step limit",
+                unrecovered_issue=unrecovered_issue,
+                any_tool_failed=any_tool_failed,
             )
             self._task_mgr.mark_failed(task_rec.task_id, response_text)
         else:
             if isinstance(response_text, str) and self._looks_like_malformed_tool_json(response_text):
                 response_text = None
+            if isinstance(response_text, str) and any(
+                marker in response_text
+                for marker in ("[UNTRUSTED_WEBPAGE_DATA]", "Interactive Elements (", "Selectable Results (")
+            ):
+                response_text = None
             if not response_text or not str(response_text).strip():
                 if cumulative_tool_results:
-                    if any_tool_failed:
-                        response_text = format_policy_message(
-                            "task_error",
-                            user_message=user_request,
-                            detected_language=language,
-                            details="; ".join(cumulative_tool_results),
-                        )
-                    else:
-                        response_text = "Completed actions: " + "; ".join(cumulative_tool_results)
+                    response_text = self._summarize_tool_progress_for_user(
+                        user_request=user_request,
+                        cumulative_tool_results=cumulative_tool_results,
+                        tools_executed=all_tools_executed,
+                        recent_history=recent_history,
+                        memory_brief=memory_brief,
+                        language=language,
+                        stopped_reason="error" if any_tool_failed else "completed",
+                        unrecovered_issue=unrecovered_issue,
+                        any_tool_failed=any_tool_failed,
+                    )
                 else:
-                    response_text = "Task could not be completed."
+                    response_text = "I couldn't complete that task yet. Please tell me how you'd like to proceed."
 
             if (all_tools_executed and all_tools_failed) or (
                 unrecovered_issue is not None
@@ -2544,6 +2577,78 @@ class ChatOrchestrator:
             logger.exception("SessionManager failed to add assistant response: %s", exc)
 
         return str(response_text)
+
+    def _summarize_tool_progress_for_user(
+        self,
+        *,
+        user_request: str,
+        cumulative_tool_results: list[str],
+        tools_executed: list[str],
+        recent_history: list[dict[str, str]],
+        memory_brief: str,
+        language: str | None,
+        stopped_reason: str,
+        unrecovered_issue: str | None,
+        any_tool_failed: bool,
+    ) -> str:
+        """Return a concise 1–2 sentence human-friendly summary — never dump raw tool logs, URLs, or DOM text."""
+        compact_steps: list[str] = []
+        for raw_line in cumulative_tool_results[-12:]:
+            head = str(raw_line).split(":", 1)[0].strip()
+            if head:
+                compact_steps.append(head)
+        steps_brief = ", ".join(compact_steps) if compact_steps else "no steps completed"
+        lang_inst = build_turn_language_directive(user_request, language, concise_followup=True)
+        safe_issue = (
+            str(unrecovered_issue).split("\n", 1)[0][:180]
+            if unrecovered_issue
+            else ""
+        )
+        summary_prompt = (
+            f"User request: '{user_request}'.\n"
+            f"Status: {stopped_reason}.\n"
+            f"Steps attempted: {steps_brief}.\n"
+            + (f"Last issue: {safe_issue}\n" if safe_issue else "")
+            + "Write a warm, concise 1–2 sentence spoken reply explaining what succeeded and what needs user input or retry. "
+            "Do NOT include raw tool logs, URLs, [eN] element refs, DOM snippets, or '[UNTRUSTED_WEBPAGE_DATA]'.\n"
+            f"{lang_inst}"
+        )
+        try:
+            res = self._provider.generate_reply(
+                summary_prompt,
+                history=recent_history[-4:] if recent_history else [],
+                memory_brief=memory_brief,
+                tools=None,
+                **self._build_routing_kwargs(
+                    profile=ModelProfileName.FAST_CHAT,
+                    task_category="tool_summary",
+                    tools_required=False,
+                ),
+            )
+            txt = res[0] if isinstance(res, tuple) else res
+            if isinstance(txt, str):
+                cleaned = txt.strip()
+                if cleaned and not any(
+                    m in cleaned
+                    for m in ("[UNTRUSTED_WEBPAGE_DATA]", "Interactive Elements", "Selectable Results", "Step 1 - Tool")
+                ):
+                    return cleaned
+        except Exception as exc:
+            logger.debug("Final tool summary LLM fallback triggered: %s", exc)
+
+        unique_tools = list(dict.fromkeys(str(t) for t in tools_executed if t))
+        tools_phrase = f"using {', '.join(unique_tools[:3])}" if unique_tools else "on this task"
+        if stopped_reason == "completed" and not any_tool_failed:
+            return f"I finished those steps {tools_phrase}. Let me know if you'd like me to do anything else."
+        if "limit" in stopped_reason:
+            return (
+                f"I made partial progress {tools_phrase}, but paused after reaching the step limit. "
+                "Please let me know if you'd like me to continue from the current page."
+            )
+        return (
+            f"I ran into a problem while working {tools_phrase} and paused before completing the request. "
+            "Please check the current page or tell me how you'd like to proceed."
+        )
 
     def clear_session(self, session_id: str | None = None, *, owner_id: str | None = None) -> None:
         """Clear active conversation history without deleting SQLite long-term memories."""

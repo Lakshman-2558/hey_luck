@@ -425,23 +425,38 @@ class ToolValidator:
                     ),
                 )
 
-        elif schema.name in ("browser_open", "open_website", "open_browser", "navigate_browser", "search_web", "research_web", "search_amazon"):
+        elif schema.name in ("browser_open", "open_website", "open_browser", "navigate_browser"):
             query_val = str(arguments.get("query") or arguments.get("video_title") or "").strip()
             if not query_val and arguments.get("url"):
                 query_val = self._extract_url_search_query(str(arguments.get("url") or ""))
+            # Ignore generic/noisy voice filler tokens (e.g. 'by new one') when checking search URLs
+            meaningful_confirmed = [
+                p for p in confirmed_phrases
+                if any(
+                    tok not in _TERM_STOPWORDS
+                    and tok not in {"by", "buy", "new", "one", "item", "items", "product", "products", "thing"}
+                    and len(tok) >= 3
+                    for tok in re.findall(r"[a-z0-9]+", str(p).lower())
+                )
+            ]
             if (
                 query_val
                 and tx_ctx.workflow_type in ("food_ordering", "ecommerce_shopping")
-                and confirmed_phrases
-                and not self._term_matches_confirmed(query_val, confirmed_phrases)
+                and meaningful_confirmed
+                and not self._term_matches_confirmed(query_val, meaningful_confirmed)
             ):
                 return ValidationResult(
                     valid=False,
                     error=(
                         f"Blocked unconfirmed query '{query_val}' via '{schema.name}': "
-                        f"only user-confirmed terms {confirmed_phrases} are authorized."
+                        f"only user-confirmed terms {meaningful_confirmed} are authorized."
                     ),
                 )
+
+        elif schema.name in ("search_amazon", "search_web", "research_web"):
+            # Read-only search tools allow clean LLM-extracted product/research keywords
+            # even when voice transcripts paraphrase (e.g. 'by new one' -> 'men sandals').
+            pass
 
         elif schema.name in ("browser_click", "browser_select_result", "browser_confirm_submit"):
             check_parts: list[tuple[str, bool]] = []

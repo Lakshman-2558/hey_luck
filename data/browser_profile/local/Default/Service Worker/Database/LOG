@@ -1,3 +1,13 @@
-2026/12/16-17:41:59.254 4db8 Reusing MANIFEST D:\Hey Luck\data\browser_profile\local\Default\Service Worker\Database/MANIFEST-000001
-2026/12/16-17:41:59.255 4db8 Recovering log #3
-2026/12/16-17:41:59.256 4db8 Reusing old log D:\Hey Luck\data\browser_profile\local\Default\Service Worker\Database/000003.log 
+2026/12/25-20:27:24.188 6258 Recovering log #24
+2026/12/25-20:27:24.189 6258 Level-0 table #26: started
+2026/12/25-20:27:24.195 6258 Level-0 table #26: 286 bytes OK
+2026/12/25-20:27:24.277 6258 Delete type=0 #24
+2026/12/25-20:27:24.277 6258 Delete type=3 #23
+2026/12/25-20:27:24.331 4d3c Compacting 4@0 + 0@1 files
+2026/12/25-20:27:24.334 4d3c Generated table #28@0: 14 keys, 1088 bytes
+2026/12/25-20:27:24.334 4d3c Compacted 4@0 + 0@1 files => 1088 bytes
+2026/12/25-20:27:24.340 4d3c compacted to: files[ 0 1 0 0 0 0 0 ]
+2026/12/25-20:27:24.341 4d3c Delete type=2 #3
+2026/12/25-20:27:24.341 4d3c Delete type=2 #14
+2026/12/25-20:27:24.341 4d3c Delete type=2 #21
+2026/12/25-20:27:24.341 4d3c Delete type=2 #26

@@ -16,7 +16,7 @@ export const DialogContent = React.forwardRef<
     <DialogPrimitive.Content
       ref={ref}
       className={cn(
-        "fixed left-1/2 top-1/2 z-50 w-full max-w-lg -translate-x-1/2 -translate-y-1/2 rounded-2xl glass-panel p-6 text-slate-100 shadow-2xl focus:outline-none",
+        "fixed left-1/2 top-1/2 z-50 w-full max-w-lg -translate-x-1/2 -translate-y-1/2 rounded-2xl glass-panel p-6 text-zinc-100 shadow-2xl focus:outline-none",
         className
       )}
       {...props}
@@ -24,7 +24,7 @@ export const DialogContent = React.forwardRef<
       {children}
       <DialogPrimitive.Close
         aria-label="Close dialog"
-        className="absolute right-4 top-4 rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-slate-800/80 hover:text-white focus:outline-none focus:ring-2 focus:ring-blue-400/50"
+        className="absolute right-4 top-4 rounded-lg p-1.5 text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-white/25"
       >
         <X className="h-4 w-4" />
       </DialogPrimitive.Close>
@@ -46,7 +46,7 @@ export function DialogTitle({
 }: React.HTMLAttributes<HTMLHeadingElement>) {
   return (
     <DialogPrimitive.Title
-      className={cn("text-base font-semibold tracking-tight text-slate-100", className)}
+      className={cn("text-base font-semibold tracking-tight text-zinc-100", className)}
       {...props}
     />
   );
@@ -58,7 +58,7 @@ export function DialogDescription({
 }: React.HTMLAttributes<HTMLParagraphElement>) {
   return (
     <DialogPrimitive.Description
-      className={cn("text-xs text-slate-400", className)}
+      className={cn("text-xs text-zinc-400", className)}
       {...props}
     />
   );

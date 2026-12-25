@@ -82,17 +82,111 @@ function createMockClient(overrides: Partial<DesktopAPIClient> = {}): DesktopAPI
 }
 
 describe("Hey Luck Desktop UI & Lifecycle", () => {
-  it("renders two-panel layout with Standby status and Mic Off when idle", async () => {
+  it("renders two-panel layout with single orb label, single mic toggle, and no redundant subtitles", async () => {
     const client = createMockClient();
     render(<App client={client} disableWebSocket />);
 
     expect(await screen.findByTestId("orb-stage")).toBeInTheDocument();
     expect(screen.getByTestId("conversation-panel")).toBeInTheDocument();
-    expect(await screen.findByTestId("assistant-status-pill")).toHaveTextContent("Standby");
-    expect(screen.getByTestId("mic-status-pill")).toHaveTextContent("Mic Off");
+    expect(await screen.findByTestId("hey-luck-orb-label")).toHaveTextContent("Hey Luck");
+    expect(screen.getByTestId("hey-luck-orb-label")).toHaveTextContent("Ready");
+    expect(screen.queryByTestId("assistant-status-pill")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("mic-status-pill")).not.toBeInTheDocument();
+    expect(screen.getByTestId("conversation-subtitle")).toHaveTextContent(
+      "Live transcript & tool steps"
+    );
+    expect(screen.getByTestId("orb-mic-toggle")).toHaveTextContent("Mic Off");
   });
 
-  it("streams assistant response progressively and stays in Standby without faking Listening", async () => {
+  it("minimizes to Floating Audio Bar and expands back to Bento Command Deck", async () => {
+    const client = createMockClient();
+    render(<App client={client} disableWebSocket />);
+
+    const minBtn = await screen.findByTestId("minimize-dashboard-btn");
+    fireEvent.click(minBtn);
+
+    expect(await screen.findByTestId("floating-audio-bar")).toBeInTheDocument();
+    expect(screen.getByTestId("floating-audio-bar-state")).toHaveTextContent("Ready");
+    expect(screen.queryByTestId("conversation-panel")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("expand-dashboard-btn"));
+    expect(await screen.findByTestId("conversation-panel")).toBeInTheDocument();
+    expect(screen.queryByTestId("floating-audio-bar")).not.toBeInTheDocument();
+  });
+
+  it("opens Live Vision camera stage, captures & analyzes via backend, shows chat thumbnail, and stops tracks on close", async () => {
+    const stopTrack = vi.fn();
+    const fakeStream = { getTracks: () => [{ stop: stopTrack }] } as unknown as MediaStream;
+    const origMediaDevices = navigator.mediaDevices;
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia: vi.fn().mockResolvedValue(fakeStream) },
+    });
+
+    const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.toDataURL = vi.fn().mockReturnValue("data:image/jpeg;base64,/9j/fake");
+    HTMLCanvasElement.prototype.getContext = vi.fn().mockReturnValue({ drawImage: vi.fn() }) as unknown as typeof origGetContext;
+
+    const analyzeCameraFrame = vi.fn().mockResolvedValue({
+      status: "ok",
+      description: "You are holding a blue coffee mug.",
+      ocr_text: "",
+    });
+    const client = createMockClient({ analyzeCameraFrame } as Partial<DesktopAPIClient>);
+
+    try {
+      render(<App client={client} disableWebSocket />);
+      const camBtn = await screen.findByTestId("orb-camera-toggle");
+      fireEvent.click(camBtn);
+
+      expect(await screen.findByTestId("camera-workspace")).toBeInTheDocument();
+      expect(screen.getByTestId("live-vision-badge")).toHaveTextContent("Live Vision");
+
+      const captureBtn = await screen.findByTestId("camera-quick-prompt-btn");
+      await waitFor(() => expect(captureBtn).not.toBeDisabled());
+      fireEvent.click(captureBtn);
+
+      await waitFor(() => {
+        expect(analyzeCameraFrame).toHaveBeenCalledWith(
+          "data:image/jpeg;base64,/9j/fake",
+          "What am I holding?"
+        );
+      });
+      expect(await screen.findByText("You are holding a blue coffee mug.")).toBeInTheDocument();
+      expect(screen.getByTestId("chat-captured-thumbnail")).toHaveAttribute(
+        "src",
+        "data:image/jpeg;base64,/9j/fake"
+      );
+
+      fireEvent.click(screen.getByLabelText("Stop camera and return to orb"));
+      await waitFor(() => {
+        expect(screen.queryByTestId("camera-workspace")).not.toBeInTheDocument();
+      });
+      expect(stopTrack).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(navigator, "mediaDevices", {
+        configurable: true,
+        value: origMediaDevices,
+      });
+      HTMLCanvasElement.prototype.toDataURL = origToDataURL;
+      HTMLCanvasElement.prototype.getContext = origGetContext;
+    }
+  });
+
+  it("runs live System Check card and displays measured RTT step cards", async () => {
+    const client = createMockClient();
+    render(<App client={client} disableWebSocket />);
+
+    const checkCard = await screen.findByTestId("system-check-card");
+    fireEvent.click(checkCard);
+
+    expect(await screen.findByText(/System check complete/i)).toBeInTheDocument();
+    expect(screen.getByText(/Backend HTTP \/ Health RTT/i)).toBeInTheDocument();
+    expect(screen.getByText(/Wake word "Hey Luck"/i)).toBeInTheDocument();
+  });
+
+  it("streams assistant response progressively and stays in Ready without faking Listening", async () => {
     const client = createMockClient();
     render(<App client={client} disableWebSocket />);
 
@@ -103,9 +197,9 @@ describe("Hey Luck Desktop UI & Lifecycle", () => {
     expect(await screen.findByText("Hello Hey Luck")).toBeInTheDocument();
     expect(await screen.findByText("Here is your answer.")).toBeInTheDocument();
 
-    // Must return to Standby (not falsely Listening) when mic is off
-    expect(screen.getByTestId("assistant-status-pill")).toHaveTextContent("Standby");
-    expect(screen.getByTestId("mic-status-pill")).toHaveTextContent("Mic Off");
+    // Must return to Ready (not falsely Listening) when mic is off
+    expect(screen.getByTestId("hey-luck-orb")).toHaveAttribute("data-orb-state", "idle");
+    expect(screen.getByTestId("orb-mic-toggle")).toHaveTextContent("Mic Off");
   });
 
   it("shows Disconnected state when backend is unreachable instead of falsely showing Listening", async () => {
@@ -115,8 +209,9 @@ describe("Hey Luck Desktop UI & Lifecycle", () => {
     render(<App client={client} disableWebSocket />);
 
     expect(await screen.findByTestId("connection-badge")).toHaveTextContent("Disconnected");
-    expect(screen.getByTestId("assistant-status-pill")).toHaveTextContent("Disconnected");
-    expect(screen.getByTestId("mic-status-pill")).toHaveTextContent("Backend Offline");
+    expect(screen.getByTestId("orb-mic-toggle")).toHaveTextContent("Backend Offline");
+    expect(screen.getByTestId("orb-mic-toggle")).toBeDisabled();
+    expect(screen.getByTestId("hey-luck-orb")).toHaveAttribute("data-orb-state", "idle");
     expect(screen.getByTestId("conversation-subtitle")).toHaveTextContent("Backend disconnected");
   });
 
@@ -211,8 +306,8 @@ describe("Hey Luck Desktop UI & Lifecycle", () => {
 
     await waitFor(() => {
       expect(client.startVoice).toHaveBeenCalledTimes(1);
-      expect(screen.getByTestId("assistant-status-pill")).toHaveTextContent("Listening");
-      expect(screen.getByTestId("mic-status-pill")).toHaveTextContent("Mic Capturing");
+      expect(screen.getByTestId("hey-luck-orb")).toHaveAttribute("data-orb-state", "listening");
+      expect(screen.getByTestId("orb-mic-toggle")).toHaveTextContent("Mic On");
     });
 
     // Simulate frontend window close (pagehide) while mic is active
@@ -225,8 +320,8 @@ describe("Hey Luck Desktop UI & Lifecycle", () => {
     fireEvent.click(screen.getByLabelText("Mute microphone"));
     await waitFor(() => {
       expect(client.stopVoice).toHaveBeenCalledTimes(1);
-      expect(screen.getByTestId("assistant-status-pill")).toHaveTextContent("Mic Off");
-      expect(screen.getByTestId("mic-status-pill")).toHaveTextContent("Mic Off");
+      expect(screen.getByTestId("hey-luck-orb")).toHaveAttribute("data-orb-state", "idle");
+      expect(screen.getByTestId("orb-mic-toggle")).toHaveTextContent("Mic Off");
     });
   });
 

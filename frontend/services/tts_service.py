@@ -33,8 +33,16 @@ class TTSService:
         self._elevenlabs_voice_id = (settings.elevenlabs_voice_id or "").strip() or "21m00Tcm4TlvDq8ikWAM"
         self._elevenlabs_model_id = (settings.elevenlabs_model_id or "").strip() or "eleven_multilingual_v2"
         self._lock = threading.Lock()
+        self._cancel_lock = threading.Lock()
+        self._cancel_gen = 0
         self._stop_event = threading.Event()
         self._pyttsx3_playing = False
+
+    @property
+    def cancel_generation(self) -> int:
+        """Monotonic counter incremented on every stop() call to prevent stale speak() races."""
+        with self._cancel_lock:
+            return self._cancel_gen
 
     @property
     def is_playing(self) -> bool:
@@ -48,14 +56,31 @@ class TTSService:
             return False
 
     def stop(self) -> None:
-        """Signal active TTS playback to stop safely without cross-thread mixer unloading."""
+        """Signal active TTS playback to stop immediately without cross-thread mixer unloading."""
+        with self._cancel_lock:
+            self._cancel_gen += 1
         self._stop_event.set()
+        try:
+            import pygame
+            if pygame.mixer.get_init() and pygame.mixer.music.get_busy():
+                pygame.mixer.music.stop()
+        except Exception:
+            pass
 
-    def speak(self, text: str, *, language: str | None = None) -> None:
+    def speak(
+        self,
+        text: str,
+        *,
+        language: str | None = None,
+        cancel_generation: int | None = None,
+    ) -> None:
         cleaned = (text or "").strip()
         if not cleaned:
             return
         with self._lock:
+            if cancel_generation is not None and self.cancel_generation != cancel_generation:
+                logger.info("[TTS] skipped stale speak() cancelled before lock acquisition")
+                return
             self._stop_event.clear()
             if self._engine_name == "pyttsx3":
                 self._speak_pyttsx3(cleaned)
@@ -121,9 +146,9 @@ class TTSService:
             pygame.mixer.music.play()
 
             start_play = time.perf_counter()
-            max_play_time = max(15.0, audio_duration + 8.0, len(text) * 0.35 + 10.0)
+            max_play_time = max(20.0, audio_duration + 12.0, len(text) * 0.45 + 12.0)
             while pygame.mixer.music.get_busy():
-                if self._stop_event.wait(timeout=0.04):
+                if self._stop_event.wait(timeout=0.02):
                     pygame.mixer.music.stop()
                     logger.info("[TTS] cancel (stopped mid-playback)")
                     break
@@ -221,10 +246,29 @@ class TTSService:
 
         async def _synthesize() -> None:
             communicate = edge_tts.Communicate(spoken_text, voice)
-            await asyncio.wait_for(communicate.save(str(tmp_path)), timeout=10.0)
+            await asyncio.wait_for(communicate.save(str(tmp_path)), timeout=25.0)
 
         try:
-            asyncio.run(_synthesize())
+            if self._stop_event.is_set():
+                logger.info("[TTS] cancel before edge synthesis")
+                return
+            try:
+                asyncio.run(_synthesize())
+            except Exception as primary_exc:
+                # Retry once with a widely available natural female neural voice before offline fallback
+                if self._stop_event.is_set() or lang != "en" or voice == "en-IN-NeerjaNeural":
+                    raise
+                logger.warning(
+                    "Edge TTS voice '%s' failed (%s); retrying with female voice 'en-IN-NeerjaNeural'.",
+                    voice,
+                    primary_exc,
+                )
+                voice = "en-IN-NeerjaNeural"
+                asyncio.run(_synthesize())
+            if self._stop_event.is_set():
+                logger.info("[TTS] cancel after edge synthesis")
+                tmp_path.unlink(missing_ok=True)
+                return
             self._play_audio_file(tmp_path, text)
         except Exception as exc:  # noqa: BLE001
             tmp_path.unlink(missing_ok=True)
@@ -243,17 +287,17 @@ class TTSService:
             engine.setProperty("volume", self._volume)
 
             lang = detect_lang_from_text(text)
-            if lang != "en":
-                matched_voice = _find_pyttsx3_voice(engine, lang)
-                if matched_voice:
-                    engine.setProperty("voice", matched_voice)
-                else:
-                    logger.warning(
-                        "Offline pyttsx3 fallback has no installed Windows voice for lang=%s; "
-                        "install edge-tts/network connectivity or Windows %s speech pack for native pronunciation.",
-                        lang,
-                        lang,
-                    )
+            matched_voice = _find_pyttsx3_voice(engine, lang)
+            if matched_voice:
+                engine.setProperty("voice", matched_voice)
+                logger.info("TTS pyttsx3 selected female/matched voice=%s lang=%s", matched_voice, lang)
+            elif lang != "en":
+                logger.warning(
+                    "Offline pyttsx3 fallback has no installed Windows voice for lang=%s; "
+                    "install edge-tts/network connectivity or Windows %s speech pack for native pronunciation.",
+                    lang,
+                    lang,
+                )
 
             def _on_finished(name: str | None = None, completed: bool = True) -> None:
                 finished.set()
@@ -264,7 +308,7 @@ class TTSService:
             engine.startLoop(False)
 
             start_play = time.perf_counter()
-            max_play_time = max(8.0, len(text) * 0.25 + 5.0)
+            max_play_time = max(15.0, len(text) * 0.45 + 10.0)
             while not finished.is_set():
                 if self._stop_event.is_set():
                     engine.stop()
@@ -347,17 +391,64 @@ class TTSService:
             raise TTSServiceError(f"Failed to speak with ElevenLabs: {exc}") from exc
 
 
+_FEMALE_VOICE_HINTS = (
+    "zira",
+    "heera",
+    "aria",
+    "ava",
+    "jenny",
+    "neerja",
+    "hazel",
+    "susan",
+    "eva",
+    "shruti",
+    "swara",
+    "pallavi",
+    "aarohi",
+    "sapna",
+    "sobhana",
+    "tanishaa",
+    "dhwani",
+    "female",
+)
+
+
+def _is_female_voice(voice: object) -> bool:
+    gender = str(getattr(voice, "gender", "") or "").lower()
+    if "female" in gender:
+        return True
+    name = str(getattr(voice, "name", "") or "").lower()
+    vid = str(getattr(voice, "id", "") or "").lower()
+    return any(hint in name or hint in vid for hint in _FEMALE_VOICE_HINTS)
+
+
 def _find_pyttsx3_voice(engine: object, lang_code: str) -> str | None:
-    """Return a matching SAPI5 voice id for ``lang_code`` if installed on Windows."""
+    """Return a matching SAPI5 voice id, strongly preferring FEMALE voices even on English fallback."""
     try:
-        voices = engine.getProperty("voices") or []  # type: ignore[attr-defined]
+        voices = list(engine.getProperty("voices") or [])  # type: ignore[attr-defined]
     except Exception:
         return None
-    target = lang_code.lower()
-    for voice in voices:
+    if not voices:
+        return None
+    target = (lang_code or "en").lower()
+
+    def _matches_lang(voice: object) -> bool:
         langs = [str(l).lower() for l in (getattr(voice, "languages", None) or [])]
         name = str(getattr(voice, "name", "") or "").lower()
         vid = str(getattr(voice, "id", "") or "").lower()
-        if any(l.startswith(target) for l in langs) or f"_{target}_" in vid or target in name:
+        return any(l.startswith(target) for l in langs) or f"_{target}_" in vid or f"-{target}-" in vid or target in name
+
+    # 1. Exact language match + female
+    for voice in voices:
+        if _matches_lang(voice) and _is_female_voice(voice):
             return getattr(voice, "id", None)
+    # 2. Any installed female voice (avoids Windows default male David voice)
+    for voice in voices:
+        if _is_female_voice(voice):
+            return getattr(voice, "id", None)
+    # 3. Any language match
+    if target != "en":
+        for voice in voices:
+            if _matches_lang(voice):
+                return getattr(voice, "id", None)
     return None

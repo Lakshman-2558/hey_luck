@@ -64,6 +64,18 @@ class VoiceActivityDetector:
         sum_squares = sum(s * s for s in shorts)
         return math.sqrt(sum_squares / count)
 
+    def get_effective_onset(self, *, speaker_is_playing: bool = False) -> float:
+        """Return the active RMS onset threshold (elevated while speakers play to suppress echo)."""
+        if speaker_is_playing:
+            return max(self._onset_threshold * max(self._leakage_multiplier, 4.0), 850.0)
+        return self._onset_threshold
+
+    def get_effective_offset(self, *, speaker_is_playing: bool = False) -> float:
+        """Return the active RMS offset threshold."""
+        if speaker_is_playing:
+            return max(self._offset_threshold * max(self._leakage_multiplier * 0.8, 2.5), 450.0)
+        return self._offset_threshold
+
     def is_speech(self, pcm_frame: bytes, *, speaker_is_playing: bool = False) -> bool:
         """Process frame RMS using Adaptive Noise Tracking, Debouncing, and Speaker Leakage Suppression."""
         rms = self.compute_rms(pcm_frame)
@@ -79,20 +91,13 @@ class VoiceActivityDetector:
             self._onset_threshold = max(self._base_threshold, self._noise_floor * 1.8 + 15.0)
             self._offset_threshold = max(self._base_threshold * 0.60, self._noise_floor * 1.2 + 8.0)
 
-        # Dynamic leakage threshold: strongly raise barrier while AI speakers play to prevent self-interruption
-        effective_onset = (
-            max(self._onset_threshold * max(self._leakage_multiplier, 4.5), 1800.0)
-            if speaker_is_playing
-            else self._onset_threshold
-        )
-        effective_offset = (
-            max(self._offset_threshold * max(self._leakage_multiplier, 3.5), 950.0)
-            if speaker_is_playing
-            else self._offset_threshold
-        )
+        # Dynamic leakage threshold: suppress laptop speaker echo so full sentences read cleanly,
+        # while still letting deliberate user speech interrupt.
+        effective_onset = self.get_effective_onset(speaker_is_playing=speaker_is_playing)
+        effective_offset = self.get_effective_offset(speaker_is_playing=speaker_is_playing)
 
         required_speech_frames = (
-            self._min_speech_frames + 5 if speaker_is_playing else self._min_speech_frames
+            self._min_speech_frames + 3 if speaker_is_playing else self._min_speech_frames
         )
 
         # 2. Apply Hysteresis & Debouncing

@@ -1,17 +1,41 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Globe, Laptop, Shield, ShieldAlert, ShieldCheck, Sparkles } from "lucide-react";
+import {
+  Activity,
+  Command,
+  Globe,
+  Laptop,
+  LayoutGrid,
+  Minimize2,
+  Search,
+  Settings,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ConversationPanel } from "@/components/chat/ConversationPanel";
 import { DevicesDrawer } from "@/components/chat/DevicesDrawer";
 import { SessionsDrawer } from "@/components/chat/SessionsDrawer";
+import { FloatingAudioBar } from "@/components/FloatingAudioBar";
 import { LeftStage } from "@/components/orb/LeftStage";
 import { apiClient, DesktopAPIClient } from "@/services/apiClient";
 import { DesktopWsClient } from "@/services/wsClient";
 import {
   deriveAuthoritativeUIState,
-  mapUIStateToOrb,
+  deriveOrbState,
+  type AgentStepItem,
   type BrowserConnectionMode,
   type BrowserTaskState,
   type ChatMessage,
@@ -58,6 +82,8 @@ export const App: React.FC<AppProps> = ({
   const [voiceState, setVoiceState] = useState<VoiceState>("IDLE");
   const [micCapturing, setMicCapturing] = useState<boolean>(false);
   const [micExplicitlyOff, setMicExplicitlyOff] = useState<boolean>(false);
+  const [wakeWordEnabled, setWakeWordEnabled] = useState<boolean>(false);
+  const [isAwake, setIsAwake] = useState<boolean>(true);
   const [statusMessage, setStatusMessage] = useState<string>("Connecting…");
   const [audioLevel, setAudioLevel] = useState<number>(0);
 
@@ -66,6 +92,9 @@ export const App: React.FC<AppProps> = ({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [inputValue, setInputValue] = useState<string>("");
   const [isStreaming, setIsStreaming] = useState<boolean>(false);
+  const [isThinking, setIsThinking] = useState<boolean>(false);
+  const [activeToolCalls, setActiveToolCalls] = useState<number>(0);
+  const [permissionPendingWs, setPermissionPendingWs] = useState<boolean>(false);
   const [ttsEnabled, setTtsEnabled] = useState<boolean>(false);
   const [liveTranscript, setLiveTranscript] = useState<string>("");
 
@@ -86,10 +115,19 @@ export const App: React.FC<AppProps> = ({
   const [devicesOpen, setDevicesOpen] = useState<boolean>(false);
   const [devices, setDevices] = useState<DeviceSummary[]>([]);
   const [devicesLoading, setDevicesLoading] = useState<boolean>(false);
+  const [isMinimized, setIsMinimized] = useState<boolean>(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean>(false);
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [latencyMs, setLatencyMs] = useState<number | null>(null);
+  const [systemCheckBusy, setSystemCheckBusy] = useState<boolean>(false);
+  const [cameraOpen, setCameraOpen] = useState<boolean>(false);
+  const [cameraAnalyzing, setCameraAnalyzing] = useState<boolean>(false);
   const [browserState, setBrowserState] = useState<BrowserTaskState | null>(null);
   const [edgeStatus, setEdgeStatus] = useState<EdgeDetectionStatus | null>(null);
   const [browserWorkspaceOpen, setBrowserWorkspaceOpen] = useState<boolean>(false);
   const [browserActionBusy, setBrowserActionBusy] = useState<boolean>(false);
+
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
 
   const streamAbortRef = useRef<AbortController | null>(null);
   const wsRef = useRef<DesktopWsClient | null>(null);
@@ -116,9 +154,34 @@ export const App: React.FC<AppProps> = ({
     [connectionState, voiceState, micCapturing, micExplicitlyOff, isStreaming]
   );
 
+  const isListening =
+    backendConnected &&
+    micCapturing &&
+    (voiceState === "LISTENING" || voiceState === "STARTING" || voiceState === "INTERRUPTED");
+  const isSpeaking = backendConnected && voiceState === "SPEAKING";
+  const isExecuting =
+    backendConnected &&
+    (activeToolCalls > 0 ||
+      voiceState === "ACTING" ||
+      voiceState === "PERFORMING_TASK" ||
+      browserState?.status === "executing");
+  const permissionPending =
+    Boolean(browserState?.pending_confirmation) ||
+    browserState?.status === "waiting_confirmation" ||
+    browserState?.status === "waiting_for_user" ||
+    permissionPendingWs;
+  const effectiveThinking = backendConnected && (isThinking || voiceState === "PROCESSING");
+
   const orbState = useMemo(
-    () => mapUIStateToOrb(authoritativeState),
-    [authoritativeState]
+    () =>
+      deriveOrbState({
+        permissionPending,
+        isSpeaking,
+        isExecuting,
+        isThinking: effectiveThinking,
+        isListening,
+      }),
+    [permissionPending, isSpeaking, isExecuting, effectiveThinking, isListening]
   );
 
   const activeVisualization = activeVizId ? visualizationsById[activeVizId] || null : null;
@@ -143,6 +206,12 @@ export const App: React.FC<AppProps> = ({
 
     const capturing = Boolean(vStatus.mic_capturing ?? (vStatus.active && !vStatus.paused));
     setMicCapturing(capturing);
+    if (typeof vStatus.wake_word_enabled === "boolean") {
+      setWakeWordEnabled(vStatus.wake_word_enabled);
+    }
+    if (typeof vStatus.awake === "boolean") {
+      setIsAwake(vStatus.awake);
+    }
     if (!capturing) {
       setAudioLevel(0);
     } else if (typeof vStatus.audio_level === "number") {
@@ -215,8 +284,10 @@ export const App: React.FC<AppProps> = ({
 
     const syncFromBackend = async () => {
       await client.resolveRuntimeUrl();
+      const t0 = performance.now();
       const health = await client.getHealth();
       if (!mounted) return;
+      setLatencyMs(Math.max(1, Math.round(performance.now() - t0)));
       if (health.privacy_mode) {
         setPrivacyMode(health.privacy_mode as PrivacyMode);
       }
@@ -318,6 +389,8 @@ export const App: React.FC<AppProps> = ({
             setConnectionState(st);
             if (st === "offline" || st === "reconnecting") {
               setMicCapturing(false);
+              setIsThinking(false);
+              setActiveToolCalls(0);
               setAudioLevel(0);
               setStatusMessage(st === "offline" ? "Backend disconnected" : "Reconnecting…");
             } else if (st === "connected") {
@@ -356,6 +429,11 @@ export const App: React.FC<AppProps> = ({
               setPrivacyMode(evt.mode);
               if (evt.mode === "BLACKOUT") {
                 setMicCapturing(false);
+                setCameraOpen(false);
+                setCameraAnalyzing(false);
+                setIsThinking(false);
+                setActiveToolCalls(0);
+                setPermissionPendingWs(false);
                 setAudioLevel(0);
                 setVoiceState("IDLE");
                 setBrowserWorkspaceOpen(false);
@@ -381,10 +459,19 @@ export const App: React.FC<AppProps> = ({
                 evt.details?.mic_capturing ?? (evt.details?.active && !evt.details?.paused)
               );
               setMicCapturing(capturing);
+              if (typeof evt.details?.wake_word_enabled === "boolean") {
+                setWakeWordEnabled(evt.details.wake_word_enabled);
+              }
+              if (typeof evt.details?.awake === "boolean") {
+                setIsAwake(evt.details.awake);
+              }
               if (!capturing) {
                 setAudioLevel(0);
               }
               setVoiceState(evt.state);
+              if (evt.state === "ERROR" || evt.state === "IDLE" || evt.state === "STOPPING") {
+                setIsThinking(false);
+              }
               if (evt.details?.message) {
                 setStatusMessage(evt.details.message);
               }
@@ -406,6 +493,7 @@ export const App: React.FC<AppProps> = ({
               setLiveTranscript("");
               const text = evt.text.trim();
               if (text) {
+                setIsThinking(true);
                 setMessages((prev) => [
                   ...prev,
                   {
@@ -417,6 +505,7 @@ export const App: React.FC<AppProps> = ({
                 ]);
               }
             } else if (evt.type === "assistant_reply") {
+              setIsThinking(false);
               const msgId = makeMessageId();
               setMessages((prev) => [
                 ...prev,
@@ -431,6 +520,32 @@ export const App: React.FC<AppProps> = ({
               if (evt.visualization_intent?.requested && evt.user_text) {
                 void triggerVisualizationGeneration(evt.user_text, evt.text, msgId);
               }
+            } else if (evt.type === "tool_start" || evt.type === "tool_call") {
+              const evtSid = evt.session_id;
+              if (evtSid && sessionIdRef.current && evtSid !== sessionIdRef.current) {
+                return;
+              }
+              if (evt.status === "completed" || evt.status === "failed") {
+                setActiveToolCalls((count) => Math.max(0, count - 1));
+              } else {
+                setIsThinking(false);
+                setActiveToolCalls((count) => count + 1);
+              }
+            } else if (evt.type === "tool_end") {
+              const evtSid = evt.session_id;
+              if (evtSid && sessionIdRef.current && evtSid !== sessionIdRef.current) {
+                return;
+              }
+              setActiveToolCalls((count) => Math.max(0, count - 1));
+            } else if (
+              evt.type === "permission_request" ||
+              evt.type === "approval_request"
+            ) {
+              const evtSid = evt.session_id;
+              if (evtSid && sessionIdRef.current && evtSid !== sessionIdRef.current) {
+                return;
+              }
+              setPermissionPendingWs(evt.pending !== false);
             } else if (evt.type === "browser_state") {
               const evtSid = evt.session_id || evt.browser_state?.session_id;
               const curSid = sessionIdRef.current;
@@ -585,6 +700,7 @@ export const App: React.FC<AppProps> = ({
       if (clearInput) {
         setInputValue("");
       }
+      setIsThinking(true);
       setIsStreaming(true);
 
     setMessages((prev) => [
@@ -602,6 +718,7 @@ export const App: React.FC<AppProps> = ({
     const abortController = new AbortController();
     streamAbortRef.current = abortController;
 
+    const turnStartedAt = performance.now();
     let finalReply = "";
     let effectiveSessionId = sessionId;
     try {
@@ -614,6 +731,7 @@ export const App: React.FC<AppProps> = ({
           signal: abortController.signal,
         },
         (_chunk, fullText) => {
+          setIsThinking(false);
           finalReply = fullText;
           setMessages((prev) =>
             prev.map((m) => (m.id === assistantMsgId ? { ...m, content: fullText } : m))
@@ -622,6 +740,7 @@ export const App: React.FC<AppProps> = ({
       );
 
       finalReply = result.fullText || finalReply;
+      const elapsedMs = Math.max(1, Math.round(performance.now() - turnStartedAt));
       if (result.sessionId && !sessionId) {
         effectiveSessionId = result.sessionId;
         sessionIdRef.current = result.sessionId;
@@ -630,7 +749,12 @@ export const App: React.FC<AppProps> = ({
       setMessages((prev) =>
         prev.map((m) =>
           m.id === assistantMsgId
-            ? { ...m, content: finalReply || "Done.", streaming: false }
+            ? {
+                ...m,
+                content: finalReply || "Done.",
+                streaming: false,
+                agentSteps: [{ label: "Response completed", durationMs: elapsedMs, status: "done" }],
+              }
             : m
         )
       );
@@ -699,6 +823,7 @@ export const App: React.FC<AppProps> = ({
       }
     } finally {
       streamAbortRef.current = null;
+      setIsThinking(false);
       setIsStreaming(false);
       void client
         .getBrowserState(effectiveSessionId || sessionIdRef.current)
@@ -733,10 +858,12 @@ export const App: React.FC<AppProps> = ({
   }, [inputValue, sendTextMessage]);
 
   const handleApproveBrowserConfirmation = useCallback(() => {
+    setPermissionPendingWs(false);
     void sendTextMessage("Yes, confirm and proceed", false);
   }, [sendTextMessage]);
 
   const handleCancelBrowserConfirmation = useCallback(() => {
+    setPermissionPendingWs(false);
     void sendTextMessage("No, cancel", false);
   }, [sendTextMessage]);
 
@@ -942,6 +1069,106 @@ export const App: React.FC<AppProps> = ({
     streamAbortRef.current?.abort();
   }, []);
 
+  const handleToggleCamera = useCallback(() => {
+    if (isBlackout || !backendConnected) return;
+    setCameraOpen((open) => {
+      const next = !open;
+      if (next) {
+        setVisualizationOpen(false);
+        setBrowserWorkspaceOpen(false);
+      }
+      return next;
+    });
+  }, [backendConnected, isBlackout]);
+
+  const handleCaptureCameraFrame = useCallback(
+    async (frameDataUrl: string, prompt?: string) => {
+      if (isBlackout || !backendConnected || cameraAnalyzing) return;
+      const userPrompt = (prompt || "What do you see?").trim();
+      const userMsgId = makeMessageId();
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: userMsgId,
+          role: "user",
+          content: userPrompt,
+          timestamp: nowTimeLabel(),
+          imageDataUrl: frameDataUrl,
+        },
+      ]);
+
+      setCameraAnalyzing(true);
+      setIsThinking(true);
+      const t0 = performance.now();
+      try {
+        if (typeof client.analyzeCameraFrame !== "function") {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: makeMessageId(),
+              role: "system",
+              content: "Vision backend client is unavailable in this session.",
+              timestamp: nowTimeLabel(),
+            },
+          ]);
+          return;
+        }
+        const res = await client.analyzeCameraFrame(frameDataUrl, userPrompt);
+        const elapsedMs = Math.max(1, Math.round(performance.now() - t0));
+        if (res.status === "blackout") {
+          setCameraOpen(false);
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: makeMessageId(),
+              role: "system",
+              content: res.description || "Camera analysis disabled in BLACKOUT mode.",
+              timestamp: nowTimeLabel(),
+            },
+          ]);
+          return;
+        }
+        const replyText = res.description || "Frame captured.";
+        const steps: AgentStepItem[] = [
+          { label: "Vision analysis completed", durationMs: elapsedMs, status: "done" },
+        ];
+        if (res.ocr_text) {
+          steps.push({ label: `OCR text extracted (${res.ocr_text.slice(0, 48)})`, status: "done" });
+        }
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: makeMessageId(),
+            role: "assistant",
+            content: replyText,
+            timestamp: nowTimeLabel(),
+            toolsUsed: ["analyze_camera_frame"],
+            agentSteps: steps,
+          },
+        ]);
+        if (ttsEnabled && replyText) {
+          void client.speakVoice(replyText).catch(() => {});
+        }
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : "Failed to analyze captured camera frame.";
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: makeMessageId(),
+            role: "system",
+            content: `Vision error: ${msg}`,
+            timestamp: nowTimeLabel(),
+          },
+        ]);
+      } finally {
+        setCameraAnalyzing(false);
+        setIsThinking(false);
+      }
+    },
+    [backendConnected, cameraAnalyzing, client, isBlackout, ttsEnabled]
+  );
+
   const handleToggleMic = useCallback(async () => {
     if (isBlackout || !backendConnected) return;
     try {
@@ -990,6 +1217,133 @@ export const App: React.FC<AppProps> = ({
     }
   }, [applyAuthoritativeVoiceStatus, client]);
 
+  const handleToggleWakeWord = useCallback(async () => {
+    if (isBlackout || !backendConnected || typeof client.setWakeWordEnabled !== "function") {
+      return;
+    }
+    try {
+      const res = await client.setWakeWordEnabled(!wakeWordEnabled);
+      applyAuthoritativeVoiceStatus(res);
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "Wake word toggle failed. Restart the Python backend to enable /api/v1/voice/wake-word.";
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: makeMessageId(),
+          role: "system",
+          content: `Wake word notice: ${msg}`,
+          timestamp: nowTimeLabel(),
+        },
+      ]);
+    }
+  }, [applyAuthoritativeVoiceStatus, backendConnected, client, isBlackout, wakeWordEnabled]);
+
+  const handleSystemCheck = useCallback(async () => {
+    if (systemCheckBusy) return;
+    setSystemCheckBusy(true);
+    try {
+      const t0 = performance.now();
+      const health = await client.getHealth();
+      const rttMs = Math.max(1, Math.round(performance.now() - t0));
+      setLatencyMs(rttMs);
+      let sttLabel = "Unavailable";
+      let wakeLabel = wakeWordEnabled ? "On" : "Off";
+      try {
+        const vs = await client.getVoiceStatus();
+        applyAuthoritativeVoiceStatus(vs);
+        sttLabel = vs.mic_capturing ? "Active (Mic On)" : "Ready (Mic Off)";
+        if (typeof vs.wake_word_enabled === "boolean") {
+          wakeLabel = vs.wake_word_enabled ? (vs.awake ? "On (Awake)" : "On (Standby)") : "Off";
+        }
+      } catch {
+        // Voice endpoint optional
+      }
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: makeMessageId(),
+          role: "assistant",
+          content: `System check complete — backend status **${health.status || "ok"}**, privacy mode **${health.privacy_mode || privacyMode}**.`,
+          timestamp: nowTimeLabel(),
+          agentSteps: [
+            { label: "Backend HTTP / Health RTT", durationMs: rttMs, status: "done" },
+            { label: `Voice / STT: ${sttLabel}`, status: "done" },
+            { label: `Wake word "Hey Luck": ${wakeLabel}`, status: "done" },
+          ],
+        },
+      ]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Backend unreachable.";
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: makeMessageId(),
+          role: "system",
+          content: `System check failed: ${msg}`,
+          timestamp: nowTimeLabel(),
+        },
+      ]);
+    } finally {
+      setSystemCheckBusy(false);
+    }
+  }, [applyAuthoritativeVoiceStatus, client, privacyMode, systemCheckBusy, wakeWordEnabled]);
+
+  const focusComposerWithPrefix = useCallback((prefix: string) => {
+    setIsMinimized(false);
+    setInputValue((prev) => (prev.trim() ? prev : prefix));
+    window.setTimeout(() => {
+      composerRef.current?.focus();
+    }, 0);
+  }, []);
+
+  // Global Ctrl+K / Cmd+K shortcut for Quick Command Bar
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommandPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const handleOrbClick = useCallback(() => {
+    if (!backendConnected) return;
+    if (isSpeaking) {
+      void handleInterruptTts();
+      return;
+    }
+    if (browserState?.control_active) {
+      void handlePauseBrowser();
+      return;
+    }
+    if (browserState?.status === "paused" && !isBlackout) {
+      void handleResumeBrowser();
+      return;
+    }
+    if (isStreaming) {
+      handleStopStream();
+      return;
+    }
+    void handleToggleMic();
+  }, [
+    backendConnected,
+    browserState?.control_active,
+    browserState?.status,
+    handleInterruptTts,
+    handlePauseBrowser,
+    handleResumeBrowser,
+    handleStopStream,
+    handleToggleMic,
+    isBlackout,
+    isSpeaking,
+    isStreaming,
+  ]);
+
   const refreshSessions = useCallback(async () => {
     setSessionsLoading(true);
     try {
@@ -1025,6 +1379,9 @@ export const App: React.FC<AppProps> = ({
       setSessionId(created.session_id);
       setSessionTitle(created.title || "Desktop Session");
       setMessages([]);
+      setIsThinking(false);
+      setActiveToolCalls(0);
+      setPermissionPendingWs(false);
       setBrowserState(null);
       setBrowserWorkspaceOpen(false);
     } catch {
@@ -1062,6 +1419,11 @@ export const App: React.FC<AppProps> = ({
       setPrivacyMode(res.privacy_mode);
       if (res.privacy_mode === "BLACKOUT") {
         setMicCapturing(false);
+        setCameraOpen(false);
+        setCameraAnalyzing(false);
+        setIsThinking(false);
+        setActiveToolCalls(0);
+        setPermissionPendingWs(false);
         setAudioLevel(0);
         setVoiceState("IDLE");
         setStatusMessage("BLACKOUT active");
@@ -1078,189 +1440,671 @@ export const App: React.FC<AppProps> = ({
         ? { label: "Disconnected", variant: "destructive" as const }
         : { label: "Connecting", variant: "amber" as const };
 
+  const activeDockTab = devicesOpen
+    ? "devices"
+    : visualizationOpen
+      ? "workspace"
+      : browserWorkspaceOpen
+        ? "browser"
+        : "deck";
+
+  const isTauriRuntime =
+    typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+  const handleMinimizeToBar = useCallback(async () => {
+    setIsMinimized(true);
+    if (!isTauriRuntime) return;
+    try {
+      const { getCurrentWindow, LogicalSize, LogicalPosition } = await import(
+        "@tauri-apps/api/window"
+      );
+      const appWindow = getCurrentWindow();
+      await appWindow.unmaximize();
+      await appWindow.setMinSize(new LogicalSize(320, 60));
+      await appWindow.setDecorations(false);
+      await appWindow.setAlwaysOnTop(true);
+      await appWindow.setResizable(false);
+      await appWindow.setSize(new LogicalSize(420, 76));
+
+      const x = Math.round((window.screen.availWidth - 420) / 2);
+      const y = Math.round(window.screen.availHeight - 100);
+      await appWindow.setPosition(new LogicalPosition(x, y));
+    } catch {
+      // Non-fatal outside full Tauri desktop window capabilities
+    }
+  }, [isTauriRuntime]);
+
+  const handleExpandDashboard = useCallback(async () => {
+    setIsMinimized(false);
+    if (!isTauriRuntime) return;
+    try {
+      const { getCurrentWindow, LogicalSize } = await import(
+        "@tauri-apps/api/window"
+      );
+      const appWindow = getCurrentWindow();
+      await appWindow.setAlwaysOnTop(false);
+      await appWindow.setDecorations(true);
+      await appWindow.setResizable(true);
+      await appWindow.setMinSize(new LogicalSize(1024, 640));
+      await appWindow.setSize(new LogicalSize(1280, 800));
+      await appWindow.center();
+    } catch {
+      // Non-fatal outside full Tauri desktop window capabilities
+    }
+  }, [isTauriRuntime]);
+
+  const commandActions = [
+    {
+      label: "Visualize a Concept or Image",
+      hint: "Prompt",
+      onRun: () => {
+        setCommandPaletteOpen(false);
+        if (inputValue.trim()) {
+          void sendTextMessage(`Create a visual diagram of ${inputValue.trim()}`, true);
+        } else {
+          focusComposerWithPrefix("Explain visually: ");
+        }
+      },
+    },
+    {
+      label: "Web Search & Summary",
+      hint: "Research",
+      onRun: () => {
+        setCommandPaletteOpen(false);
+        focusComposerWithPrefix("Search the web for ");
+      },
+    },
+    {
+      label: "Run System Check",
+      hint: "Telemetry",
+      onRun: () => {
+        setCommandPaletteOpen(false);
+        void handleSystemCheck();
+      },
+    },
+    {
+      label: micCapturing ? "Turn Microphone Off" : "Turn Microphone On",
+      hint: "Voice",
+      onRun: () => {
+        setCommandPaletteOpen(false);
+        void handleToggleMic();
+      },
+    },
+    {
+      label: wakeWordEnabled ? 'Disable "Hey Luck" Wake Word' : 'Enable "Hey Luck" Wake Word',
+      hint: "Wake Word",
+      onRun: () => {
+        setCommandPaletteOpen(false);
+        void handleToggleWakeWord();
+      },
+    },
+    {
+      label: "Open Browser Workspace",
+      hint: "Nav",
+      onRun: () => {
+        setCommandPaletteOpen(false);
+        setVisualizationOpen(false);
+        setBrowserWorkspaceOpen(true);
+        void handleDetectEdge();
+      },
+    },
+    {
+      label: "Open Devices",
+      hint: "Nav",
+      onRun: () => {
+        setCommandPaletteOpen(false);
+        setDevicesOpen(true);
+        void refreshDevices();
+      },
+    },
+    {
+      label: "Minimize to Floating Audio Bar",
+      hint: "View",
+      onRun: () => {
+        setCommandPaletteOpen(false);
+        void handleMinimizeToBar();
+      },
+    },
+    {
+      label: "New Conversation",
+      hint: "Session",
+      onRun: () => {
+        setCommandPaletteOpen(false);
+        void handleNewSession();
+      },
+    },
+  ];
+
   return (
     <TooltipProvider>
-      <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-[#050814] text-slate-100">
-        {/* Ambient Top-Edge Glow */}
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 top-0 h-44 bg-gradient-to-b from-blue-600/10 via-indigo-500/5 to-transparent"
-        />
+      <div
+        className={
+          isMinimized
+            ? "flex h-screen w-screen items-center justify-center overflow-hidden bg-transparent text-slate-50"
+            : "bento-canvas relative flex min-h-screen h-screen w-screen flex-col overflow-hidden text-slate-50"
+        }
+      >
+        {/* Faint Luminous Dot Grid (dashboard only; hidden when minimized so desktop shows through) */}
+        {!isMinimized && (
+          <div
+            aria-hidden="true"
+            className="bento-dot-grid pointer-events-none fixed inset-0 opacity-[0.045]"
+          />
+        )}
 
-        {/* Minimal Futuristic Header */}
-        <header
-          data-tauri-drag-region
-          className="relative z-20 flex h-13 shrink-0 items-center justify-between border-b border-slate-800/70 bg-[#060918]/85 px-4 py-2 backdrop-blur-md"
-        >
-          <div className="flex items-center gap-3">
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-blue-500 to-violet-600 shadow-md shadow-blue-600/30">
-              <Sparkles className="h-4 w-4 text-white" />
-            </div>
-            <div className="flex items-center gap-2">
-              <span className="text-sm font-semibold tracking-tight text-white">
-                Hey Luck
-              </span>
-              <Badge data-testid="connection-badge" variant={connectionBadge.variant}>
-                {connectionBadge.label}
-              </Badge>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={!backendConnected}
-              onClick={() => void handleCyclePrivacy()}
-              title="Cycle privacy mode (NORMAL -> PRIVATE -> BLACKOUT)"
-              className="h-8 gap-1.5 text-xs"
+        {isMinimized ? (
+          <FloatingAudioBar
+            orbState={orbState}
+            audioLevel={audioLevel}
+            micCapturing={micCapturing}
+            wakeWordEnabled={wakeWordEnabled}
+            isAwake={isAwake}
+            backendConnected={backendConnected}
+            isBlackout={isBlackout}
+            standaloneWindow={isTauriRuntime}
+            onToggleMic={() => void handleToggleMic()}
+            onExpand={() => void handleExpandDashboard()}
+          />
+        ) : (
+          <div className="relative z-10 flex h-full min-h-0 flex-1 flex-col gap-3 p-3 sm:gap-4 sm:p-4">
+            {/* Floating Top Command Strip */}
+            <header
+              data-tauri-drag-region
+              className="glass-panel relative z-20 flex shrink-0 items-center justify-between gap-3 rounded-2xl px-3.5 py-2 sm:px-4"
             >
-              {privacyMode === "BLACKOUT" ? (
-                <ShieldAlert className="h-3.5 w-3.5 text-rose-400" />
-              ) : privacyMode === "PRIVATE" ? (
-                <Shield className="h-3.5 w-3.5 text-amber-300" />
-              ) : (
-                <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-              )}
-              <span>{privacyMode}</span>
-            </Button>
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/[0.14] bg-white/[0.08]">
+                  <Sparkles className="h-4 w-4 text-sky-200" />
+                </div>
+                <span className="whitespace-nowrap text-sm font-semibold tracking-tight text-slate-50">
+                  Hey Luck
+                </span>
+                <Badge
+                  data-testid="connection-badge"
+                  variant={connectionBadge.variant}
+                  className={
+                    connectionState === "connected"
+                      ? "border-emerald-400/25 bg-emerald-500/15 text-emerald-300"
+                      : undefined
+                  }
+                >
+                  {connectionBadge.label}
+                </Badge>
+              </div>
 
-            <Button
-              data-testid="header-browser-btn"
-              variant={browserWorkspaceOpen ? "secondary" : "ghost"}
-              size="sm"
-              disabled={!backendConnected || isBlackout}
-              onClick={() => {
-                setVisualizationOpen(false);
-                const next = !browserWorkspaceOpen;
-                setBrowserWorkspaceOpen(next);
-                if (next) {
-                  void handleDetectEdge();
-                }
-              }}
-              className="h-8 gap-1.5 text-xs text-slate-300"
+              {/* Quick Command Bar Pill (Ctrl+K) */}
+              <button
+                type="button"
+                onClick={() => setCommandPaletteOpen(true)}
+                data-testid="quick-command-trigger"
+                className="hidden h-8 min-w-[200px] items-center justify-between gap-3 rounded-xl border border-white/[0.12] bg-white/[0.05] px-3 text-xs text-slate-300 backdrop-blur-md transition-all hover:border-sky-300/35 hover:bg-white/[0.09] hover:text-white md:flex"
+              >
+                <span className="flex items-center gap-2">
+                  <Search className="h-3.5 w-3.5 text-slate-400" />
+                  <span>Quick command…</span>
+                </span>
+                <kbd className="inline-flex items-center gap-0.5 rounded-md border border-white/[0.14] bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                  <Command className="h-2.5 w-2.5" />K
+                </kbd>
+              </button>
+
+              {/* Right Telemetry & Actions */}
+              <div className="flex items-center gap-1.5 sm:gap-2">
+                <span
+                  data-testid="latency-pill"
+                  title="Measured backend health round-trip latency"
+                  className="hidden items-center gap-1.5 whitespace-nowrap rounded-full border border-white/[0.12] bg-white/[0.05] px-2.5 py-1 font-mono text-[11px] text-slate-200 sm:inline-flex"
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      backendConnected ? "bg-emerald-400" : "bg-rose-400"
+                    }`}
+                  />
+                  {latencyMs !== null ? `${latencyMs}ms` : "—"}
+                </span>
+
+                <span className="hidden whitespace-nowrap rounded-full border border-white/[0.12] bg-white/[0.05] px-2.5 py-1 text-[11px] font-medium text-slate-300 xl:inline-flex">
+                  {isTauriRuntime ? "Tauri Core" : "Desktop Core"}
+                </span>
+
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={!backendConnected}
+                  onClick={() => void handleCyclePrivacy()}
+                  title="Cycle privacy mode (NORMAL -> PRIVATE -> BLACKOUT)"
+                  className="h-8 gap-1 rounded-xl border border-white/[0.1] bg-white/[0.04] px-2 text-xs text-slate-200 hover:border-sky-300/35 hover:bg-white/[0.09]"
+                >
+                  {privacyMode === "BLACKOUT" ? (
+                    <ShieldAlert className="h-3.5 w-3.5 text-rose-300" />
+                  ) : privacyMode === "PRIVATE" ? (
+                    <Shield className="h-3.5 w-3.5 text-amber-300" />
+                  ) : (
+                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-300" />
+                  )}
+                  <span className="hidden sm:inline">{privacyMode}</span>
+                </Button>
+
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  data-testid="minimize-dashboard-btn"
+                  aria-label="Minimize to Floating Audio Bar"
+                  title="Minimize to Floating Audio Bar"
+                  onClick={() => void handleMinimizeToBar()}
+                  className="border border-white/[0.1] bg-white/[0.04] text-slate-200 hover:border-sky-300/35 hover:bg-white/[0.09]"
+                >
+                  <Minimize2 className="h-3.5 w-3.5" />
+                </Button>
+
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label="Settings"
+                  title="Settings"
+                  onClick={() => setSettingsOpen(true)}
+                  className="border border-white/[0.1] bg-white/[0.04] text-slate-200 hover:border-sky-300/35 hover:bg-white/[0.09]"
+                >
+                  <Settings className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            </header>
+
+            {/* Asymmetric Main Bento Workspace Grid */}
+            <main className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-12">
+              {/* Left Area: Hero Stage + Bottom Bento Strip */}
+              <div className="flex min-h-0 min-w-0 flex-col gap-4 lg:col-span-7 xl:col-span-8">
+                <div className="min-h-0 flex-1">
+                  <LeftStage
+                    orbState={orbState}
+                    authoritativeState={authoritativeState}
+                    micCapturing={micCapturing}
+                    wakeWordEnabled={wakeWordEnabled}
+                    isAwake={isAwake}
+                    backendConnected={backendConnected}
+                    isBlackout={isBlackout}
+                    statusMessage={statusMessage}
+                    audioLevel={audioLevel}
+                    onOrbClick={handleOrbClick}
+                    onToggleMic={() => void handleToggleMic()}
+                    onToggleWakeWord={() => void handleToggleWakeWord()}
+                    orbDisabled={!backendConnected || (isBlackout && !browserState?.control_active)}
+                    cameraOpen={cameraOpen}
+                    cameraAnalyzing={cameraAnalyzing}
+                    onToggleCamera={handleToggleCamera}
+                    onCloseCamera={() => setCameraOpen(false)}
+                    onCaptureCameraFrame={(frame, prompt) => void handleCaptureCameraFrame(frame, prompt)}
+                    visualizationOpen={visualizationOpen}
+                    visualizationSpec={activeVisualization}
+                    visualizationLoading={visualizationLoading}
+                    visualizationError={visualizationError}
+                    onCloseVisualization={() => {
+                      setVisualizationOpen(false);
+                      setActiveVizId(null);
+                      setVisualizationError(null);
+                    }}
+                    onMinimizeVisualization={() => {
+                      setVisualizationOpen(false);
+                    }}
+                    onRestoreVisualization={() => {
+                      if (activeVizId) setVisualizationOpen(true);
+                    }}
+                    onRetryVisualization={() => {
+                      const last = lastVizRequestRef.current;
+                      if (last) {
+                        void triggerVisualizationGeneration(last.message, last.reply, last.msgId);
+                      }
+                    }}
+                    browserState={browserState}
+                    edgeStatus={edgeStatus}
+                    browserWorkspaceOpen={browserWorkspaceOpen}
+                    browserActionBusy={browserActionBusy}
+                    onExpandBrowserWorkspace={() => {
+                      setVisualizationOpen(false);
+                      setBrowserWorkspaceOpen(true);
+                    }}
+                    onMinimizeBrowserWorkspace={() => {
+                      setBrowserWorkspaceOpen(false);
+                    }}
+                    onSwitchBrowserTab={(tid) => void handleSwitchBrowserTab(tid)}
+                    onCloseBrowserTab={(tid) => void handleCloseBrowserTab(tid)}
+                    onNavigateBrowser={(act) => void handleNavigateBrowser(act)}
+                    onSelectBrowserResult={(ref) => void handleSelectBrowserResult(ref)}
+                    onDetectEdge={() => void handleDetectEdge()}
+                    onConnectEdge={(mode, tabId) => void handleConnectEdge(mode, tabId)}
+                    onDisconnectBrowser={() => void handleDisconnectBrowser()}
+                    onStartBrowserControl={() => void handleStartBrowserControl()}
+                    onStopBrowserControl={() => void handleStopBrowserControl()}
+                    onSelectControlledTab={(tid) => void handleSelectControlledTab(tid)}
+                    onPauseBrowser={() => void handlePauseBrowser()}
+                    onResumeBrowser={() => void handleResumeBrowser()}
+                    onApproveBrowserConfirmation={handleApproveBrowserConfirmation}
+                    onCancelBrowserConfirmation={handleCancelBrowserConfirmation}
+                    onCloseBrowserSession={() => void handleCloseBrowserSession()}
+                  />
+                </div>
+
+                {/* Bottom Bento Action Strip */}
+                <div className="grid shrink-0 grid-cols-1 gap-3 sm:grid-cols-3 sm:gap-4">
+                  <button
+                    type="button"
+                    disabled={!backendConnected || isBlackout}
+                    onClick={() => {
+                      if (activeVizId) {
+                        setBrowserWorkspaceOpen(false);
+                        setVisualizationOpen(true);
+                      } else if (inputValue.trim()) {
+                        void sendTextMessage(
+                          `Create a visual explanation of ${inputValue.trim()}`,
+                          true
+                        );
+                      } else {
+                        focusComposerWithPrefix("Create a visual diagram of ");
+                      }
+                    }}
+                    className="glass-panel group flex flex-col items-start gap-1.5 rounded-2xl p-3.5 text-left transition-all duration-200 hover:border-sky-300/35 hover:bg-white/[0.09] disabled:pointer-events-none disabled:opacity-45"
+                  >
+                    <div className="flex w-full items-center justify-between">
+                      <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-sky-300/25 bg-sky-400/10 text-sky-200">
+                        <Sparkles className="h-3.5 w-3.5" />
+                      </span>
+                      <span className="text-[10px] font-medium uppercase tracking-wider text-slate-400 group-hover:text-sky-200">
+                        Stage
+                      </span>
+                    </div>
+                    <span className="text-xs font-semibold text-slate-50">Visualize</span>
+                    <span className="text-[11px] leading-snug text-slate-400">
+                      Live diagram, chart, or image
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={!backendConnected || isBlackout}
+                    onClick={() => focusComposerWithPrefix("Search the web for ")}
+                    className="glass-panel group flex flex-col items-start gap-1.5 rounded-2xl p-3.5 text-left transition-all duration-200 hover:border-sky-300/35 hover:bg-white/[0.09] disabled:pointer-events-none disabled:opacity-45"
+                  >
+                    <div className="flex w-full items-center justify-between">
+                      <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-indigo-300/25 bg-indigo-400/10 text-indigo-200">
+                        <Globe className="h-3.5 w-3.5" />
+                      </span>
+                      <span className="text-[10px] font-medium uppercase tracking-wider text-slate-400 group-hover:text-indigo-200">
+                        Research
+                      </span>
+                    </div>
+                    <span className="text-xs font-semibold text-slate-50">Web Search</span>
+                    <span className="text-[11px] leading-snug text-slate-400">
+                      Live research summary
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={systemCheckBusy}
+                    onClick={() => void handleSystemCheck()}
+                    data-testid="system-check-card"
+                    className="glass-panel group flex flex-col items-start gap-1.5 rounded-2xl p-3.5 text-left transition-all duration-200 hover:border-sky-300/35 hover:bg-white/[0.09] disabled:pointer-events-none disabled:opacity-45"
+                  >
+                    <div className="flex w-full items-center justify-between">
+                      <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-emerald-300/25 bg-emerald-400/10 text-emerald-200">
+                        <Activity className="h-3.5 w-3.5" />
+                      </span>
+                      <span className="font-mono text-[10px] text-slate-400 group-hover:text-emerald-200">
+                        {systemCheckBusy ? "Checking…" : latencyMs !== null ? `${latencyMs}ms` : "Probe"}
+                      </span>
+                    </div>
+                    <span className="text-xs font-semibold text-slate-50">System Check</span>
+                    <span className="text-[11px] leading-snug text-slate-400">
+                      Health, STT &amp; wake-word RTT
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Right Area: Glassy Session Chat Panel */}
+              <div className="min-h-0 min-w-0 lg:col-span-5 xl:col-span-4">
+                <ConversationPanel
+                  messages={messages}
+                  inputValue={inputValue}
+                  onInputChange={setInputValue}
+                  onSend={() => void handleSend()}
+                  onStopStream={handleStopStream}
+                  isStreaming={isStreaming}
+                  micActive={micCapturing}
+                  onToggleMic={() => void handleToggleMic()}
+                  ttsEnabled={ttsEnabled}
+                  onToggleTts={() => setTtsEnabled((v) => !v)}
+                  onInterruptTts={() => void handleInterruptTts()}
+                  authoritativeState={authoritativeState}
+                  backendConnected={backendConnected}
+                  liveTranscript={liveTranscript}
+                  sessionTitle={sessionTitle}
+                  onNewSession={() => void handleNewSession()}
+                  onOpenSessions={() => {
+                    setSessionsOpen(true);
+                    void refreshSessions();
+                  }}
+                  visualizationsById={visualizationsById}
+                  onOpenVisualization={(vizId) => {
+                    setActiveVizId(vizId);
+                    setVisualizationOpen(true);
+                    setVisualizationError(null);
+                  }}
+                  isBlackout={isBlackout}
+                  cameraOpen={cameraOpen}
+                  onToggleCamera={handleToggleCamera}
+                  composerRef={composerRef}
+                />
+              </div>
+            </main>
+
+            {/* Floating Bottom Glass Dock */}
+            <nav
+              aria-label="Workspace Navigation"
+              className="glass-panel mx-auto flex shrink-0 items-center gap-1 rounded-2xl p-1.5"
             >
-              <Globe
-                className={`h-3.5 w-3.5 ${
-                  browserState?.control_active
-                    ? "text-violet-300"
-                    : browserState?.browser_authorized
-                      ? "text-emerald-400"
-                      : "text-slate-400"
+              <button
+                type="button"
+                onClick={() => {
+                  setVisualizationOpen(false);
+                  setBrowserWorkspaceOpen(false);
+                  setDevicesOpen(false);
+                }}
+                className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border px-3.5 py-1.5 text-xs font-medium transition-all ${
+                  activeDockTab === "deck"
+                    ? "border-white/[0.16] bg-white/[0.12] text-white"
+                    : "border-transparent text-slate-300 hover:bg-white/[0.06] hover:text-white"
                 }`}
-              />
-              <span>Browser</span>
-            </Button>
+              >
+                <LayoutGrid className="h-3.5 w-3.5" />
+                Deck
+              </button>
 
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={!backendConnected}
-              onClick={() => {
-                setDevicesOpen(true);
-                void refreshDevices();
-              }}
-              className="h-8 gap-1.5 text-xs text-slate-300"
-            >
-              <Laptop className="h-3.5 w-3.5" />
-              Devices
-            </Button>
-          </div>
-        </header>
+              <button
+                type="button"
+                data-testid="header-browser-btn"
+                disabled={!backendConnected || isBlackout}
+                onClick={() => {
+                  setVisualizationOpen(false);
+                  const next = !browserWorkspaceOpen;
+                  setBrowserWorkspaceOpen(next);
+                  if (next) {
+                    void handleDetectEdge();
+                  }
+                }}
+                className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border px-3.5 py-1.5 text-xs font-medium transition-all disabled:cursor-not-allowed disabled:opacity-45 ${
+                  activeDockTab === "browser"
+                    ? "border-white/[0.16] bg-white/[0.12] text-white"
+                    : "border-transparent text-slate-300 hover:bg-white/[0.06] hover:text-white"
+                }`}
+              >
+                <Globe
+                  className={`h-3.5 w-3.5 ${
+                    browserState?.control_active
+                      ? "text-indigo-300"
+                      : browserState?.browser_authorized
+                        ? "text-emerald-300"
+                        : ""
+                  }`}
+                />
+                Browser
+              </button>
 
-        {/* Two-Panel Desktop Workspace */}
-        <main className="relative z-10 grid min-h-0 flex-1 grid-cols-1 gap-3 p-3 md:grid-cols-[minmax(0,1.25fr)_minmax(350px,0.92fr)]">
-          {/* LEFT PANEL: Holographic 3D AI Orb <-> Dynamic Visualization Workspace */}
-          <div className="min-h-[280px] min-w-0">
-            <LeftStage
-              orbState={orbState}
-              authoritativeState={authoritativeState}
-              micCapturing={micCapturing}
-              statusMessage={statusMessage}
-              audioLevel={audioLevel}
-              visualizationOpen={visualizationOpen}
-              visualizationSpec={activeVisualization}
-              visualizationLoading={visualizationLoading}
-              visualizationError={visualizationError}
-              onCloseVisualization={() => {
-                setVisualizationOpen(false);
-                setActiveVizId(null);
-                setVisualizationError(null);
-              }}
-              onMinimizeVisualization={() => {
-                setVisualizationOpen(false);
-              }}
-              onRestoreVisualization={() => {
-                if (activeVizId) setVisualizationOpen(true);
-              }}
-              onRetryVisualization={() => {
-                const last = lastVizRequestRef.current;
-                if (last) {
-                  void triggerVisualizationGeneration(last.message, last.reply, last.msgId);
-                }
-              }}
-              browserState={browserState}
-              edgeStatus={edgeStatus}
-              browserWorkspaceOpen={browserWorkspaceOpen}
-              browserActionBusy={browserActionBusy}
-              onExpandBrowserWorkspace={() => {
-                setVisualizationOpen(false);
-                setBrowserWorkspaceOpen(true);
-              }}
-              onMinimizeBrowserWorkspace={() => {
-                setBrowserWorkspaceOpen(false);
-              }}
-              onSwitchBrowserTab={(tid) => void handleSwitchBrowserTab(tid)}
-              onCloseBrowserTab={(tid) => void handleCloseBrowserTab(tid)}
-              onNavigateBrowser={(act) => void handleNavigateBrowser(act)}
-              onSelectBrowserResult={(ref) => void handleSelectBrowserResult(ref)}
-              onDetectEdge={() => void handleDetectEdge()}
-              onConnectEdge={(mode, tabId) => void handleConnectEdge(mode, tabId)}
-              onDisconnectBrowser={() => void handleDisconnectBrowser()}
-              onStartBrowserControl={() => void handleStartBrowserControl()}
-              onStopBrowserControl={() => void handleStopBrowserControl()}
-              onSelectControlledTab={(tid) => void handleSelectControlledTab(tid)}
-              onPauseBrowser={() => void handlePauseBrowser()}
-              onResumeBrowser={() => void handleResumeBrowser()}
-              onApproveBrowserConfirmation={handleApproveBrowserConfirmation}
-              onCancelBrowserConfirmation={handleCancelBrowserConfirmation}
-              onCloseBrowserSession={() => void handleCloseBrowserSession()}
-            />
-          </div>
+              <button
+                type="button"
+                disabled={!backendConnected}
+                onClick={() => {
+                  setDevicesOpen(true);
+                  void refreshDevices();
+                }}
+                className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border px-3.5 py-1.5 text-xs font-medium transition-all disabled:cursor-not-allowed disabled:opacity-45 ${
+                  activeDockTab === "devices"
+                    ? "border-white/[0.16] bg-white/[0.12] text-white"
+                    : "border-transparent text-slate-300 hover:bg-white/[0.06] hover:text-white"
+                }`}
+              >
+                <Laptop className="h-3.5 w-3.5" />
+                Devices
+              </button>
 
-          {/* RIGHT PANEL: Always-Accessible Conversation Area */}
-          <div className="min-h-0 min-w-0">
-            <ConversationPanel
-              messages={messages}
-              inputValue={inputValue}
-              onInputChange={setInputValue}
-              onSend={() => void handleSend()}
-              onStopStream={handleStopStream}
-              isStreaming={isStreaming}
-              micActive={micCapturing}
-              onToggleMic={() => void handleToggleMic()}
-              ttsEnabled={ttsEnabled}
-              onToggleTts={() => setTtsEnabled((v) => !v)}
-              onInterruptTts={() => void handleInterruptTts()}
-              authoritativeState={authoritativeState}
-              backendConnected={backendConnected}
-              liveTranscript={liveTranscript}
-              sessionTitle={sessionTitle}
-              onNewSession={() => void handleNewSession()}
-              onOpenSessions={() => {
-                setSessionsOpen(true);
-                void refreshSessions();
-              }}
-              visualizationsById={visualizationsById}
-              onOpenVisualization={(vizId) => {
-                setActiveVizId(vizId);
-                setVisualizationOpen(true);
-                setVisualizationError(null);
-              }}
-              isBlackout={isBlackout}
-            />
+              <button
+                type="button"
+                disabled={!activeVizId && !backendConnected}
+                onClick={() => {
+                  if (activeVizId) {
+                    setBrowserWorkspaceOpen(false);
+                    setVisualizationOpen(true);
+                  } else {
+                    focusComposerWithPrefix("Create a visual diagram of ");
+                  }
+                }}
+                className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border px-3.5 py-1.5 text-xs font-medium transition-all disabled:cursor-not-allowed disabled:opacity-45 ${
+                  activeDockTab === "workspace"
+                    ? "border-white/[0.16] bg-white/[0.12] text-white"
+                    : "border-transparent text-slate-300 hover:bg-white/[0.06] hover:text-white"
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                Workspace
+              </button>
+            </nav>
           </div>
-        </main>
+        )}
+
+        {/* Quick Command Dialog (Ctrl+K) */}
+        <Dialog open={commandPaletteOpen} onOpenChange={setCommandPaletteOpen}>
+          <DialogContent className="max-w-md border-white/[0.14] bg-[#0f172a]/90 backdrop-blur-2xl">
+            <DialogHeader>
+              <DialogTitle>Quick Commands</DialogTitle>
+              <DialogDescription>
+                Jump to any Hey Luck action with Ctrl+K.
+              </DialogDescription>
+            </DialogHeader>
+            <div className="flex max-h-[320px] flex-col gap-1 overflow-y-auto">
+              {commandActions.map((act) => (
+                <button
+                  key={act.label}
+                  type="button"
+                  onClick={act.onRun}
+                  className="flex items-center justify-between rounded-xl border border-transparent px-3 py-2 text-left text-xs text-slate-100 transition-colors hover:border-sky-300/30 hover:bg-white/[0.08]"
+                >
+                  <span>{act.label}</span>
+                  <span className="text-[10px] text-slate-400">{act.hint}</span>
+                </button>
+              ))}
+            </div>
+          </DialogContent>
+        </Dialog>
+
+        {/* Settings Dialog */}
+        <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
+          <DialogContent className="max-w-md border-white/[0.14] bg-[#0f172a]/90 backdrop-blur-2xl">
+            <DialogHeader>
+              <DialogTitle>Hey Luck Settings</DialogTitle>
+              <DialogDescription>
+                Voice, wake word, privacy mode, and live connection state.
+              </DialogDescription>
+            </DialogHeader>
+            <div className="space-y-3 text-xs">
+              <div className="flex items-center justify-between rounded-xl border border-white/[0.12] bg-white/[0.05] px-3 py-2.5">
+                <div>
+                  <p className="font-medium text-slate-100">Wake Word (&ldquo;Hey Luck&rdquo;)</p>
+                  <p className="text-[11px] text-slate-400">
+                    {wakeWordEnabled
+                      ? isAwake
+                        ? "Active — currently awake"
+                        : 'Standby — say "Hey Luck"'
+                      : "Disabled — responds to all mic speech"}
+                  </p>
+                </div>
+                <Button
+                  size="sm"
+                  variant={wakeWordEnabled ? "default" : "secondary"}
+                  disabled={!backendConnected || isBlackout}
+                  onClick={() => void handleToggleWakeWord()}
+                >
+                  {wakeWordEnabled ? "On" : "Off"}
+                </Button>
+              </div>
+
+              <div className="flex items-center justify-between rounded-xl border border-white/[0.12] bg-white/[0.05] px-3 py-2.5">
+                <div>
+                  <p className="font-medium text-slate-100">Voice Output (TTS)</p>
+                  <p className="text-[11px] text-slate-400">
+                    Read chat responses aloud
+                  </p>
+                </div>
+                <Button
+                  size="sm"
+                  variant={ttsEnabled ? "default" : "secondary"}
+                  onClick={() => setTtsEnabled((v) => !v)}
+                >
+                  {ttsEnabled ? (
+                    <>
+                      <Volume2 className="h-3.5 w-3.5" /> On
+                    </>
+                  ) : (
+                    <>
+                      <VolumeX className="h-3.5 w-3.5" /> Off
+                    </>
+                  )}
+                </Button>
+              </div>
+
+              <div className="flex items-center justify-between rounded-xl border border-white/[0.12] bg-white/[0.05] px-3 py-2.5">
+                <div>
+                  <p className="font-medium text-slate-100">Privacy Mode</p>
+                  <p className="text-[11px] text-slate-400">Current: {privacyMode}</p>
+                </div>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={!backendConnected}
+                  onClick={() => void handleCyclePrivacy()}
+                >
+                  Cycle Mode
+                </Button>
+              </div>
+
+              <div className="flex items-center justify-between rounded-xl border border-white/[0.12] bg-white/[0.05] px-3 py-2.5">
+                <div>
+                  <p className="font-medium text-slate-100">Backend Telemetry</p>
+                  <p className="text-[11px] text-slate-400">
+                    {connectionBadge.label}
+                    {latencyMs !== null ? ` • ${latencyMs}ms RTT` : ""}
+                  </p>
+                </div>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => void handleSystemCheck()}
+                >
+                  Check
+                </Button>
+              </div>
+            </div>
+          </DialogContent>
+        </Dialog>
 
         {/* Drawers */}
         <SessionsDrawer

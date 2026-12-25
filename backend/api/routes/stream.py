@@ -83,11 +83,27 @@ def broadcast_event_sync(
 
 def broadcast_agent_state_sync(state: str, details: dict[str, Any] | None = None) -> None:
     """Broadcasts authoritative agent state to all connected WebSockets synchronously and thread-safely."""
+    normalized = (state or "").strip().upper()
+    if normalized == "EXECUTING":
+        normalized = "PERFORMING_TASK"
+    merged_details: dict[str, Any] = dict(details or {})
+    try:
+        from backend.voice.desktop_voice_session import get_desktop_voice_controller
+
+        v_status = get_desktop_voice_controller().get_status()
+        merged_details.setdefault("active", bool(v_status.get("active", False)))
+        merged_details.setdefault("paused", bool(v_status.get("paused", False)))
+        merged_details.setdefault("mic_capturing", bool(v_status.get("mic_capturing", False)))
+        merged_details.setdefault("wake_word_enabled", bool(v_status.get("wake_word_enabled", False)))
+        merged_details.setdefault("awake", bool(v_status.get("awake", True)))
+    except Exception:
+        merged_details.setdefault("mic_capturing", False)
+
     broadcast_event_sync(
         "voice_state",
         {
-            "state": state.upper(),
-            "details": details or {},
+            "state": normalized or "IDLE",
+            "details": merged_details,
         },
     )
 

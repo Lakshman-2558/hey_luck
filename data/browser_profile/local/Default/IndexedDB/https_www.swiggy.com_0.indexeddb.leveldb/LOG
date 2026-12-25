@@ -1,3 +1,5 @@
-2026/12/16-15:48:36.220 3644 Reusing MANIFEST D:\Hey Luck\data\browser_profile\local\Default\IndexedDB\https_www.swiggy.com_0.indexeddb.leveldb/MANIFEST-000001
-2026/12/16-15:48:36.220 3644 Recovering log #3
-2026/12/16-15:48:36.221 3644 Reusing old log D:\Hey Luck\data\browser_profile\local\Default\IndexedDB\https_www.swiggy.com_0.indexeddb.leveldb/000003.log 
+2026/12/25-20:23:31.088 5638 Recovering log #7
+2026/12/25-20:23:31.089 5638 Level-0 table #9: started
+2026/12/25-20:23:31.089 5638 Level-0 table #9: 0 bytes OK
+2026/12/25-20:23:31.095 5638 Delete type=0 #7
+2026/12/25-20:23:31.095 5638 Delete type=3 #5

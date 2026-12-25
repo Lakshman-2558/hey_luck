@@ -303,7 +303,7 @@ class STTService:
         # Otherwise, flush residual frames from previous speaker output.
         buffered_frames: list[bytes] = []
         if is_barge_in and hasattr(audio_input, "drain_recent"):
-            buffered_frames = audio_input.drain_recent(max_frames=15)
+            buffered_frames = audio_input.drain_recent(max_frames=20)
         elif hasattr(audio_input, "clear_queue"):
             audio_input.clear_queue()
 

@@ -54,6 +54,12 @@ class VoiceSpeakRequest(BaseModel):
     language: str | None = Field(default=None, max_length=32)
 
 
+class VoiceWakeWordRequest(BaseModel):
+    """Toggle 'Hey Luck' wake-word gating."""
+
+    enabled: bool
+
+
 class VoiceStatusResponse(BaseModel):
     """Observable desktop voice controller state."""
 
@@ -67,6 +73,8 @@ class VoiceStatusResponse(BaseModel):
     voice_session_id: str | None = None
     seq: int = 0
     audio_level: float = 0.0
+    wake_word_enabled: bool = False
+    awake: bool = True
     last_error: str | None = None
 
 
@@ -136,6 +144,17 @@ async def stop_voice(
 def interrupt_voice(_auth: AuthContext = Depends(require_api_auth)) -> VoiceStatusResponse:
     """Interrupt active TTS playback (barge-in)."""
     return VoiceStatusResponse(**get_desktop_voice_controller().interrupt())
+
+
+@router.post("/wake-word", response_model=VoiceStatusResponse)
+def set_wake_word(
+    payload: VoiceWakeWordRequest,
+    _auth: AuthContext = Depends(require_api_auth),
+) -> VoiceStatusResponse:
+    """Enable or disable 'Hey Luck' wake-word gating."""
+    return VoiceStatusResponse(
+        **get_desktop_voice_controller().set_wake_word_enabled(payload.enabled)
+    )
 
 
 @router.post("/speak", response_model=VoiceStatusResponse)

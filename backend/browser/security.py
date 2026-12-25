@@ -92,13 +92,25 @@ def is_sensitive_browser_action(
     return False, ""
 
 
+_AUTH_URL_RE = re.compile(
+    r"/(login|signin|sign-in|auth|account/login|sso|oauth)(?:/|\?|$)",
+    re.I,
+)
+
+
 def detect_gate_or_captcha(
     *,
     visible_text: str = "",
     has_password_field: bool = False,
     has_captcha_iframe: bool = False,
+    url: str = "",
+    password_in_active_modal: bool = False,
 ) -> tuple[bool, str]:
-    """Detect CAPTCHA, anti-bot, or explicit login walls that must never be bypassed."""
+    """Detect CAPTCHA, anti-bot, or active login walls that must never be bypassed.
+
+    A password input only blocks browsing when it is genuinely visible AND either
+    inside an active modal overlay or on a dedicated login/signin URL.
+    """
     if has_captcha_iframe:
         return True, "CAPTCHA challenge detected on webpage; user action required."
     for pat in _CAPTCHA_OR_AUTH_PATTERNS:
@@ -106,7 +118,9 @@ def detect_gate_or_captcha(
         if m:
             return True, f"Security/human verification gate detected ('{m.group(0)}')."
     if has_password_field:
-        return True, "Website login/password form detected; please sign in manually if needed."
+        on_auth_url = bool(_AUTH_URL_RE.search(url or ""))
+        if password_in_active_modal or on_auth_url:
+            return True, "Website login/password form detected; please sign in manually if needed."
     return False, ""
 
 

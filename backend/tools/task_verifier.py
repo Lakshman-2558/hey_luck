@@ -1043,6 +1043,12 @@ class TaskVerifier:
         qty_delta = sum(_parse_item_qty(it) for it in added_vs_prior)
         matched_qty = sum(_parse_item_qty(it) for it in matching_added)
 
+        spa_cart_signals: list[str] = []
+        if isinstance(current_cart, dict):
+            raw_sigs = current_cart.get("signals")
+            if isinstance(raw_sigs, list):
+                spa_cart_signals = [str(s).strip() for s in raw_sigs if str(s).strip()][:8]
+
         verified = bool(
             cur_items
             and matching_added
@@ -1062,6 +1068,7 @@ class TaskVerifier:
                 "newly_added_items": added_vs_baseline,
                 "matching_added_items": matching_added,
                 "qty_delta_since_action": qty_delta,
+                "spa_cart_signals": spa_cart_signals,
                 "total": (current_cart or {}).get("total", ""),
             },
         )

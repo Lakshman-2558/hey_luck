@@ -10,7 +10,13 @@ export type VoiceState =
   | "STOPPING"
   | "ERROR";
 
-export type OrbVisualState = "idle" | "listening" | "thinking" | "speaking";
+export type OrbVisualState =
+  | "idle"
+  | "listening"
+  | "thinking"
+  | "executing"
+  | "speaking"
+  | "awaiting";
 
 export type PrivacyMode = "NORMAL" | "PRIVATE" | "BLACKOUT";
 
@@ -68,14 +74,33 @@ export interface VisualizationSpec {
   source?: string;
 }
 
+export interface AgentStepItem {
+  label: string;
+  durationMs?: number;
+  status?: "done" | "error";
+}
+
+export interface CameraAnalyzeResponse {
+  status: string;
+  description: string;
+  elements?: Array<{
+    element_type: string;
+    label: string;
+    confidence?: number;
+  }>;
+  ocr_text?: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant" | "system";
   content: string;
   timestamp: string;
   toolsUsed?: string[];
+  agentSteps?: AgentStepItem[];
   streaming?: boolean;
   visualizationId?: string;
+  imageDataUrl?: string;
 }
 
 export interface ChatResponse {
@@ -100,6 +125,8 @@ export interface VoiceStatus {
   voice_session_id?: string | null;
   seq?: number;
   audio_level: number;
+  wake_word_enabled?: boolean;
+  awake?: boolean;
   last_error?: string | null;
 }
 
@@ -262,6 +289,8 @@ export type WsServerEvent =
         active?: boolean;
         paused?: boolean;
         mic_capturing?: boolean;
+        wake_word_enabled?: boolean;
+        awake?: boolean;
       };
     }
   | { type: "audio_level"; level: number; seq?: number; voice_session_id?: string | null }
@@ -273,6 +302,17 @@ export type WsServerEvent =
       session_id?: string;
       user_text?: string;
       visualization_intent?: VisualizationIntent | null;
+    }
+  | {
+      type: "tool_call" | "tool_start" | "tool_end";
+      tool_name?: string;
+      status?: "started" | "running" | "completed" | "failed" | string;
+      session_id?: string;
+    }
+  | {
+      type: "permission_request" | "approval_request";
+      pending?: boolean;
+      session_id?: string;
     }
   | { type: "notification"; title: string; message: string }
   | {
@@ -323,18 +363,55 @@ export function deriveAuthoritativeUIState(params: {
   return "Standby";
 }
 
-export function mapUIStateToOrb(uiState: AuthoritativeUIState): OrbVisualState {
-  if (uiState === "Speaking") return "speaking";
-  if (uiState === "Thinking") return "thinking";
-  if (uiState === "Listening") return "listening";
+export interface OrbStateFlags {
+  permissionPending: boolean;
+  isSpeaking: boolean;
+  isExecuting: boolean;
+  isThinking: boolean;
+  isListening: boolean;
+}
+
+/** Single unified priority selector driving HeyLuckOrb state (no timers). */
+export function deriveOrbState(flags: OrbStateFlags): OrbVisualState {
+  if (flags.permissionPending) return "awaiting";
+  if (flags.isSpeaking) return "speaking";
+  if (flags.isExecuting) return "executing";
+  if (flags.isThinking) return "thinking";
+  if (flags.isListening) return "listening";
   return "idle";
+}
+
+export function mapUIStateToOrb(
+  uiState: AuthoritativeUIState,
+  options?: {
+    voiceState?: VoiceState;
+    browserStatus?: BrowserTaskStatus | null;
+    hasPendingConfirmation?: boolean;
+  }
+): OrbVisualState {
+  return deriveOrbState({
+    permissionPending: Boolean(
+      options?.hasPendingConfirmation ||
+        options?.browserStatus === "waiting_confirmation" ||
+        options?.browserStatus === "waiting_for_user"
+    ),
+    isSpeaking: uiState === "Speaking",
+    isExecuting: Boolean(
+      options?.voiceState === "ACTING" ||
+        options?.voiceState === "PERFORMING_TASK" ||
+        options?.browserStatus === "executing"
+    ),
+    isThinking: uiState === "Thinking",
+    isListening: uiState === "Listening",
+  });
 }
 
 export function mapVoiceStateToOrb(state: VoiceState, isStreamingText = false): OrbVisualState {
   if (state === "SPEAKING") return "speaking";
-  if (state === "PROCESSING" || state === "ACTING" || state === "PERFORMING_TASK" || isStreamingText) {
-    return "thinking";
+  if (state === "ACTING" || state === "PERFORMING_TASK") return "executing";
+  if (state === "PROCESSING" || isStreamingText) return "thinking";
+  if (state === "LISTENING" || state === "STARTING" || state === "INTERRUPTED") {
+    return "listening";
   }
-  if (state === "LISTENING" || state === "STARTING") return "listening";
   return "idle";
 }

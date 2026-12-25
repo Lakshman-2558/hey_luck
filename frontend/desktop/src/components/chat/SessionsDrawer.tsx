@@ -97,8 +97,8 @@ export const SessionsDrawer: React.FC<SessionsDrawerProps> = ({
                   key={s.session_id}
                   className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2.5 transition-colors ${
                     isCurrent
-                      ? "border-blue-500/45 bg-blue-500/10"
-                      : "border-slate-800/80 bg-slate-900/50 hover:border-slate-700"
+                      ? "border-white/[0.16] bg-white/[0.07]"
+                      : "border-white/[0.08] bg-white/[0.02] hover:border-white/[0.14]"
                   }`}
                 >
                   <div className="min-w-0 flex-1">
@@ -107,7 +107,7 @@ export const SessionsDrawer: React.FC<SessionsDrawerProps> = ({
                         <input
                           value={editTitle}
                           onChange={(e) => setEditTitle(e.target.value)}
-                          className="h-7 flex-1 rounded-lg border border-blue-500/50 bg-slate-950 px-2 text-xs text-slate-100 focus:outline-none"
+                          className="h-7 flex-1 rounded-lg border border-white/[0.16] bg-[#09090b] px-2 text-xs text-zinc-100 focus:outline-none"
                           autoFocus
                         />
                         <Button
@@ -134,8 +134,8 @@ export const SessionsDrawer: React.FC<SessionsDrawerProps> = ({
                         }}
                         className="flex w-full items-center gap-2 text-left"
                       >
-                        <MessageSquare className="h-3.5 w-3.5 shrink-0 text-blue-400" />
-                        <span className="truncate text-xs font-medium text-slate-100">
+                        <MessageSquare className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                        <span className="truncate text-xs font-medium text-zinc-100">
                           {s.title || s.session_id}
                         </span>
                         {isCurrent && <Badge variant="emerald">Active</Badge>}

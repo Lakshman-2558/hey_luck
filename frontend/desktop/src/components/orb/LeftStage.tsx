@@ -1,6 +1,6 @@
 import React from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { Globe, Maximize2, Mic, MicOff, Sparkles, WifiOff } from "lucide-react";
+import { Camera, CameraOff, Globe, Maximize2, Mic, MicOff, Sparkles, WifiOff, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type {
   AuthoritativeUIState,
@@ -11,15 +11,29 @@ import type {
   VisualizationSpec,
 } from "@/types/assistant";
 import { BrowserWorkspacePanel } from "../browser/BrowserWorkspacePanel";
+import { CameraWorkspaceView } from "../camera/CameraWorkspaceView";
 import { VisualizationWorkspace } from "../visualization/VisualizationWorkspace";
-import { AIOrbCanvas } from "./AIOrbCanvas";
+import { HeyLuckOrb } from "../HeyLuckOrb";
 
 interface LeftStageProps {
   orbState: OrbVisualState;
   authoritativeState: AuthoritativeUIState;
   micCapturing: boolean;
+  wakeWordEnabled?: boolean;
+  isAwake?: boolean;
+  backendConnected: boolean;
+  isBlackout: boolean;
   statusMessage: string;
   audioLevel: number;
+  onOrbClick?: () => void;
+  onToggleMic?: () => void;
+  onToggleWakeWord?: () => void;
+  orbDisabled?: boolean;
+  cameraOpen?: boolean;
+  cameraAnalyzing?: boolean;
+  onToggleCamera?: () => void;
+  onCloseCamera?: () => void;
+  onCaptureCameraFrame?: (frameDataUrl: string, prompt?: string) => void;
   visualizationOpen: boolean;
   visualizationSpec: VisualizationSpec | null;
   visualizationLoading: boolean;
@@ -51,58 +65,24 @@ interface LeftStageProps {
   onCloseBrowserSession?: () => void;
 }
 
-const AUTH_STATE_META: Record<
-  AuthoritativeUIState,
-  { label: string; dotClass: string; glowColor: string }
-> = {
-  Standby: {
-    label: "Standby",
-    dotClass: "bg-blue-400",
-    glowColor: "rgba(59, 130, 246, 0.20)",
-  },
-  Listening: {
-    label: "Listening",
-    dotClass: "bg-sky-400 animate-pulse",
-    glowColor: "rgba(56, 189, 248, 0.30)",
-  },
-  Thinking: {
-    label: "Thinking",
-    dotClass: "bg-violet-400 animate-ping",
-    glowColor: "rgba(139, 92, 246, 0.30)",
-  },
-  Speaking: {
-    label: "Speaking",
-    dotClass: "bg-indigo-400 animate-pulse",
-    glowColor: "rgba(99, 102, 241, 0.34)",
-  },
-  "Mic Off": {
-    label: "Mic Off",
-    dotClass: "bg-slate-400",
-    glowColor: "rgba(59, 130, 246, 0.14)",
-  },
-  Connecting: {
-    label: "Connecting",
-    dotClass: "bg-amber-400 animate-pulse",
-    glowColor: "rgba(245, 158, 11, 0.14)",
-  },
-  Disconnected: {
-    label: "Disconnected",
-    dotClass: "bg-rose-500",
-    glowColor: "rgba(244, 63, 94, 0.14)",
-  },
-  Error: {
-    label: "Error",
-    dotClass: "bg-rose-400",
-    glowColor: "rgba(244, 63, 94, 0.18)",
-  },
-};
-
 export const LeftStage: React.FC<LeftStageProps> = ({
   orbState,
   authoritativeState,
   micCapturing,
-  statusMessage,
+  wakeWordEnabled = false,
+  isAwake = true,
+  backendConnected,
+  isBlackout,
   audioLevel,
+  onOrbClick,
+  onToggleMic,
+  onToggleWakeWord,
+  orbDisabled = false,
+  cameraOpen = false,
+  cameraAnalyzing = false,
+  onToggleCamera,
+  onCloseCamera,
+  onCaptureCameraFrame,
   visualizationOpen,
   visualizationSpec,
   visualizationLoading,
@@ -133,251 +113,380 @@ export const LeftStage: React.FC<LeftStageProps> = ({
   onCancelBrowserConfirmation,
   onCloseBrowserSession,
 }) => {
-  const meta = AUTH_STATE_META[authoritativeState];
   const hasActiveBrowser = Boolean(
     browserState &&
       (browserState.status !== "idle" ||
         (browserState.connection_state && browserState.connection_state !== "disconnected") ||
         (browserState.tabs && browserState.tabs.length > 0))
   );
-  const showBrowserWorkspace = !visualizationOpen && browserWorkspaceOpen;
+  const showBrowserWorkspace = !visualizationOpen && !cameraOpen && browserWorkspaceOpen;
   const activeStage = visualizationOpen
     ? "visualization"
-    : showBrowserWorkspace
-      ? "browser"
-      : "orb";
+    : cameraOpen
+      ? "camera"
+      : showBrowserWorkspace
+        ? "browser"
+        : "orb";
+
+  const wakeStandbyLabel =
+    orbState === "listening" && wakeWordEnabled && !isAwake
+      ? 'Say "Hey Luck"'
+      : undefined;
+
+  const stageTitle =
+    activeStage === "visualization"
+      ? "Visualization Stage"
+      : activeStage === "camera"
+        ? "Live Vision"
+        : activeStage === "browser"
+          ? "Browser Workspace"
+          : "Acoustic Core";
+
+  const syncLabel = !backendConnected
+    ? "Offline"
+    : authoritativeState === "Connecting"
+      ? "Connecting"
+      : "Synced";
 
   return (
     <section
       aria-label="AI Presence and Visualization Workspace"
-      className="relative flex h-full w-full min-h-0 flex-col overflow-hidden rounded-2xl border border-slate-800/70 bg-[#060918]/80"
+      className="glass-panel relative flex h-full w-full min-h-[360px] flex-col overflow-hidden rounded-3xl"
     >
-      {/* Subtle Futuristic Ambient Radial Lighting */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0 transition-all duration-700"
-        style={{
-          background:
-            activeStage !== "orb"
-              ? "radial-gradient(circle at 20% 15%, rgba(59,130,246,0.08), transparent 55%), radial-gradient(circle at 85% 85%, rgba(139,92,246,0.07), transparent 50%)"
-              : `radial-gradient(circle at 50% 47%, ${meta.glowColor}, transparent 60%), radial-gradient(circle at 30% 24%, rgba(124,58,237,0.11), transparent 52%)`,
-        }}
-      />
+      {/* Top-edge subtle glass readout bar */}
+      <div className="relative z-20 flex shrink-0 items-center justify-between gap-2 px-5 pt-4">
+        <div className="flex items-center gap-2">
+          {activeStage === "camera" ? (
+            <span
+              data-testid="live-vision-badge"
+              className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-200"
+            >
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+              Live Vision
+            </span>
+          ) : (
+            <span className="text-[11px] font-medium uppercase tracking-[0.14em] text-slate-400">
+              {stageTitle}
+            </span>
+          )}
+          {activeStage === "orb" && !visualizationOpen && visualizationSpec && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={onRestoreVisualization}
+              className="h-7 gap-1.5 rounded-full px-2.5 text-[11px] text-sky-100"
+            >
+              <Sparkles className="h-3 w-3 text-sky-300" />
+              <span className="max-w-[140px] truncate">{visualizationSpec.title}</span>
+              <Maximize2 className="h-2.5 w-2.5 text-slate-400" />
+            </Button>
+          )}
+          {activeStage === "orb" && hasActiveBrowser && !browserWorkspaceOpen && onExpandBrowserWorkspace && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={onExpandBrowserWorkspace}
+              className="h-7 gap-1.5 rounded-full px-2.5 text-[11px] text-sky-100"
+            >
+              <Globe className="h-3 w-3 text-sky-300" />
+              <span className="max-w-[140px] truncate">
+                {browserState?.current_title || "Browser"}
+              </span>
+              <Maximize2 className="h-2.5 w-2.5 text-slate-400" />
+            </Button>
+          )}
+        </div>
 
-      {/* Restorable Minimized Chips */}
-      {activeStage === "orb" &&
-        ((!visualizationOpen && visualizationSpec) || (hasActiveBrowser && !browserWorkspaceOpen)) && (
-          <div className="absolute left-4 top-4 z-20 flex flex-wrap items-center gap-2">
-            {!visualizationOpen && visualizationSpec && (
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={onRestoreVisualization}
-                className="glass-subtle h-8 gap-2 rounded-full border-blue-500/30 px-3 text-xs text-blue-100 hover:border-blue-400/50"
-              >
-                <Sparkles className="h-3.5 w-3.5 text-blue-400" />
-                <span className="max-w-[180px] truncate">{visualizationSpec.title}</span>
-                <Maximize2 className="h-3 w-3 text-slate-400" />
-              </Button>
-            )}
-            {hasActiveBrowser && !browserWorkspaceOpen && onExpandBrowserWorkspace && (
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={onExpandBrowserWorkspace}
-                className="glass-subtle h-8 gap-2 rounded-full border-sky-500/30 px-3 text-xs text-sky-100 hover:border-sky-400/50"
-              >
-                <Globe className="h-3.5 w-3.5 text-sky-400" />
-                <span className="max-w-[180px] truncate">
-                  {browserState?.current_title || "Browser Workspace"}
-                </span>
-                <Maximize2 className="h-3 w-3 text-slate-400" />
-              </Button>
-            )}
-          </div>
-        )}
-
-      <AnimatePresence mode="wait">
-        {activeStage === "orb" ? (
-          <motion.div
-            key="orb-stage"
-            data-testid="orb-stage"
-            initial={{ opacity: 0, y: -90, scale: 0.78 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: -140, scale: 0.72 }}
-            transition={{ duration: 0.42, ease: [0.22, 1, 0.36, 1] }}
-            className={`relative z-10 flex h-full w-full min-h-0 flex-col items-center overflow-y-auto p-5 ${
-              hasActiveBrowser ? "justify-between gap-2 pt-14" : "justify-center"
-            }`}
-          >
-            {/* Main Interactive Holographic Three.js AI Orb */}
-            <div
-              className={`relative flex w-full max-w-[460px] shrink-0 items-center justify-center ${
-                hasActiveBrowser
-                  ? "h-[190px] sm:h-[240px]"
-                  : "h-[320px] flex-1 sm:h-[380px] lg:h-[440px]"
+        <div className="flex items-center gap-2">
+          {activeStage === "visualization" ? (
+            <button
+              type="button"
+              onClick={onCloseVisualization}
+              data-testid="back-to-orb-btn"
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-white/[0.14] bg-white/[0.08] px-3 py-1 text-xs font-medium text-slate-100 backdrop-blur-md transition-all hover:border-sky-300/35 hover:bg-white/[0.14]"
+            >
+              <X className="h-3.5 w-3.5" />
+              Back to Orb
+            </button>
+          ) : activeStage === "camera" && onCloseCamera ? (
+            <button
+              type="button"
+              onClick={onCloseCamera}
+              data-testid="back-to-orb-btn"
+              aria-label="Stop camera and return to orb"
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-white/[0.14] bg-white/[0.08] px-3 py-1 text-xs font-medium text-slate-100 backdrop-blur-md transition-all hover:border-rose-300/35 hover:bg-white/[0.14]"
+            >
+              <X className="h-3.5 w-3.5" />
+              Stop Camera
+            </button>
+          ) : activeStage === "browser" && onMinimizeBrowserWorkspace ? (
+            <button
+              type="button"
+              onClick={onMinimizeBrowserWorkspace}
+              data-testid="back-to-orb-btn"
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-white/[0.14] bg-white/[0.08] px-3 py-1 text-xs font-medium text-slate-100 backdrop-blur-md transition-all hover:border-sky-300/35 hover:bg-white/[0.14]"
+            >
+              <X className="h-3.5 w-3.5" />
+              Back to Orb
+            </button>
+          ) : (
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+                backendConnected
+                  ? "border-emerald-400/25 bg-emerald-500/10 text-emerald-300"
+                  : authoritativeState === "Connecting"
+                    ? "border-amber-400/25 bg-amber-500/10 text-amber-200"
+                    : "border-rose-400/25 bg-rose-500/10 text-rose-200"
               }`}
             >
-              <AIOrbCanvas
-                state={orbState}
-                audioLevel={audioLevel}
-                paused={activeStage !== "orb"}
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  backendConnected
+                    ? "bg-emerald-400"
+                    : authoritativeState === "Connecting"
+                      ? "bg-amber-300 animate-pulse"
+                      : "bg-rose-400"
+                }`}
               />
-            </div>
+              {syncLabel}
+            </span>
+          )}
+        </div>
+      </div>
 
-            {/* Authoritative Assistant & Microphone Status Readouts */}
-            <div className="mt-2 flex w-full flex-col items-center gap-2 text-center">
-              <div className="flex flex-wrap items-center justify-center gap-2">
-                <div
-                  data-testid="assistant-status-pill"
-                  className="glass-subtle inline-flex items-center gap-2 rounded-full px-3.5 py-1.5"
-                >
-                  <span className="relative flex h-2 w-2">
-                    <span className={`inline-flex h-2 w-2 rounded-full ${meta.dotClass}`} />
-                  </span>
-                  <span className="text-xs font-medium tracking-wide text-slate-100">
-                    {meta.label}
-                  </span>
-                  {statusMessage && statusMessage !== meta.label && (
-                    <span className="max-w-[220px] truncate text-[11px] text-slate-400">
-                      • {statusMessage}
-                    </span>
-                  )}
-                </div>
+      {/* Non-destructive Layered Hero Stage Container */}
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        {/* Layer 1: Precision Orb Layer (stays mounted and smoothly blurs/scales away) */}
+        <div
+          data-testid="orb-stage"
+          aria-hidden={activeStage !== "orb"}
+          className={`flex h-full w-full min-h-0 flex-col items-center overflow-y-auto px-5 pb-5 pt-3 transition-all duration-700 ease-out ${
+            hasActiveBrowser ? "justify-start gap-3" : "justify-center"
+          } ${
+            activeStage === "orb"
+              ? "relative z-10 scale-100 opacity-100 blur-0"
+              : "pointer-events-none absolute inset-0 z-0 scale-90 opacity-0 blur-sm"
+          }`}
+        >
+          {/* Dedicated non-clipping header strip keeps full orb visible when browser card is open */}
+          <div className="flex shrink-0 flex-col items-center">
+            <HeyLuckOrb
+              state={orbState}
+              audioLevel={audioLevel}
+              compact={hasActiveBrowser}
+              statusLabelOverride={wakeStandbyLabel}
+              onClick={onOrbClick}
+              disabled={orbDisabled}
+            />
 
-                <div
-                  data-testid="mic-status-pill"
-                  className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[11px] font-medium ${
-                    authoritativeState === "Disconnected"
-                      ? "border-rose-500/30 bg-rose-500/10 text-rose-200"
-                      : micCapturing
-                        ? "border-sky-500/35 bg-sky-500/15 text-sky-200"
-                        : "border-slate-700/60 bg-slate-900/65 text-slate-400"
-                  }`}
-                >
-                  {authoritativeState === "Disconnected" ? (
-                    <>
-                      <WifiOff className="h-3 w-3" />
-                      <span>Backend Offline</span>
-                    </>
-                  ) : micCapturing ? (
-                    <>
-                      <Mic className="h-3 w-3 text-sky-300" />
-                      <span>Mic Capturing</span>
-                    </>
-                  ) : (
-                    <>
-                      <MicOff className="h-3 w-3" />
-                      <span>Mic Off</span>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              {/* Real Audio Activity Meter (only reacts to real mic/TTS audio) */}
-              <div
-                aria-hidden="true"
-                className="flex h-3 items-center gap-1 opacity-75"
-              >
-                {[0.25, 0.55, 0.85, 1, 0.85, 0.55, 0.25].map((weight, i) => {
-                  const active = orbState === "listening" || orbState === "speaking";
-                  const h = !active ? 3 : Math.max(3, Math.round(3 + audioLevel * weight * 11));
-                  return (
-                    <span
-                      key={i}
-                      className="w-1 rounded-full bg-gradient-to-t from-blue-500 to-violet-400 transition-all duration-75"
-                      style={{ height: `${h}px` }}
-                    />
-                  );
-                })}
-              </div>
-
-              {browserState &&
-                (browserState.status !== "idle" ||
-                  (browserState.connection_state &&
-                    browserState.connection_state !== "disconnected") ||
-                  browserState.tabs.length > 0) && (
-                <div className="mt-2 w-full max-w-[540px]">
-                  <BrowserWorkspacePanel
-                    browserState={browserState}
-                    edgeStatus={edgeStatus}
-                    mode="compact"
-                    actionBusy={browserActionBusy}
-                    onExpandWorkspace={onExpandBrowserWorkspace}
-                    onSwitchTab={onSwitchBrowserTab}
-                    onCloseTab={onCloseBrowserTab}
-                    onNavigate={onNavigateBrowser}
-                    onSelectResult={onSelectBrowserResult}
-                    onDetectEdge={onDetectEdge}
-                    onConnectEdge={onConnectEdge}
-                    onDisconnectBrowser={onDisconnectBrowser}
-                    onStartControl={onStartBrowserControl}
-                    onStopControl={onStopBrowserControl}
-                    onSelectControlledTab={onSelectControlledTab}
-                    onPauseBrowser={onPauseBrowser}
-                    onResumeBrowser={onResumeBrowser}
-                    onApproveConfirmation={() => onApproveBrowserConfirmation?.()}
-                    onCancelConfirmation={() => onCancelBrowserConfirmation?.()}
-                    onCloseBrowser={() => onCloseBrowserSession?.()}
-                  />
-                </div>
+            {/* Single Clean Mic & Wake Word Control Bar */}
+            <div className="mt-4 flex w-full max-w-[340px] flex-wrap items-center justify-center gap-2 border-t border-white/[0.08] pt-3.5 text-center">
+            <button
+              type="button"
+              data-testid="orb-mic-toggle"
+              disabled={!backendConnected || isBlackout}
+              onClick={onToggleMic}
+              aria-pressed={micCapturing}
+              aria-label={
+                !backendConnected
+                  ? "Backend offline"
+                  : micCapturing
+                    ? "Turn microphone off"
+                    : "Turn microphone on"
+              }
+              className={`inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-full border px-4 py-1.5 text-xs font-medium tracking-wide transition-all duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/60 disabled:cursor-not-allowed disabled:opacity-50 ${
+                authoritativeState === "Disconnected"
+                  ? "border-rose-400/25 bg-rose-500/15 text-rose-200"
+                  : micCapturing
+                    ? "border-sky-300/45 bg-sky-400/20 text-sky-100 hover:bg-sky-400/25"
+                    : "border-white/[0.14] bg-white/[0.06] text-slate-200 hover:border-sky-300/35 hover:bg-white/[0.1] hover:text-white"
+              }`}
+            >
+              {authoritativeState === "Disconnected" ? (
+                <>
+                  <WifiOff className="h-3.5 w-3.5 shrink-0" />
+                  <span>Backend Offline</span>
+                </>
+              ) : micCapturing ? (
+                <>
+                  <Mic className="h-3.5 w-3.5 shrink-0 text-sky-200" />
+                  <span>Mic On</span>
+                </>
+              ) : (
+                <>
+                  <MicOff className="h-3.5 w-3.5 shrink-0 text-slate-300" />
+                  <span>Mic Off</span>
+                </>
               )}
+            </button>
+
+            {onToggleCamera && (
+              <button
+                type="button"
+                data-testid="orb-camera-toggle"
+                disabled={!backendConnected || isBlackout}
+                onClick={onToggleCamera}
+                aria-pressed={cameraOpen}
+                aria-label={cameraOpen ? "Stop camera" : "Enable camera"}
+                title={cameraOpen ? "Stop camera preview" : "Enable Live Vision camera"}
+                className={`inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full border px-3.5 py-1.5 text-xs font-medium tracking-wide transition-all duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/60 disabled:cursor-not-allowed disabled:opacity-50 ${
+                  cameraOpen
+                    ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/20"
+                    : "border-white/[0.14] bg-white/[0.06] text-slate-200 hover:border-sky-300/35 hover:bg-white/[0.1] hover:text-white"
+                }`}
+              >
+                {cameraOpen ? (
+                  <>
+                    <Camera className="h-3.5 w-3.5 shrink-0 text-emerald-300" />
+                    <span>Camera On</span>
+                  </>
+                ) : (
+                  <>
+                    <CameraOff className="h-3.5 w-3.5 shrink-0 text-slate-300" />
+                    <span>Camera</span>
+                  </>
+                )}
+              </button>
+            )}
+
+            {onToggleWakeWord && (
+              <button
+                type="button"
+                data-testid="orb-wake-word-toggle"
+                disabled={!backendConnected || isBlackout}
+                onClick={onToggleWakeWord}
+                aria-pressed={wakeWordEnabled}
+                title={
+                  wakeWordEnabled
+                    ? 'Wake word "Hey Luck" active (click to disable)'
+                    : 'Enable "Hey Luck" wake word'
+                }
+                className={`inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full border px-3.5 py-1.5 text-xs font-medium tracking-wide transition-all duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/60 disabled:cursor-not-allowed disabled:opacity-50 ${
+                  wakeWordEnabled
+                    ? "border-emerald-400/30 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/20"
+                    : "border-white/[0.12] bg-white/[0.04] text-slate-400 hover:border-white/[0.2] hover:text-slate-200"
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    wakeWordEnabled ? "bg-emerald-300" : "bg-slate-500"
+                  }`}
+                />
+                <span>Hey Luck {wakeWordEnabled ? "On" : "Off"}</span>
+              </button>
+            )}
             </div>
-          </motion.div>
-        ) : activeStage === "browser" ? (
-          <motion.div
-            key="browser-stage"
-            data-testid="browser-stage"
-            initial={{ opacity: 0, y: 24, scale: 0.97 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 20, scale: 0.97 }}
-            transition={{ duration: 0.35, ease: [0.22, 1, 0.36, 1] }}
-            className="relative z-10 h-full w-full min-h-0 p-3"
-          >
-            <BrowserWorkspacePanel
-              browserState={browserState}
-              edgeStatus={edgeStatus}
-              mode="workspace"
-              actionBusy={browserActionBusy}
-              onMinimizeWorkspace={onMinimizeBrowserWorkspace}
-              onSwitchTab={onSwitchBrowserTab}
-              onCloseTab={onCloseBrowserTab}
-              onNavigate={onNavigateBrowser}
-              onSelectResult={onSelectBrowserResult}
-              onDetectEdge={onDetectEdge}
-              onConnectEdge={onConnectEdge}
-              onDisconnectBrowser={onDisconnectBrowser}
-              onStartControl={onStartBrowserControl}
-              onStopControl={onStopBrowserControl}
-              onSelectControlledTab={onSelectControlledTab}
-              onPauseBrowser={onPauseBrowser}
-              onResumeBrowser={onResumeBrowser}
-              onApproveConfirmation={() => onApproveBrowserConfirmation?.()}
-              onCancelConfirmation={() => onCancelBrowserConfirmation?.()}
-              onCloseBrowser={() => onCloseBrowserSession?.()}
-            />
-          </motion.div>
-        ) : (
-          <motion.div
-            key="visualization-stage"
-            data-testid="visualization-stage"
-            initial={{ opacity: 0, y: 28, scale: 0.97 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 24, scale: 0.97 }}
-            transition={{ duration: 0.38, ease: [0.22, 1, 0.36, 1] }}
-            className="relative z-10 h-full w-full p-3"
-          >
-            <VisualizationWorkspace
-              spec={visualizationSpec}
-              loading={visualizationLoading}
-              error={visualizationError}
-              onClose={onCloseVisualization}
-              onMinimize={onMinimizeVisualization}
-              onRetry={onRetryVisualization}
-            />
-          </motion.div>
-        )}
-      </AnimatePresence>
+          </div>
+
+          {activeStage === "orb" &&
+            browserState &&
+            (browserState.status !== "idle" ||
+              (browserState.connection_state &&
+                browserState.connection_state !== "disconnected") ||
+              browserState.tabs.length > 0) && (
+              <div className="mt-1 w-full max-w-[540px] shrink-0 pb-2">
+                <BrowserWorkspacePanel
+                  browserState={browserState}
+                  edgeStatus={edgeStatus}
+                  mode="compact"
+                  actionBusy={browserActionBusy}
+                  onExpandWorkspace={onExpandBrowserWorkspace}
+                  onSwitchTab={onSwitchBrowserTab}
+                  onCloseTab={onCloseBrowserTab}
+                  onNavigate={onNavigateBrowser}
+                  onSelectResult={onSelectBrowserResult}
+                  onDetectEdge={onDetectEdge}
+                  onConnectEdge={onConnectEdge}
+                  onDisconnectBrowser={onDisconnectBrowser}
+                  onStartControl={onStartBrowserControl}
+                  onStopControl={onStopBrowserControl}
+                  onSelectControlledTab={onSelectControlledTab}
+                  onPauseBrowser={onPauseBrowser}
+                  onResumeBrowser={onResumeBrowser}
+                  onApproveConfirmation={() => onApproveBrowserConfirmation?.()}
+                  onCancelConfirmation={() => onCancelBrowserConfirmation?.()}
+                  onCloseBrowser={() => onCloseBrowserSession?.()}
+                />
+              </div>
+            )}
+        </div>
+
+        {/* Layer 2: Visualization / Browser Workspace Layer */}
+        <AnimatePresence mode="wait">
+          {activeStage === "visualization" && (
+            <motion.div
+              key="visualization-stage"
+              data-testid="visualization-stage"
+              initial={{ opacity: 0, y: 18, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 18, scale: 0.96 }}
+              transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
+              className="relative z-10 h-full w-full min-h-0 p-3 pt-2"
+            >
+              <VisualizationWorkspace
+                spec={visualizationSpec}
+                loading={visualizationLoading}
+                error={visualizationError}
+                onClose={onCloseVisualization}
+                onMinimize={onMinimizeVisualization}
+                onRetry={onRetryVisualization}
+              />
+            </motion.div>
+          )}
+          {activeStage === "camera" && (
+            <motion.div
+              key="camera-stage"
+              data-testid="camera-stage"
+              initial={{ opacity: 0, y: 18, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 18, scale: 0.96 }}
+              transition={{ duration: 0.4, ease: [0.22, 1, 0.36, 1] }}
+              className="relative z-10 h-full w-full min-h-0 p-3 pt-2"
+            >
+              <CameraWorkspaceView
+                analyzing={cameraAnalyzing}
+                isBlackout={isBlackout}
+                onCapture={(frame, prompt) => onCaptureCameraFrame?.(frame, prompt)}
+              />
+            </motion.div>
+          )}
+          {activeStage === "browser" && (
+            <motion.div
+              key="browser-stage"
+              data-testid="browser-stage"
+              initial={{ opacity: 0, y: 18, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 18, scale: 0.96 }}
+              transition={{ duration: 0.4, ease: [0.22, 1, 0.36, 1] }}
+              className="relative z-10 h-full w-full min-h-0 p-3 pt-2"
+            >
+              <BrowserWorkspacePanel
+                browserState={browserState}
+                edgeStatus={edgeStatus}
+                mode="workspace"
+                actionBusy={browserActionBusy}
+                onMinimizeWorkspace={onMinimizeBrowserWorkspace}
+                onSwitchTab={onSwitchBrowserTab}
+                onCloseTab={onCloseBrowserTab}
+                onNavigate={onNavigateBrowser}
+                onSelectResult={onSelectBrowserResult}
+                onDetectEdge={onDetectEdge}
+                onConnectEdge={onConnectEdge}
+                onDisconnectBrowser={onDisconnectBrowser}
+                onStartControl={onStartBrowserControl}
+                onStopControl={onStopBrowserControl}
+                onSelectControlledTab={onSelectControlledTab}
+                onPauseBrowser={onPauseBrowser}
+                onResumeBrowser={onResumeBrowser}
+                onApproveConfirmation={() => onApproveBrowserConfirmation?.()}
+                onCancelConfirmation={() => onCancelBrowserConfirmation?.()}
+                onCloseBrowser={() => onCloseBrowserSession?.()}
+              />
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
     </section>
   );
 };

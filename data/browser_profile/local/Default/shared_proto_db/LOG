@@ -1,3 +1,14 @@
-2026/12/16-17:41:59.760 2b0c Reusing MANIFEST D:\Hey Luck\data\browser_profile\local\Default\shared_proto_db/MANIFEST-000001
-2026/12/16-17:41:59.760 2b0c Recovering log #3
-2026/12/16-17:41:59.761 2b0c Reusing old log D:\Hey Luck\data\browser_profile\local\Default\shared_proto_db/000003.log 
+2026/12/25-20:27:25.325 4838 Recovering log #32
+2026/12/25-20:27:25.325 4838 Level-0 table #34: started
+2026/12/25-20:27:25.328 4838 Level-0 table #34: 253 bytes OK
+2026/12/25-20:27:25.338 4838 Delete type=0 #32
+2026/12/25-20:27:25.339 4838 Delete type=3 #30
+2026/12/25-20:27:25.339 54a0 Compacting 4@0 + 1@1 files
+2026/12/25-20:27:25.343 54a0 Generated table #36@0: 214 keys, 9367 bytes
+2026/12/25-20:27:25.343 54a0 Compacted 4@0 + 1@1 files => 9367 bytes
+2026/12/25-20:27:25.344 54a0 compacted to: files[ 0 1 0 0 0 0 0 ]
+2026/12/25-20:27:25.345 54a0 Delete type=2 #20
+2026/12/25-20:27:25.345 54a0 Delete type=2 #22
+2026/12/25-20:27:25.345 54a0 Delete type=2 #28
+2026/12/25-20:27:25.345 54a0 Delete type=2 #31
+2026/12/25-20:27:25.345 54a0 Delete type=2 #34

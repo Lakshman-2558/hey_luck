@@ -104,6 +104,9 @@ class Settings(BaseSettings):
 
     # Speech — BCP-47 tag, or "auto" for multilingual STT (te/en/hi/ta)
     stt_language: str = "auto"
+    # Wake word ("Hey Luck") gating and idle standby timeout
+    wake_word_enabled: bool = True
+    wake_word_idle_timeout_sec: float = 30.0
     # Preferred TTS language hint: auto | en | hi | te | ta | mr
     tts_voice_lang: str = "auto"
     # pyttsx3 (offline) | edge (neural multilingual voices, needs internet) | elevenlabs | gemini

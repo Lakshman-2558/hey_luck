@@ -17,12 +17,14 @@ import time
 import uuid
 from typing import Any
 
+from backend.core.config import get_settings
 from backend.core.logging import get_logger
 from backend.memory.managers.chat_orchestrator import get_chat_orchestrator
 from backend.security import PrivacyBlackoutError, get_security_manager
 from backend.services.visualization_service import detect_visualization_intent
 from backend.voice.latency_tracker import LatencyTracker
 from backend.voice.voice_state import VoiceState
+from backend.voice.wake_word import WakeWordDetector
 
 logger = get_logger(__name__)
 
@@ -58,6 +60,16 @@ class DesktopVoiceController:
         self._state_message: str = "Standby"
         self._last_audio_level: float = 0.0
         self._last_level_emit_ts: float = 0.0
+        self._interrupt_gen: int = 0
+
+        settings = get_settings()
+        self._wake_word_detector = WakeWordDetector()
+        self._wake_word_enabled: bool = bool(getattr(settings, "wake_word_enabled", True))
+        self._wake_idle_timeout_sec: float = max(
+            5.0, float(getattr(settings, "wake_word_idle_timeout_sec", 30.0))
+        )
+        self._awake: bool = not self._wake_word_enabled
+        self._last_active_ts: float = 0.0
 
         self._stop_event = threading.Event()
         self._resume_event = threading.Event()
@@ -141,6 +153,8 @@ class DesktopVoiceController:
                     "active": self._active,
                     "paused": self._paused,
                     "mic_capturing": self._is_mic_capturing_locked(),
+                    "wake_word_enabled": self._wake_word_enabled,
+                    "awake": self._awake,
                 },
             }
         _broadcast("voice_state", payload)
@@ -208,6 +222,8 @@ class DesktopVoiceController:
                 "voice_session_id": self._voice_session_id,
                 "seq": self._seq,
                 "audio_level": self._last_audio_level if mic_capturing else 0.0,
+                "wake_word_enabled": self._wake_word_enabled,
+                "awake": self._awake,
                 "last_error": self._last_error,
             }
 
@@ -295,9 +311,13 @@ class DesktopVoiceController:
                 self._stt.reset_cancel()
 
             self._active = True
+            self._awake = not self._wake_word_enabled
+            self._last_active_ts = time.monotonic()
             try:
                 self._voice_engine.start_full_duplex()
-                self._voice_engine.set_listening_mode(True)
+                self._voice_engine.set_listening_mode(self._awake)
+                if self._wake_word_enabled:
+                    self._on_voice_state_change(VoiceState.LISTENING, 'Listening for "Hey Luck"...')
             except Exception as exc:
                 self._active = False
                 self._owner_client_id = None
@@ -414,11 +434,35 @@ class DesktopVoiceController:
             if clean_sid:
                 self._session_id = clean_sid
 
-    def interrupt(self) -> dict[str, Any]:
-        """Interrupt active TTS playback immediately."""
+    def set_wake_word_enabled(self, enabled: bool) -> dict[str, Any]:
+        """Enable or disable 'Hey Luck' wake-word gating dynamically."""
         with self._lock:
+            self._wake_word_enabled = bool(enabled)
+            if not self._wake_word_enabled:
+                self._awake = True
+                self._last_active_ts = time.monotonic()
+                if self._voice_engine:
+                    self._voice_engine.set_listening_mode(True)
+                if self._active and not self._paused and self._state == VoiceState.LISTENING:
+                    self._on_voice_state_change(VoiceState.LISTENING, "Listening...")
+            else:
+                self._awake = False
+                if self._voice_engine:
+                    self._voice_engine.set_listening_mode(False)
+                if self._active and not self._paused and self._state == VoiceState.LISTENING:
+                    self._on_voice_state_change(VoiceState.LISTENING, 'Listening for "Hey Luck"...')
+            return self.get_status()
+
+    def interrupt(self) -> dict[str, Any]:
+        """Interrupt active TTS playback immediately and stay awake for the next utterance."""
+        with self._lock:
+            self._interrupt_gen += 1
+            if self._active and not self._paused:
+                self._awake = True
+                self._last_active_ts = time.monotonic()
             if self._voice_engine:
                 try:
+                    self._voice_engine.set_listening_mode(True)
                     self._voice_engine.interrupt_playback()
                 except Exception:
                     pass
@@ -465,6 +509,22 @@ class DesktopVoiceController:
                 self._resume_event.wait(timeout=0.2)
                 continue
 
+            # Return to wake-word standby after inactivity in wake-word mode
+            with self._lock:
+                if (
+                    self._wake_word_enabled
+                    and self._awake
+                    and self._last_active_ts > 0
+                    and (time.monotonic() - self._last_active_ts) > self._wake_idle_timeout_sec
+                    and self._state == VoiceState.LISTENING
+                ):
+                    self._awake = False
+                    if self._voice_engine:
+                        self._voice_engine.set_listening_mode(False)
+                    self._on_voice_state_change(
+                        VoiceState.LISTENING, 'Listening for "Hey Luck"...'
+                    )
+
             try:
                 tracker = LatencyTracker()
                 tracker.start_turn()
@@ -484,8 +544,11 @@ class DesktopVoiceController:
                 with self._lock:
                     if not self._active or self._paused or generation != self._run_generation:
                         continue
+                    wake_enabled = self._wake_word_enabled
+                    currently_awake = self._awake
 
-                if not user_text or not user_text.strip():
+                raw_text = (user_text or "").strip()
+                if not raw_text:
                     continue
 
                 detected_lang = getattr(self._stt, "last_detected_language", None)
@@ -496,11 +559,69 @@ class DesktopVoiceController:
                 ):
                     self._voice_engine.interrupt_playback()
 
+                # Wake-word gating ("Hey Luck")
+                wake_res = self._wake_word_detector.detect(raw_text)
+                if wake_enabled and not currently_awake:
+                    if not wake_res.detected:
+                        logger.info(
+                            "[WAKE] Heard in standby (no 'Hey Luck' match): '%s'", raw_text
+                        )
+                        continue
+                    logger.info(
+                        "[WAKE] Activated by '%s' (command='%s')",
+                        wake_res.wake_phrase,
+                        wake_res.remaining_command,
+                    )
+                    with self._lock:
+                        self._awake = True
+                        self._last_active_ts = time.monotonic()
+                        if self._voice_engine:
+                            self._voice_engine.set_listening_mode(True)
+                    if not wake_res.remaining_command:
+                        self._voice_engine.speak(
+                            "Yes, I'm listening.",
+                            bg=False,
+                            language=detected_lang,
+                        )
+                        with self._lock:
+                            self._last_active_ts = time.monotonic()
+                        continue
+                    command_text = wake_res.remaining_command
+                else:
+                    # Handle voice sleep command when wake-word mode is enabled
+                    if wake_enabled and self._wake_word_detector.is_sleep_command(raw_text):
+                        with self._lock:
+                            self._awake = False
+                            if self._voice_engine:
+                                self._voice_engine.set_listening_mode(False)
+                        self._voice_engine.speak(
+                            "Going to standby. Say Hey Luck whenever you need me.",
+                            bg=False,
+                            language=detected_lang,
+                        )
+                        continue
+                    # Strip leading "Hey Luck" prefix if user repeated it while already awake
+                    command_text = (
+                        wake_res.remaining_command
+                        if wake_res.detected and wake_res.remaining_command
+                        else raw_text
+                    )
+                    with self._lock:
+                        self._last_active_ts = time.monotonic()
+
+                with self._lock:
+                    turn_interrupt_gen = self._interrupt_gen
+                engine_interrupt_gen = (
+                    self._voice_engine.interrupt_generation
+                    if hasattr(self._voice_engine, "interrupt_generation")
+                    else None
+                )
+
                 sid = self._session_id or "default"
                 _broadcast(
                     "transcript_user",
                     {
-                        "text": user_text.strip(),
+                        "text": command_text,
                         "language": detected_lang,
                         "session_id": sid,
                         "voice_session_id": self._voice_session_id,
@@ -510,7 +631,7 @@ class DesktopVoiceController:
 
                 t_llm = time.perf_counter()
                 reply = orchestrator.handle(
-                    user_text.strip(),
+                    command_text,
                     session_id=sid,
                     language=detected_lang,
                     fast_path=True,
@@ -521,6 +642,8 @@ class DesktopVoiceController:
                 with self._lock:
                     if not self._active or generation != self._run_generation:
                         break
+                    interrupted_during_llm = self._interrupt_gen != turn_interrupt_gen
+                    self._last_active_ts = time.monotonic()
 
                 if tools_used:
                     self._voice_engine.set_state(
@@ -528,21 +651,30 @@ class DesktopVoiceController:
                         f"Executed: {', '.join(tools_used)}",
                     )
 
-                viz_intent = detect_visualization_intent(user_text.strip(), reply).model_dump()
+                viz_intent = detect_visualization_intent(command_text, reply).model_dump()
                 _broadcast(
                     "assistant_reply",
                     {
                         "text": reply,
                         "tools_used": tools_used,
                         "session_id": sid,
-                        "user_text": user_text.strip(),
+                        "user_text": command_text,
                         "visualization_intent": viz_intent,
                         "voice_session_id": self._voice_session_id,
                     },
                 )
 
+                if interrupted_during_llm:
+                    logger.info("[BARGE] Skipping TTS for turn interrupted during processing.")
+                    continue
+
                 t_tts = time.perf_counter()
-                self._voice_engine.speak(reply, bg=False, language=detected_lang)
+                speak_kwargs: dict[str, Any] = {"bg": False, "language": detected_lang}
+                if isinstance(engine_interrupt_gen, int):
+                    speak_kwargs["cancel_generation"] = engine_interrupt_gen
+                self._voice_engine.speak(reply, **speak_kwargs)
+                with self._lock:
+                    self._last_active_ts = time.monotonic()
                 tracker.record_first_audio(time.perf_counter() - t_tts)
                 tracker.build_report()
 
@@ -573,7 +705,10 @@ class DesktopVoiceController:
                         and not getattr(self._voice_engine, "has_active_task", False)
                     )
                 if should_listen and self._voice_engine:
-                    self._voice_engine.set_state(VoiceState.LISTENING, "Listening...")
+                    with self._lock:
+                        wake_waiting = self._wake_word_enabled and not self._awake
+                    listen_msg = 'Listening for "Hey Luck"...' if wake_waiting else "Listening..."
+                    self._voice_engine.set_state(VoiceState.LISTENING, listen_msg)
 
 
 _desktop_voice_lock = threading.Lock()

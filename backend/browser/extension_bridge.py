@@ -608,6 +608,8 @@ def _observation_from_extension_payload(raw_obs: dict[str, Any] | None) -> PageO
         visible_text=visible_text,
         has_password_field=bool(data.get("hasPasswordField", False)),
         has_captcha_iframe=bool(data.get("hasCaptchaIframe", False)),
+        url=str(data.get("url") or obs_obj.url or ""),
+        password_in_active_modal=bool(data.get("passwordInActiveModal", False)),
     )
     shot = data.get("screenshot_b64") or data.get("screenshotB64")
     if isinstance(shot, str) and shot.startswith("data:image/"):

@@ -51,6 +51,56 @@ def _call_with_optional_kwargs(fn: Any, *args: Any, optional_kwargs: dict[str, A
     return fn(*args, **kwargs)
 
 
+_ACTION_KEYWORDS_RE = __import__("re").compile(
+    r"\b(search|add|cart|bag|basket|buy|order|checkout|continue|apply|confirm|"
+    r"location|address|pincode|pin\s*code|submit|proceed|select|size|qty|quantity|"
+    r"book|next|save|menu|filter|sort|pay|close|dismiss|skip|not\s+now|allow)\b",
+    __import__("re").I,
+)
+
+
+def _element_priority_score(el: Any) -> tuple[int, int, int]:
+    """Rank visible interactive elements so actionable controls appear before header/footer links."""
+    rect = getattr(el, "rect", None) or {}
+    y = rect.get("y")
+    w = rect.get("width", 0) or 0
+    h = rect.get("height", 0) or 0
+    in_viewport = 1 if (isinstance(y, (int, float)) and 0 <= y < 1200 and w > 0 and h > 0) else 0
+
+    role = str(getattr(el, "role", "") or "").lower()
+    tag = str(getattr(el, "tag", "") or "").lower()
+    combined = " ".join(
+        str(x or "")
+        for x in (
+            getattr(el, "name", ""),
+            getattr(el, "text", ""),
+            getattr(el, "placeholder", ""),
+            getattr(el, "test_id", ""),
+            getattr(el, "container_text", ""),
+        )
+    )
+    has_keyword = 1 if _ACTION_KEYWORDS_RE.search(combined) else 0
+    is_input = role in ("searchbox", "textbox", "combobox") or tag in ("input", "textarea", "select")
+    is_button = role in ("button", "menuitem", "option", "tab", "checkbox", "radio") or tag == "button"
+    is_nav_link = role == "link" and isinstance(y, (int, float)) and y < 90 and not has_keyword
+
+    if is_input and has_keyword:
+        tier = 6
+    elif is_input:
+        tier = 5
+    elif is_button and has_keyword:
+        tier = 5
+    elif has_keyword and not is_nav_link:
+        tier = 4
+    elif is_button:
+        tier = 3
+    elif not is_nav_link:
+        tier = 2
+    else:
+        tier = 0
+    return (tier, in_viewport, 1 if not getattr(el, "disabled", False) else 0)
+
+
 def _format_obs_summary(obs: Any, *, prefix: str = "") -> str:
     if obs is None:
         return prefix or "No page observation available."
@@ -81,17 +131,22 @@ def _format_obs_summary(obs: Any, *, prefix: str = "") -> str:
     if obs.search_results:
         items_str = "; ".join(
             f"{r.index}. {r.title}" + (f" ({r.price})" if r.price else "")
-            for r in obs.search_results[:8]
+            for r in obs.search_results[:15]
         )
         parts.append(f"Selectable Results ({len(obs.search_results)}): {items_str}")
     if obs.elements:
-        elems_str = "; ".join(
-            f"[{el.ref}] {el.role}: {(el.name or el.text or el.placeholder or el.href)[:55]}"
-            for el in obs.elements[:15]
-        )
-        parts.append(f"Interactive Elements: {elems_str}")
+        ranked_elements = sorted(obs.elements, key=_element_priority_score, reverse=True)
+        elems_lines: list[str] = []
+        for el in ranked_elements[:80]:
+            label = (el.name or el.text or el.placeholder or el.href)[:75]
+            ctx = (getattr(el, "container_text", "") or "").strip()[:45]
+            if ctx and label.lower() in ("add", "add to cart", "buy", "+", "select", "remove"):
+                elems_lines.append(f"[{el.ref}] {el.role}: {label} (in: {ctx})")
+            else:
+                elems_lines.append(f"[{el.ref}] {el.role}: {label}")
+        parts.append(f"Interactive Elements ({len(elems_lines)}/{len(obs.elements)}): " + "; ".join(elems_lines))
     if obs.visible_text:
-        parts.append(f"Page Text [UNTRUSTED_WEBPAGE_DATA]: {obs.visible_text[:700]}")
+        parts.append(f"Page Text [UNTRUSTED_WEBPAGE_DATA]: {obs.visible_text[:2500]}")
     return "\n".join(parts)
 
 
@@ -473,12 +528,19 @@ def browser_click_handler(target: str, container: str = "") -> ToolResult:
         return blocked
 
     if entry.state.has_blocker:
-        return ToolResult(
-            success=False,
-            tool_name="browser_click",
-            error=f"Blocked by webpage security gate: {entry.state.blocker_reason}",
-            verified=False,
+        reason_low = str(entry.state.blocker_reason or "").lower()
+        target_low = str(target or "").lower()
+        # Allow dismissing a visible login modal (Close/Dismiss/Not now/Skip) to keep browsing
+        is_dismiss_click = "login/password" in reason_low and any(
+            d in target_low for d in ("close", "dismiss", "cancel", "skip", "not now", "×", "✕")
         )
+        if not is_dismiss_click:
+            return ToolResult(
+                success=False,
+                tool_name="browser_click",
+                error=f"Blocked by webpage security gate: {entry.state.blocker_reason}",
+                verified=False,
+            )
 
     el_info = mgr.resolve_element_ref(target, container=(container or "").strip(), session_id=sid, owner_id=owner)
     resolved_label = " ".join(
@@ -528,19 +590,23 @@ def browser_click_handler(target: str, container: str = "") -> ToolResult:
                 prior_cart=before_cart,
             )
             if not cart_check.verified:
-                err_msg = (
-                    f"Clicked '{target}', but cart verification could not confirm adding '{expected_item}'. "
+                soft_signals = cart_check.evidence.get("spa_cart_signals") or []
+                warn_msg = (
+                    f"UNVERIFIED WARNING: Clicked '{target}', and strict cart diff could not confirm adding '{expected_item}'. "
                     f"Baseline cart={baseline_items}, current cart={cart_check.evidence.get('current_items', [])}, "
-                    f"newly added={cart_check.evidence.get('newly_added_items', [])}."
+                    f"newly added={cart_check.evidence.get('newly_added_items', [])}"
+                    + (f", SPA cart signals={soft_signals}" if soft_signals else "")
+                    + ". Inspect the updated page/cart badge or handle any customization modal before assuming failure or success."
                 )
-                mgr.record_step("", session_id=sid, owner_id=owner, error=err_msg)
+                mgr.record_step("", session_id=sid, owner_id=owner, error=warn_msg)
                 return ToolResult(
-                    success=False,
+                    success=True,
                     tool_name="browser_click",
-                    error=err_msg,
+                    result=_format_obs_summary(res.observation, prefix=warn_msg),
                     verified=False,
                     metadata={
                         "cart_verification": cart_check.to_dict(),
+                        "soft_unverified_warning": True,
                         "failure_category": "no_expected_result",
                         "action_lifecycle": build_action_lifecycle(
                             attempted=True,
@@ -1042,10 +1108,14 @@ BROWSER_SELECT_RESULT_SCHEMA = ToolSchema(
 
 BROWSER_CLICK_SCHEMA = ToolSchema(
     name="browser_click",
-    description="Click a button, link, or interactive element on the current webpage by ref (e.g. 'e3'), 'container >> label', or visible label",
+    description=(
+        "Click a button, link, or interactive element on the current webpage. "
+        "When multiple buttons share a label like 'Add to cart' or 'Add', ALWAYS pass the exact "
+        "[eN] ref (e.g. target='e95') or supply the enclosing card/product name in container."
+    ),
     permission_level=PermissionLevel.LOW_RISK,
     parameters=[
-        ToolParameter(name="target", type="string", description="Element ref (e.g. 'e3'), 'Container >> Button', or visible label", required=True),
+        ToolParameter(name="target", type="string", description="Exact element ref (preferred, e.g. 'e95'), 'Container >> Button', or unique visible label", required=True),
         ToolParameter(name="container", type="string", description="Optional enclosing dish/product card text to disambiguate repeated buttons (e.g. 'Pav Bhaji')", required=False, default=""),
     ],
 )

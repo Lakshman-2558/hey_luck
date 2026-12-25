@@ -1,3 +1,5 @@
-2026/12/16-17:41:59.755 2b0c Reusing MANIFEST D:\Hey Luck\data\browser_profile\local\Default\shared_proto_db\metadata/MANIFEST-000001
-2026/12/16-17:41:59.756 2b0c Recovering log #3
-2026/12/16-17:41:59.756 2b0c Reusing old log D:\Hey Luck\data\browser_profile\local\Default\shared_proto_db\metadata/000003.log 
+2026/12/25-20:27:25.289 4838 Recovering log #33
+2026/12/25-20:27:25.289 4838 Level-0 table #35: started
+2026/12/25-20:27:25.291 4838 Level-0 table #35: 124 bytes OK
+2026/12/25-20:27:25.313 4838 Delete type=0 #33
+2026/12/25-20:27:25.313 4838 Delete type=3 #31

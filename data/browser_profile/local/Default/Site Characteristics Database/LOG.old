@@ -1,3 +1,5 @@
-2026/12/16-17:39:08.357 1c9c Reusing MANIFEST D:\Hey Luck\data\browser_profile\local\Default\Site Characteristics Database/MANIFEST-000001
-2026/12/16-17:39:08.362 1c9c Recovering log #3
-2026/12/16-17:39:08.363 1c9c Reusing old log D:\Hey Luck\data\browser_profile\local\Default\Site Characteristics Database/000003.log 
+2026/12/25-20:22:36.780 3930 Recovering log #25
+2026/12/25-20:22:36.781 3930 Level-0 table #27: started
+2026/12/25-20:22:36.790 3930 Level-0 table #27: 214 bytes OK
+2026/12/25-20:22:36.893 3930 Delete type=0 #25
+2026/12/25-20:22:36.893 3930 Delete type=3 #23

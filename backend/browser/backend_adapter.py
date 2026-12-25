@@ -434,15 +434,36 @@ _DOM_INSPECT_SCRIPT = r"""
     if (searchResults.length >= 15) break;
   }
 
-  // Extract cart / order / form summary if present
+  // Extract cart / bag / basket / checkout summary universally across modern SPAs
   const cartSummary = {};
-  const cartEl = document.querySelector('[data-cart], #cart, .cart, [aria-label*="cart" i], [data-testid*="cart" i]');
+  const cartEl = document.querySelector(
+    '[data-cart], #cart, .cart, [aria-label*="cart" i], [aria-label*="bag" i], [aria-label*="basket" i], ' +
+    '[data-testid*="cart" i], [data-testid*="bag" i], [data-testid*="basket" i], ' +
+    'a[href*="/cart" i], a[href*="/bag" i], a[href*="/basket" i], a[href*="/checkout" i]'
+  );
   if (cartEl && isVisible(cartEl)) {
-    cartSummary.text = cartEl.innerText.replace(/\s+/g, ' ').trim().slice(0, 600);
+    cartSummary.text = (cartEl.innerText || cartEl.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 600);
     const itemEls = cartEl.querySelectorAll('[data-cart-item], .cart-item, li');
     cartSummary.items = Array.from(itemEls).map((x) => x.innerText.replace(/\s+/g, ' ').trim().slice(0, 140)).filter(Boolean).slice(0, 20);
     const totalEl = cartEl.querySelector('[data-cart-total], .cart-total, .total');
     if (totalEl) cartSummary.total = totalEl.innerText.replace(/\s+/g, ' ').trim().slice(0, 60);
+  }
+  const cartSignals = [];
+  const signalRe = /(item\s+added|added\s+to\s+(?:cart|bag|basket)|view\s+cart|go\s+to\s+(?:cart|bag|basket)|proceed\s+to\s+(?:buy|checkout)|subtotal|₹\s?\d|\$\s?\d)/i;
+  for (const cand of document.querySelectorAll('button, a, [role="button"], [role="status"], [role="alert"], [aria-live]')) {
+    if (!isVisible(cand)) continue;
+    const t = ((cand.innerText || '') + ' ' + (cand.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim();
+    if (!t || t.length > 140) continue;
+    if (signalRe.test(t) || /\b(cart|bag|basket)\b/i.test(cand.getAttribute('aria-label') || '')) {
+      cartSignals.push(t.slice(0, 90));
+      if (cartSignals.length >= 8) break;
+    }
+  }
+  if (cartSignals.length) {
+    cartSummary.signals = cartSignals;
+    if (!cartSummary.text) {
+      cartSummary.text = cartSignals.slice(0, 4).join(' | ').slice(0, 600);
+    }
   }
 
   // Detect active modals / dialogs
@@ -498,7 +519,22 @@ _DOM_INSPECT_SCRIPT = r"""
     headings,
   };
 
-  const hasPasswordField = Boolean(document.querySelector('input[type="password"]'));
+  let hasPasswordField = false;
+  let passwordInActiveModal = false;
+  for (const pw of document.querySelectorAll('input[type="password"]')) {
+    if (!pw || pw.disabled) continue;
+    if (pw.offsetParent === null) continue;
+    if (pw.closest('[aria-hidden="true"], [hidden], .hidden')) continue;
+    const st = window.getComputedStyle(pw);
+    if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) continue;
+    const pr = pw.getBoundingClientRect();
+    if (pr.width < 10 || pr.height < 10) continue;
+    hasPasswordField = true;
+    if (pw.closest('[role="dialog"], dialog[open], .modal.show, .modal[aria-hidden="false"]')) {
+      passwordInActiveModal = true;
+    }
+    break;
+  }
   const hasCaptchaIframe = Boolean(
     document.querySelector('iframe[src*="recaptcha" i], iframe[src*="hcaptcha" i], iframe[src*="challenges.cloudflare" i], .g-recaptcha, .h-captcha')
   );
@@ -515,6 +551,7 @@ _DOM_INSPECT_SCRIPT = r"""
     documentInfo,
     modals,
     hasPasswordField,
+    passwordInActiveModal,
     hasCaptchaIframe
   };
 }
@@ -1228,6 +1265,8 @@ class PlaywrightEdgeDriver(BrowserDriver):
             visible_text=visible_clean,
             has_password_field=bool(raw.get("hasPasswordField", False)),
             has_captcha_iframe=bool(raw.get("hasCaptchaIframe", False)),
+            url=str(raw.get("url") or page.url or ""),
+            password_in_active_modal=bool(raw.get("passwordInActiveModal", False)),
         )
 
         modals = [sanitize_web_content(str(m), max_chars=300) for m in (raw.get("modals") or [])]
@@ -1246,6 +1285,10 @@ class PlaywrightEdgeDriver(BrowserDriver):
                 ]
             if raw_cart.get("total"):
                 cart_clean["total"] = sanitize_web_content(str(raw_cart["total"]), max_chars=60)
+            if raw_cart.get("signals"):
+                cart_clean["signals"] = [
+                    sanitize_web_content(str(sg), max_chars=90) for sg in raw_cart["signals"][:8]
+                ]
 
         raw_forms = raw.get("formFields") or {}
         form_clean: dict[str, Any] = {}
@@ -1911,7 +1954,7 @@ class PlaywrightEdgeDriver(BrowserDriver):
                 page.wait_for_load_state("domcontentloaded", timeout=2500)
             except Exception:
                 pass
-            page.wait_for_timeout(180)
+            page.wait_for_timeout(1200)
             # If popup opened, active page may have switched inside _on_popup
             active_page = self._tabs.get(self._active_tab_id or "", page)
             if active_page.is_closed():
@@ -2117,7 +2160,7 @@ class PlaywrightEdgeDriver(BrowserDriver):
                     page.wait_for_load_state("domcontentloaded", timeout=3000)
                 except Exception:
                     pass
-                page.wait_for_timeout(200)
+                page.wait_for_timeout(1200)
             obs = self._inspect_page_on_thread(
                 page,
                 include_screenshot=True,

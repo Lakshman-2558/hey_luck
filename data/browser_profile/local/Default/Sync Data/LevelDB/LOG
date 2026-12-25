@@ -1,3 +1,14 @@
-2026/12/16-17:41:59.214 24c Reusing MANIFEST D:\Hey Luck\data\browser_profile\local\Default\Sync Data\LevelDB/MANIFEST-000001
-2026/12/16-17:41:59.215 24c Recovering log #3
-2026/12/16-17:41:59.217 24c Reusing old log D:\Hey Luck\data\browser_profile\local\Default\Sync Data\LevelDB/000003.log 
+2026/12/25-20:27:24.307 2578 Recovering log #32
+2026/12/25-20:27:24.307 2578 Level-0 table #34: started
+2026/12/25-20:27:24.516 2578 Level-0 table #34: 1126 bytes OK
+2026/12/25-20:27:24.713 2578 Delete type=0 #32
+2026/12/25-20:27:24.733 2578 Delete type=3 #30
+2026/12/25-20:27:24.767 54a0 Compacting 4@0 + 1@1 files
+2026/12/25-20:27:24.848 54a0 Generated table #36@0: 255 keys, 35140 bytes
+2026/12/25-20:27:24.848 54a0 Compacted 4@0 + 1@1 files => 35140 bytes
+2026/12/25-20:27:25.037 54a0 compacted to: files[ 0 1 0 0 0 0 0 ]
+2026/12/25-20:27:25.114 54a0 Delete type=2 #20
+2026/12/25-20:27:25.115 54a0 Delete type=2 #22
+2026/12/25-20:27:25.115 54a0 Delete type=2 #28
+2026/12/25-20:27:25.115 54a0 Delete type=2 #31
+2026/12/25-20:27:25.115 54a0 Delete type=2 #34

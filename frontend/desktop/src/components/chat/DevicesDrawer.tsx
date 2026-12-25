@@ -73,12 +73,12 @@ export const DevicesDrawer: React.FC<DevicesDrawerProps> = ({
         )}
 
         {pairingInfo && (
-          <div className="mb-3 rounded-xl border border-blue-500/35 bg-blue-950/30 p-3 text-xs">
-            <div className="font-semibold text-blue-200">One-Time Pairing Code</div>
-            <div className="mt-1 font-mono text-sm tracking-wider text-white">
+          <div className="mb-3 rounded-xl border border-sky-400/25 bg-sky-400/10 p-3 text-xs">
+            <div className="font-semibold text-sky-200">One-Time Pairing Code</div>
+            <div className="mt-1 font-mono text-sm tracking-wider text-zinc-100">
               {pairingInfo.pairing_code}
             </div>
-            <div className="mt-1 break-all text-[11px] text-slate-400">
+            <div className="mt-1 break-all text-[11px] text-zinc-400">
               {pairingInfo.pairing_url}
             </div>
           </div>
@@ -93,13 +93,13 @@ export const DevicesDrawer: React.FC<DevicesDrawerProps> = ({
             devices.map((d) => (
               <div
                 key={d.device_id}
-                className="flex items-center justify-between gap-3 rounded-xl border border-slate-800/80 bg-slate-900/50 px-3 py-2.5"
+                className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2.5"
               >
                 <div className="flex min-w-0 items-center gap-2.5">
                   {d.device_type === "desktop" ? (
-                    <Laptop className="h-4 w-4 shrink-0 text-blue-400" />
+                    <Laptop className="h-4 w-4 shrink-0 text-zinc-300" />
                   ) : (
-                    <Smartphone className="h-4 w-4 shrink-0 text-violet-400" />
+                    <Smartphone className="h-4 w-4 shrink-0 text-zinc-400" />
                   )}
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">

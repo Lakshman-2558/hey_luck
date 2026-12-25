@@ -7,6 +7,7 @@ VoiceState machine transitions, request ID cancellation, streaming TTS, and Agen
 from __future__ import annotations
 
 import threading
+import time
 from typing import Any, Callable
 
 from backend.agent.agent_orchestrator import AgentOrchestrator
@@ -70,6 +71,9 @@ class RealTimeVoiceEngine:
         self._is_active_listening = False
         self._lock = threading.RLock()
         self._barge_in_triggered = False
+        self._interrupt_gen = 0
+        self._speak_started_at = 0.0
+        self._barge_in_grace_sec = 0.35
 
         # Subscribe to central privacy mode transitions
         try:
@@ -171,9 +175,18 @@ class RealTimeVoiceEngine:
         self._audio_input.stop_listening()
         self.set_state(VoiceState.STOPPING, "Voice engine stopping")
 
+    @property
+    def interrupt_generation(self) -> int:
+        """Monotonic counter incremented on every interrupt_playback() call."""
+        with self._lock:
+            return self._interrupt_gen
+
     def interrupt_playback(self) -> None:
         """Trigger immediate barge-in interruption: halt playback, flush audio queue, and invalidate request ID."""
         old_req = self._audio_queue.active_request_id
+        with self._lock:
+            self._interrupt_gen += 1
+            self._barge_in_triggered = True
         logger.info("[BARGE] triggered")
         logger.info("[TTS] cancel (barge-in interruption)")
         if self._tts_service:
@@ -187,9 +200,6 @@ class RealTimeVoiceEngine:
         new_req = self._audio_queue.start_new_request()
         logger.info("[BARGE-IN] request_id %s -> %s", old_req, new_req)
 
-        with self._lock:
-            self._barge_in_triggered = True
-
         self._task_mgr.cancel_active_task(reason="Interrupted by user.")
         logger.info("[BARGE-IN] clearing queue")
         self._vad.reset()
@@ -200,11 +210,10 @@ class RealTimeVoiceEngine:
 
     def _on_audio_frame_captured(self, pcm_frame: bytes) -> None:
         """Background callback evaluating every PCM audio frame for speech energy and barge-in."""
-        is_playing = (
-            self._audio_queue.is_playing
-            or self.state == VoiceState.SPEAKING
-            or bool(self._tts_service and getattr(self._tts_service, "is_playing", False))
+        audio_actually_playing = self._audio_queue.is_playing or bool(
+            self._tts_service and getattr(self._tts_service, "is_playing", False)
         )
+        is_playing = audio_actually_playing or self.state == VoiceState.SPEAKING
 
         rms = self._vad.compute_rms(pcm_frame)
         if self._on_audio_level:
@@ -217,18 +226,33 @@ class RealTimeVoiceEngine:
         speech_detected = self._vad.is_speech(pcm_frame, speaker_is_playing=is_playing)
 
         if is_playing and self.state == VoiceState.SPEAKING:
-            onset = getattr(self._vad, "_onset_threshold", 300.0)
-            multiplier = getattr(self._vad, "_leakage_multiplier", 1.5)
+            effective_onset = (
+                self._vad.get_effective_onset(speaker_is_playing=is_playing)
+                if hasattr(self._vad, "get_effective_onset")
+                else getattr(self._vad, "_onset_threshold", 300.0)
+            )
             logger.debug(
-                "[VAD] state=SPEAKING rms=%.1f threshold=%.1f speech_detected=%s",
+                "[VAD] state=SPEAKING audio_playing=%s rms=%.1f threshold=%.1f speech_detected=%s",
+                audio_actually_playing,
                 rms,
-                onset * (multiplier if is_playing else 1.0),
+                effective_onset,
                 speech_detected,
             )
 
-        # BARGE-IN DETECTION: User speech detected while assistant is speaking
-        if speech_detected and (self.state == VoiceState.SPEAKING or is_playing) and self.state != VoiceState.INTERRUPTED:
-            logger.info("[BARGE] triggered ([VAD] speech=True during SPEAKING rms=%.1f)", rms)
+        # BARGE-IN DETECTION: Only auto-interrupt once audio is ACTUALLY playing
+        # and past the brief speaker-attack grace window so full sentences are never cut off
+        # during silent TTS synthesis or initial speaker echo.
+        past_grace = (
+            self._speak_started_at <= 0.0
+            or (time.monotonic() - self._speak_started_at) >= self._barge_in_grace_sec
+        )
+        if (
+            speech_detected
+            and audio_actually_playing
+            and past_grace
+            and self.state != VoiceState.INTERRUPTED
+        ):
+            logger.info("[BARGE] triggered ([VAD] speech=True during active playback rms=%.1f)", rms)
             self.interrupt_playback()
 
     def speak(
@@ -238,6 +262,7 @@ class RealTimeVoiceEngine:
         bg: bool = True,
         language: str | None = None,
         wait_for_task: bool = False,
+        cancel_generation: int | None = None,
     ) -> None:
         """Authoritative text-to-speech output: Speaks response while enabling full-duplex barge-in monitoring."""
         def _finish_speak_state() -> None:
@@ -251,15 +276,26 @@ class RealTimeVoiceEngine:
             _finish_speak_state()
             return
 
+        if cancel_generation is not None and self.interrupt_generation != cancel_generation:
+            logger.info("[TTS] skipped stale speak() — interrupted before playback")
+            _finish_speak_state()
+            return
+
         if self._tts_service:
             # Clear leftover VAD speech state and any stale barge-in flag from the prior user turn
             # so silence/trailing frames cannot cancel TTS before playback begins.
             self._vad.reset()
             with self._lock:
                 self._barge_in_triggered = False
+                self._speak_started_at = time.monotonic()
             self.set_state(VoiceState.SPEAKING, "Speaking response")
             logger.info("[TTS] start (chars=%d, lang=%s)", len(cleaned), language)
-            tts_kwargs = {"language": language} if language is not None else {}
+            tts_kwargs: dict[str, Any] = {}
+            if language is not None:
+                tts_kwargs["language"] = language
+            tts_cancel_gen = getattr(self._tts_service, "cancel_generation", None)
+            if isinstance(tts_cancel_gen, int):
+                tts_kwargs["cancel_generation"] = tts_cancel_gen
             if bg:
                 def _bg_speak() -> None:
                     try:
@@ -326,11 +362,20 @@ class RealTimeVoiceEngine:
             res["wake_phrase"] = res_wake.wake_phrase
             return res
 
-        greeting = "Hi! How can I help you?"
-        res = self.process_turn(greeting, session_id=session_id, enable_tts=enable_tts)
-        res["wake_word_detected"] = True
-        res["wake_phrase"] = res_wake.wake_phrase
-        return res
+        greeting = "Yes, I'm listening. How can I help you?"
+        if enable_tts:
+            self.speak(greeting, bg=False)
+        else:
+            self.set_state(VoiceState.LISTENING, "Listening...")
+        return {
+            "user_text": cleaned,
+            "response_text": greeting,
+            "request_id": self._audio_queue.active_request_id,
+            "status": "woken",
+            "wake_word_detected": True,
+            "wake_phrase": res_wake.wake_phrase,
+            "audio_chunks_sent": 0,
+        }
 
     def process_turn(
         self,
