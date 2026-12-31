@@ -62,3 +62,5 @@ frontend/desktop/src-tauri/target/
 frontend/desktop/dist/
 .npm-cache/
 
+# Local persistent Edge browser profile (cookies, history, autofill)
+data/browser_profile/

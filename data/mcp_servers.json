@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "fellowship": {
+      "transport": "http",
+      "url": "https://fellowship.sites.openaifoundation.org/external/mcp",
+      "enabled": true,
+      "timeout_seconds": 20
+    }
+  }
+}

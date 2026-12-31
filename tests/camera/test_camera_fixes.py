@@ -180,6 +180,32 @@ class CameraFixesTests(unittest.TestCase):
         # Camera is still active, not repeatedly cycled
         self.assertTrue(self.camera_service.is_active)
 
+    def test_multilingual_transliterated_confirmation_starts_camera(self) -> None:
+        """Saying Telugu transliterated 'కంటిన్యూ' ('continue') resolves pending start_camera confirmation."""
+        mock_provider = MockVisionAIProvider()
+        registry = register_default_tools(ToolRegistry())
+        executor = ToolExecutor(registry=registry)
+
+        orchestrator = ChatOrchestrator(
+            ai_provider=mock_provider,
+            tool_registry=registry,
+            tool_executor=executor,
+        )
+        self.assertTrue(ChatOrchestrator._is_affirmative_text("కంటిన్యూ"))
+        self.assertTrue(ChatOrchestrator._is_affirmative_text("ఓకే"))
+        self.assertTrue(ChatOrchestrator._is_affirmative_text("कंटिन्यू"))
+        self.assertTrue(ChatOrchestrator._is_negative_text("క్యాన్సిల్"))
+
+        orchestrator._pending_confirmation = {
+            "tool_name": "start_camera",
+            "arguments": {},
+            "session_id": "test_session_te",
+        }
+        reply = orchestrator.handle("కంటిన్యూ", session_id="test_session_te")
+        self.assertIn("Camera started successfully", reply)
+        self.assertTrue(self.camera_service.is_active)
+        self.assertIsNone(orchestrator.pending_confirmation)
+
     def test_conversational_cancellation_clears_pending_confirmation(self) -> None:
         """When user answers 'no' / 'cancel', pending confirmation is cancelled without starting camera."""
         mock_provider = MockVisionAIProvider()
@@ -336,6 +362,42 @@ class CameraFixesTests(unittest.TestCase):
         self.assertEqual(obs.status, "blackout")
         self.assertTrue(obs.is_blackout)
         self.assertIn("BLACKOUT", obs.error)
+
+    def test_camera_tools_broadcast_camera_state_and_release_endpoint(self) -> None:
+        """handle_start_camera / handle_stop_camera emit camera_state WS events and release frees lock."""
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+
+        from backend.main import app
+        from backend.security import get_token_manager
+        from backend.tools.tools.camera_tools import handle_start_camera, handle_stop_camera
+
+        emitted: list[tuple[str, dict]] = []
+        with patch(
+            "backend.api.routes.stream.broadcast_event_sync",
+            side_effect=lambda evt, payload: emitted.append((evt, payload)),
+        ):
+            start_res = handle_start_camera()
+            self.assertTrue(start_res.success)
+            self.assertTrue(start_res.verified)
+            self.assertEqual(emitted[-1][0], "camera_state")
+            self.assertTrue(emitted[-1][1]["active"])
+            self.assertEqual(emitted[-1][1]["state"], "ACTIVE")
+
+            # Release endpoint frees active backend camera lock without failing
+            token, _ = get_token_manager().issue_token(subject="desktop", scope="desktop", owner="local")
+            client = TestClient(app, headers={"Authorization": f"Bearer {token}"})
+            rel_resp = client.post("/api/v1/mobile/camera/release")
+            self.assertEqual(rel_resp.status_code, 200)
+            self.assertTrue(rel_resp.json()["released"])
+            self.assertFalse(self.camera_service.is_active)
+
+            # Start again and stop cleanly via tool -> broadcasts active=False
+            handle_start_camera()
+            stop_res = handle_stop_camera()
+            self.assertTrue(stop_res.success)
+            self.assertEqual(emitted[-1][0], "camera_state")
+            self.assertFalse(emitted[-1][1]["active"])
 
 
 if __name__ == "__main__":

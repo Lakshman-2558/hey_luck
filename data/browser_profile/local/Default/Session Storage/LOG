@@ -1,22 +1,2 @@
-2026/12/25-20:27:26.373 2b0 Recovering log #6
-2026/12/25-20:27:26.376 2b0 Level-0 table #8: started
-2026/12/25-20:27:26.396 2b0 Level-0 table #8: 12131 bytes OK
-2026/12/25-20:27:26.429 2b0 Delete type=0 #6
-2026/12/25-20:27:26.429 2b0 Delete type=3 #4
-2026/12/25-20:28:26.441 113c Level-0 table #11: started
-2026/12/25-20:28:26.446 113c Level-0 table #11: 21785 bytes OK
-2026/12/25-20:28:26.448 113c Delete type=0 #9
-2026/12/25-20:29:34.292 113c Level-0 table #13: started
-2026/12/25-20:29:34.296 113c Level-0 table #13: 31093 bytes OK
-2026/12/25-20:29:34.298 113c Delete type=0 #10
-2026/12/25-20:29:34.299 113c Compacting 4@0 + 0@1 files
-2026/12/25-20:29:34.304 113c Generated table #14@0: 66 keys, 59293 bytes
-2026/12/25-20:29:34.304 113c Compacted 4@0 + 0@1 files => 59293 bytes
-2026/12/25-20:29:34.306 113c compacted to: files[ 0 1 0 0 0 0 0 ]
-2026/12/25-20:29:34.307 113c Delete type=2 #5
-2026/12/25-20:29:34.307 113c Delete type=2 #8
-2026/12/25-20:29:34.307 113c Delete type=2 #11
-2026/12/25-20:29:34.307 113c Delete type=2 #13
-2026/12/25-20:33:26.438 113c Level-0 table #16: started
-2026/12/25-20:33:26.444 113c Level-0 table #16: 29228 bytes OK
-2026/12/25-20:33:26.447 113c Delete type=0 #12
+2026/12/31-09:30:35.753 1c14 Creating DB D:\Hey Luck\data\browser_profile\local\Default\Session Storage since it was missing.
+2026/12/31-09:30:36.086 1c14 Delete type=3 #1

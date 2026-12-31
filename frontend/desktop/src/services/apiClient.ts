@@ -416,6 +416,25 @@ export class DesktopAPIClient {
     );
   }
 
+  async releaseBackendCamera(): Promise<void> {
+    await this.requestJson<{ released?: boolean }>(
+      "POST",
+      "/api/v1/mobile/camera/release",
+      {}
+    ).catch(() => undefined);
+  }
+
+  async submitLiveCameraFrame(requestId: string, frameDataUrl: string): Promise<void> {
+    await this.requestJson<{ delivered?: boolean }>(
+      "POST",
+      "/api/v1/mobile/camera/frame",
+      {
+        request_id: requestId,
+        frame: frameDataUrl,
+      }
+    ).catch(() => undefined);
+  }
+
   async listSessions(includeArchived = false): Promise<SessionSummary[]> {
     return this.requestJson<SessionSummary[]>(
       "GET",
@@ -427,8 +446,18 @@ export class DesktopAPIClient {
     return this.requestJson<SessionSummary[]>("GET", "/api/v1/sessions/archived?limit=50");
   }
 
-  async createSession(title = "Desktop Session"): Promise<SessionSummary> {
-    return this.requestJson<SessionSummary>("POST", "/api/v1/sessions", { title });
+  async createSession(
+    title = "Desktop Session",
+    options?: { previousSessionId?: string | null; resetBrowserState?: boolean }
+  ): Promise<SessionSummary> {
+    const payload: Record<string, unknown> = { title };
+    if (options?.previousSessionId) {
+      payload.previous_session_id = options.previousSessionId;
+    }
+    if (options?.resetBrowserState) {
+      payload.reset_browser_state = true;
+    }
+    return this.requestJson<SessionSummary>("POST", "/api/v1/sessions", payload);
   }
 
   async getSession(sessionId: string): Promise<SessionDetail> {

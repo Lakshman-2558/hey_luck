@@ -34,6 +34,9 @@ interface LeftStageProps {
   onToggleCamera?: () => void;
   onCloseCamera?: () => void;
   onCaptureCameraFrame?: (frameDataUrl: string, prompt?: string) => void;
+  onRequestCameraRelease?: () => Promise<void> | void;
+  captureRequestId?: string | null;
+  onFulfillCaptureRequest?: (requestId: string, frameDataUrl: string) => void;
   visualizationOpen: boolean;
   visualizationSpec: VisualizationSpec | null;
   visualizationLoading: boolean;
@@ -83,6 +86,9 @@ export const LeftStage: React.FC<LeftStageProps> = ({
   onToggleCamera,
   onCloseCamera,
   onCaptureCameraFrame,
+  onRequestCameraRelease,
+  captureRequestId = null,
+  onFulfillCaptureRequest,
   visualizationOpen,
   visualizationSpec,
   visualizationLoading,
@@ -256,6 +262,14 @@ export const LeftStage: React.FC<LeftStageProps> = ({
 
       {/* Non-destructive Layered Hero Stage Container */}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        {/* Acoustic Core radial bloom behind the orb */}
+        <div
+          aria-hidden="true"
+          className={`orb-core-bloom pointer-events-none absolute inset-0 z-0 transition-opacity duration-700 ${
+            activeStage === "orb" ? "opacity-100" : "opacity-25"
+          }`}
+        />
+
         {/* Layer 1: Precision Orb Layer (stays mounted and smoothly blurs/scales away) */}
         <div
           data-testid="orb-stage"
@@ -280,7 +294,7 @@ export const LeftStage: React.FC<LeftStageProps> = ({
             />
 
             {/* Single Clean Mic & Wake Word Control Bar */}
-            <div className="mt-4 flex w-full max-w-[340px] flex-wrap items-center justify-center gap-2 border-t border-white/[0.08] pt-3.5 text-center">
+            <div className="mt-4 flex w-full max-w-[340px] flex-wrap items-center justify-center gap-2 border-t border-[rgba(125,211,252,0.12)] pt-3.5 text-center">
             <button
               type="button"
               data-testid="orb-mic-toggle"
@@ -448,6 +462,9 @@ export const LeftStage: React.FC<LeftStageProps> = ({
                 analyzing={cameraAnalyzing}
                 isBlackout={isBlackout}
                 onCapture={(frame, prompt) => onCaptureCameraFrame?.(frame, prompt)}
+                onRequestHardwareRelease={onRequestCameraRelease}
+                captureRequestId={captureRequestId}
+                onFulfillCaptureRequest={onFulfillCaptureRequest}
               />
             </motion.div>
           )}
@@ -487,6 +504,12 @@ export const LeftStage: React.FC<LeftStageProps> = ({
           )}
         </AnimatePresence>
       </div>
+
+      {/* Bottom-edge horizontal specular reflection sweep */}
+      <div
+        aria-hidden="true"
+        className="stage-bottom-sweep pointer-events-none absolute inset-x-0 bottom-0 z-20 h-px"
+      />
     </section>
   );
 };

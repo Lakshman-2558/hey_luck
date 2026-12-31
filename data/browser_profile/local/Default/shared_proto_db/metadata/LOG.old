@@ -1,5 +1,5 @@
-2026/12/25-20:22:37.905 5bec Recovering log #30
-2026/12/25-20:22:37.907 5bec Level-0 table #32: started
-2026/12/25-20:22:37.916 5bec Level-0 table #32: 124 bytes OK
-2026/12/25-20:22:37.948 5bec Delete type=0 #30
-2026/12/25-20:22:37.948 5bec Delete type=3 #28
+2026/12/31-09:21:25.354 6494 Recovering log #78
+2026/12/31-09:21:25.354 6494 Level-0 table #81: started
+2026/12/31-09:21:25.360 6494 Level-0 table #81: 124 bytes OK
+2026/12/31-09:21:25.382 6494 Delete type=0 #78
+2026/12/31-09:21:25.382 6494 Delete type=3 #76

@@ -316,6 +316,18 @@ export type WsServerEvent =
     }
   | { type: "notification"; title: string; message: string }
   | {
+      type: "camera_state";
+      state: string;
+      active: boolean;
+      device?: Record<string, unknown> | null;
+      source?: string;
+    }
+  | {
+      type: "camera_capture_request";
+      request_id: string;
+      session_id?: string | null;
+    }
+  | {
       type: "browser_state";
       browser_state: BrowserTaskState | null;
       session_id?: string;

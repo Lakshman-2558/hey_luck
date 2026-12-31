@@ -1989,6 +1989,44 @@ class BrowserSessionManager:
                 }
                 return st.model_copy(deep=True), report
 
+    def reset_goal_state(
+        self,
+        *,
+        session_id: str | None = None,
+        owner_id: str | None = None,
+    ) -> bool:
+        """Clear cached browser goal, search query, and confirmation state for a fresh session."""
+        key = self._key(session_id, owner_id)
+        with self._lock:
+            entry = self._sessions.get(key)
+        if entry is None:
+            return False
+        with entry.lock:
+            st = entry.state
+            st.original_goal = ""
+            st.latest_instruction = ""
+            st.last_search_query = ""
+            st.requested_items = []
+            st.requested_entities = []
+            st.search_results = []
+            st.selected_options = {}
+            st.cart_or_form_state = {}
+            if isinstance(st.domain_context, dict):
+                st.domain_context.pop("transactional_context", None)
+                st.domain_context.clear()
+            st.pending_confirmation = None
+            st.clarification_question = None
+            st.final_outcome = None
+            st.status = BrowserTaskStatus.IDLE
+            st.touch()
+            if self._repo is not None:
+                try:
+                    self._repo.upsert_browser_session(st.model_dump(mode="json"))
+                except Exception:
+                    pass
+        _broadcast_browser_state(entry.state)
+        return True
+
     def close_session(
         self,
         *,

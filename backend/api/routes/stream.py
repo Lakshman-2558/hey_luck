@@ -165,6 +165,23 @@ async def websocket_stream_endpoint(websocket: WebSocket) -> None:
         "platform": pm.platform_type.value,
     }
     await websocket.send_text(json.dumps(initial_event))
+    try:
+        from backend.tools.tools.camera_tools import get_camera_service
+
+        cam_svc = get_camera_service()
+        if cam_svc.is_active and not sec.is_blackout:
+            await websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "camera_state",
+                        "state": cam_svc.state.value,
+                        "active": True,
+                        "source": "sync",
+                    }
+                )
+            )
+    except Exception:
+        pass
 
     # Callback queue to send outbound events from background threads safely
     outbound_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()

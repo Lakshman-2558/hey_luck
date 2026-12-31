@@ -84,7 +84,7 @@ function createMockClient(overrides: Partial<DesktopAPIClient> = {}): DesktopAPI
 describe("Hey Luck Desktop UI & Lifecycle", () => {
   it("renders two-panel layout with single orb label, single mic toggle, and no redundant subtitles", async () => {
     const client = createMockClient();
-    render(<App client={client} disableWebSocket />);
+    render(<App client={client} disableWebSocket autoStartMic={false} />);
 
     expect(await screen.findByTestId("orb-stage")).toBeInTheDocument();
     expect(screen.getByTestId("conversation-panel")).toBeInTheDocument();
@@ -100,7 +100,7 @@ describe("Hey Luck Desktop UI & Lifecycle", () => {
 
   it("minimizes to Floating Audio Bar and expands back to Bento Command Deck", async () => {
     const client = createMockClient();
-    render(<App client={client} disableWebSocket />);
+    render(<App client={client} disableWebSocket autoStartMic={false} />);
 
     const minBtn = await screen.findByTestId("minimize-dashboard-btn");
     fireEvent.click(minBtn);
@@ -188,7 +188,7 @@ describe("Hey Luck Desktop UI & Lifecycle", () => {
 
   it("streams assistant response progressively and stays in Ready without faking Listening", async () => {
     const client = createMockClient();
-    render(<App client={client} disableWebSocket />);
+    render(<App client={client} disableWebSocket autoStartMic={false} />);
 
     const input = await screen.findByLabelText("Message Hey Luck");
     fireEvent.change(input, { target: { value: "Hello Hey Luck" } });
@@ -299,7 +299,7 @@ describe("Hey Luck Desktop UI & Lifecycle", () => {
 
   it("starts and stops real backend mic session and triggers keepalive stop on window close", async () => {
     const client = createMockClient();
-    render(<App client={client} disableWebSocket />);
+    render(<App client={client} disableWebSocket autoStartMic={false} />);
 
     const micBtn = await screen.findByLabelText("Start microphone");
     fireEvent.click(micBtn);
@@ -454,6 +454,224 @@ describe("Hey Luck Desktop UI & Lifecycle", () => {
     } finally {
       vi.unstubAllGlobals();
       vi.useRealTimers();
+    }
+  });
+
+  it("strips raw fenced svg and mermaid blocks from chat bubble once displayed on Visualization Stage", async () => {
+    const sampleReply =
+      "Here is the visual:\n\n```mermaid\nflowchart TD\nA --> B\n```\n\n```svg\n<svg><circle r='10'/></svg>\n```\n\nDone!";
+    const client = createMockClient({
+      chatStream: vi.fn().mockImplementation(async (_req, onChunk) => {
+        onChunk(sampleReply, sampleReply);
+        return { fullText: sampleReply, sessionId: "sess-1" };
+      }),
+      detectVisualization: vi.fn().mockResolvedValue({
+        requested: true,
+        kind: "diagram",
+        reason: "Contains diagram",
+        confidence: 0.95,
+      }),
+      generateVisualization: vi.fn().mockResolvedValue({
+        id: "viz_clean_1",
+        title: "Clean Visual",
+        subtitle: "Generated via Pollinations.ai",
+        type: "image",
+        kind: "image",
+        image_url: "data:image/jpeg;base64,/9j/4AAQ",
+        source: "pollinations",
+      }),
+    });
+
+    render(<App client={client} disableWebSocket />);
+    const input = await screen.findByLabelText("Message Hey Luck");
+    fireEvent.change(input, { target: { value: "Generate an image of a sunset" } });
+    fireEvent.click(screen.getByLabelText("Send message"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("visualization-workspace")).toBeInTheDocument();
+      const assistantBubbles = screen.getAllByTestId("message-assistant");
+      const lastText = assistantBubbles[assistantBubbles.length - 1].textContent || "";
+      expect(lastText).toContain("Here is the visual:");
+      expect(lastText).toContain("Done!");
+      expect(lastText).not.toContain("flowchart TD");
+      expect(lastText).not.toContain("<svg>");
+    });
+  });
+
+  it("auto-starts mic on desktop launch for wake word, and skips auto-start in BLACKOUT", async () => {
+    const startVoice = vi.fn().mockResolvedValue({
+      active: true,
+      paused: false,
+      mic_capturing: true,
+      wake_word_enabled: true,
+      awake: false,
+      state: "IDLE",
+      message: 'Offline wake-word standby ("Hey Luck")',
+      voice_session_id: "vs_auto",
+      seq: 2,
+      audio_level: 0,
+    });
+    const clientNormal = createMockClient({ startVoice });
+    const { unmount } = render(<App client={clientNormal} disableWebSocket />);
+
+    await waitFor(() => {
+      expect(startVoice).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("orb-mic-toggle")).toHaveTextContent("Mic On");
+    });
+    unmount();
+
+    const startVoiceBlackout = vi.fn();
+    const clientBlackout = createMockClient({
+      getHealth: vi.fn().mockResolvedValue({ status: "ok", privacy_mode: "BLACKOUT" }),
+      startVoice: startVoiceBlackout,
+    });
+    render(<App client={clientBlackout} disableWebSocket />);
+    expect(await screen.findByTestId("connection-badge")).toHaveTextContent("Connected");
+    expect(startVoiceBlackout).not.toHaveBeenCalled();
+  });
+
+  it("opens and closes Live Vision camera stage on backend camera_state WebSocket events", async () => {
+    const stopTrack = vi.fn();
+    const fakeStream = { getTracks: () => [{ stop: stopTrack }] } as unknown as MediaStream;
+    const origMediaDevices = navigator.mediaDevices;
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia: vi.fn().mockResolvedValue(fakeStream) },
+    });
+
+    let capturedOnMessage: ((evt: MessageEvent) => void) | null = null;
+    class FakeWebSocket {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onclose: ((e: CloseEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onmessage: ((e: MessageEvent) => void) | null = null;
+      close = vi.fn();
+      send = vi.fn();
+      constructor() {
+        setTimeout(() => {
+          capturedOnMessage = this.onmessage;
+          this.onopen?.();
+        }, 0);
+      }
+    }
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+
+    try {
+      const client = createMockClient();
+      render(<App client={client} autoStartMic={false} />);
+      await waitFor(() => expect(capturedOnMessage).not.toBeNull());
+
+      act(() => {
+        capturedOnMessage?.({
+          data: JSON.stringify({
+            type: "camera_state",
+            state: "ACTIVE",
+            active: true,
+            source: "tool",
+          }),
+        } as MessageEvent);
+      });
+      expect(await screen.findByTestId("camera-workspace")).toBeInTheDocument();
+
+      act(() => {
+        capturedOnMessage?.({
+          data: JSON.stringify({
+            type: "camera_state",
+            state: "STOPPED",
+            active: false,
+            source: "tool",
+          }),
+        } as MessageEvent);
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId("camera-workspace")).not.toBeInTheDocument();
+        expect(stopTrack).toHaveBeenCalledTimes(1);
+      });
+    } finally {
+      vi.unstubAllGlobals();
+      Object.defineProperty(navigator, "mediaDevices", {
+        configurable: true,
+        value: origMediaDevices,
+      });
+    }
+  });
+
+  it("fulfills backend camera_capture_request WebSocket events directly from Live Vision", async () => {
+    const stopTrack = vi.fn();
+    const fakeStream = { getTracks: () => [{ stop: stopTrack }] } as unknown as MediaStream;
+    const origMediaDevices = navigator.mediaDevices;
+    const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia: vi.fn().mockResolvedValue(fakeStream) },
+    });
+    HTMLCanvasElement.prototype.toDataURL = vi
+      .fn()
+      .mockReturnValue("data:image/jpeg;base64,/9j/liveframe");
+    HTMLCanvasElement.prototype.getContext = vi
+      .fn()
+      .mockReturnValue({ drawImage: vi.fn() }) as unknown as typeof origGetContext;
+
+    const submitLiveCameraFrame = vi.fn().mockResolvedValue(undefined);
+    let capturedOnMessage: ((evt: MessageEvent) => void) | null = null;
+    class FakeWebSocket {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onclose: ((e: CloseEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onmessage: ((e: MessageEvent) => void) | null = null;
+      close = vi.fn();
+      send = vi.fn();
+      constructor() {
+        setTimeout(() => {
+          capturedOnMessage = this.onmessage;
+          this.onopen?.();
+        }, 0);
+      }
+    }
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+
+    try {
+      const client = createMockClient({
+        submitLiveCameraFrame,
+      } as Partial<DesktopAPIClient>);
+      render(<App client={client} autoStartMic={false} />);
+      await waitFor(() => expect(capturedOnMessage).not.toBeNull());
+
+      act(() => {
+        capturedOnMessage?.({
+          data: JSON.stringify({
+            type: "camera_capture_request",
+            request_id: "camreq_test_1",
+          }),
+        } as MessageEvent);
+      });
+
+      expect(await screen.findByTestId("camera-workspace")).toBeInTheDocument();
+      await waitFor(() => {
+        expect(submitLiveCameraFrame).toHaveBeenCalledWith(
+          "camreq_test_1",
+          "data:image/jpeg;base64,/9j/liveframe"
+        );
+      });
+    } finally {
+      vi.unstubAllGlobals();
+      Object.defineProperty(navigator, "mediaDevices", {
+        configurable: true,
+        value: origMediaDevices,
+      });
+      HTMLCanvasElement.prototype.toDataURL = origToDataURL;
+      HTMLCanvasElement.prototype.getContext = origGetContext;
     }
   });
 });

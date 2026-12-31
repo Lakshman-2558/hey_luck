@@ -1,5 +1,5 @@
-2026/12/25-20:27:25.289 4838 Recovering log #33
-2026/12/25-20:27:25.289 4838 Level-0 table #35: started
-2026/12/25-20:27:25.291 4838 Level-0 table #35: 124 bytes OK
-2026/12/25-20:27:25.313 4838 Delete type=0 #33
-2026/12/25-20:27:25.313 4838 Delete type=3 #31
+2026/12/31-09:30:32.686 5fbc Recovering log #82
+2026/12/31-09:30:32.687 5fbc Level-0 table #84: started
+2026/12/31-09:30:32.694 5fbc Level-0 table #84: 124 bytes OK
+2026/12/31-09:30:32.722 5fbc Delete type=0 #82
+2026/12/31-09:30:32.722 5fbc Delete type=3 #80

@@ -22,7 +22,12 @@ from backend.voice.desktop_voice_session import (
 from backend.voice.vad import VoiceActivityDetector
 from backend.voice.voice_engine import RealTimeVoiceEngine
 from backend.voice.voice_state import VoiceState
-from backend.voice.wake_word import WakeWordDetector
+from backend.voice.wake_word import (
+    DEFAULT_OWW_MODEL_FALLBACK,
+    OpenWakeWordWorker,
+    WakeWordDetector,
+    resolve_wake_word_model,
+)
 from frontend.services.tts_service import TTSService
 
 
@@ -217,3 +222,112 @@ class TestDesktopVoiceWakeWordAndInterruptAPI:
         assert resp_off.status_code == 200
         assert resp_off.json()["wake_word_enabled"] is False
         assert resp_off.json()["awake"] is True
+
+
+class TestOpenWakeWordWorker:
+    def test_resolve_wake_word_model_custom_path_and_fallback(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        custom_model = tmp_path / "hey_luck.onnx"
+        custom_model.write_bytes(b"fake-onnx")
+        monkeypatch.setenv("WAKE_WORD_MODEL_PATH", str(custom_model))
+        models, is_custom = resolve_wake_word_model()
+        assert is_custom is True
+        assert models == [str(custom_model)]
+
+        monkeypatch.setenv("WAKE_WORD_MODEL_PATH", str(tmp_path / "missing.onnx"))
+        models_fb, is_custom_fb = resolve_wake_word_model()
+        assert is_custom_fb is False
+        assert models_fb == [DEFAULT_OWW_MODEL_FALLBACK]
+
+    def test_threshold_and_cooldown_debounce_prevent_double_trigger(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake_now = [10.0]
+        monkeypatch.setattr("backend.voice.wake_word.time.monotonic", lambda: fake_now[0])
+
+        class _FakeModel:
+            def __init__(self, scores: list[float]) -> None:
+                self._scores = list(scores)
+                self.reset_calls = 0
+
+            def predict(self, _chunk):
+                return {"hey_luck": self._scores.pop(0)}
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+        events: list[tuple[str, float]] = []
+        fake_model = _FakeModel([0.35, 0.72, 0.85, 0.80])
+        worker = OpenWakeWordWorker(
+            on_detected=lambda name, score: events.append((name, score)),
+            threshold=0.5,
+            cooldown_sec=2.0,
+            model=fake_model,
+        )
+
+        # Below threshold
+        assert worker.process_audio_chunk(b"")[0] is False
+        # Crosses threshold -> triggers
+        assert worker.process_audio_chunk(b"")[0] is True
+        # Within 2.0s cooldown -> debounced
+        fake_now[0] = 11.2
+        assert worker.process_audio_chunk(b"")[0] is False
+        # Past cooldown -> triggers again
+        fake_now[0] = 12.5
+        assert worker.process_audio_chunk(b"")[0] is True
+
+        assert len(events) == 2
+        assert events[0][0] == "hey_luck"
+        assert fake_model.reset_calls == 2
+
+    def test_blackout_blocks_offline_wake_word_start(self) -> None:
+        from backend.security import PrivacyBlackoutError, PrivacyMode, get_security_manager
+
+        sec = get_security_manager()
+        prev = sec.privacy_mode
+        try:
+            sec.set_privacy_mode(PrivacyMode.BLACKOUT)
+            worker = OpenWakeWordWorker(on_detected=lambda _n, _s: None)
+            with pytest.raises(PrivacyBlackoutError):
+                worker.start()
+        finally:
+            sec.set_privacy_mode(prev)
+
+    def test_desktop_controller_offline_wake_handoff_emits_listening(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        emitted: list[tuple[str, dict]] = []
+        monkeypatch.setattr(
+            "backend.voice.desktop_voice_session._broadcast",
+            lambda event_type, payload: emitted.append((event_type, payload)),
+        )
+
+        ctrl = DesktopVoiceController()
+        ctrl._stt = MagicMock()
+        ctrl._tts = MagicMock()
+        ctrl._voice_engine = MagicMock()
+        ctrl._active = True
+        ctrl._paused = False
+        ctrl._wake_word_enabled = True
+        ctrl._awake = False
+        ctrl._using_offline_wake_word = True
+        ctrl._awake_event.clear()
+        fake_worker = MagicMock()
+        ctrl._wake_word_worker = fake_worker
+
+        ctrl._on_offline_wake_detected("hey_luck", 0.88)
+
+        assert ctrl._awake is True
+        assert ctrl._awake_event.is_set() is True
+        fake_worker.stop.assert_called_once()
+        ctrl._voice_engine.start_full_duplex.assert_called_once()
+        ctrl._voice_engine.set_listening_mode.assert_called_with(True)
+        voice_states = [p for t, p in emitted if t == "voice_state"]
+        assert len(voice_states) == 1
+        assert voice_states[0]["state"] == VoiceState.LISTENING.value
+
+        # Disabling wake word stops the offline worker
+        ctrl.set_wake_word_enabled(False)
+        assert ctrl._using_offline_wake_word is False
+        assert fake_worker.stop.call_count >= 2

@@ -24,7 +24,7 @@ from backend.security import PrivacyBlackoutError, get_security_manager
 from backend.services.visualization_service import detect_visualization_intent
 from backend.voice.latency_tracker import LatencyTracker
 from backend.voice.voice_state import VoiceState
-from backend.voice.wake_word import WakeWordDetector
+from backend.voice.wake_word import OpenWakeWordWorker, WakeWordDetector
 
 logger = get_logger(__name__)
 
@@ -70,6 +70,11 @@ class DesktopVoiceController:
         )
         self._awake: bool = not self._wake_word_enabled
         self._last_active_ts: float = 0.0
+        self._wake_word_worker: OpenWakeWordWorker | None = None
+        self._using_offline_wake_word: bool = False
+        self._awake_event = threading.Event()
+        if self._awake:
+            self._awake_event.set()
 
         self._stop_event = threading.Event()
         self._resume_event = threading.Event()
@@ -119,9 +124,74 @@ class DesktopVoiceController:
         self._seq += 1
         return self._seq
 
+    def _start_offline_wake_word_locked(self) -> bool:
+        """Start the lightweight offline openWakeWord worker when in wake-word standby."""
+        if not self._active or self._paused or not self._wake_word_enabled or self._awake:
+            return False
+        if get_security_manager().is_blackout:
+            return False
+        if self._wake_word_worker is None:
+            self._wake_word_worker = OpenWakeWordWorker(
+                on_detected=self._on_offline_wake_detected,
+            )
+        try:
+            started = self._wake_word_worker.start()
+        except PrivacyBlackoutError:
+            started = False
+        self._using_offline_wake_word = bool(started)
+        if started:
+            self._awake_event.clear()
+        return self._using_offline_wake_word
+
+    def _stop_offline_wake_word_locked(self) -> None:
+        """Stop offline openWakeWord worker and release its sounddevice mic handle."""
+        worker = self._wake_word_worker
+        self._using_offline_wake_word = False
+        if worker is not None:
+            try:
+                worker.stop()
+            except Exception:
+                pass
+
+    def _on_offline_wake_detected(self, model_name: str, score: float) -> None:
+        """Handoff callback when offline openWakeWord crosses confidence threshold."""
+        if get_security_manager().is_blackout:
+            self.stop(force=True, reason="BLACKOUT privacy mode active")
+            return
+
+        with self._lock:
+            if not self._active or self._paused:
+                return
+            logger.info(
+                "[WAKE] Handing off from offline wake word '%s' (score=%.3f) to DesktopVoiceController.",
+                model_name,
+                score,
+            )
+            self._stop_offline_wake_word_locked()
+            self._awake = True
+            self._last_active_ts = time.monotonic()
+            if self._stt:
+                try:
+                    self._stt.reset_cancel()
+                except Exception:
+                    pass
+            try:
+                if self._voice_engine:
+                    self._voice_engine.start_full_duplex()
+                    self._voice_engine.set_listening_mode(True)
+            except Exception as exc:
+                self._last_error = str(exc)
+                self._on_voice_state_change(VoiceState.ERROR, f"Microphone unavailable: {exc}")
+                return
+            # Emit WebSocket voice_state=LISTENING immediately so the Hey Luck orb lights up
+            self._on_voice_state_change(VoiceState.LISTENING, "Listening...")
+            self._awake_event.set()
+
     def _is_mic_capturing_locked(self) -> bool:
         if not self._active or self._paused:
             return False
+        if self._using_offline_wake_word and self._wake_word_worker is not None and self._wake_word_worker.is_running:
+            return True
         if self._voice_engine is not None and hasattr(self._voice_engine, "is_microphone_active"):
             try:
                 return bool(self._voice_engine.is_microphone_active)
@@ -314,11 +384,18 @@ class DesktopVoiceController:
             self._awake = not self._wake_word_enabled
             self._last_active_ts = time.monotonic()
             try:
-                self._voice_engine.start_full_duplex()
-                self._voice_engine.set_listening_mode(self._awake)
-                if self._wake_word_enabled:
-                    self._on_voice_state_change(VoiceState.LISTENING, 'Listening for "Hey Luck"...')
+                if self._wake_word_enabled and self._start_offline_wake_word_locked():
+                    self._on_voice_state_change(
+                        VoiceState.IDLE, 'Offline wake-word standby ("Hey Luck")'
+                    )
+                else:
+                    self._awake_event.set()
+                    self._voice_engine.start_full_duplex()
+                    self._voice_engine.set_listening_mode(self._awake)
+                    if self._wake_word_enabled:
+                        self._on_voice_state_change(VoiceState.LISTENING, 'Listening for "Hey Luck"...')
             except Exception as exc:
+                self._stop_offline_wake_word_locked()
                 self._active = False
                 self._owner_client_id = None
                 self._voice_session_id = None
@@ -348,6 +425,8 @@ class DesktopVoiceController:
             self._paused = True
             self._last_audio_level = 0.0
             self._resume_event.clear()
+            self._awake_event.set()
+            self._stop_offline_wake_word_locked()
             if self._stt:
                 try:
                     self._stt.cancel()
@@ -395,6 +474,8 @@ class DesktopVoiceController:
             self._lease_expires_at = 0.0
             self._stop_event.set()
             self._resume_event.set()
+            self._awake_event.set()
+            self._stop_offline_wake_word_locked()
             if self._watchdog_stop is not None:
                 self._watchdog_stop.set()
                 self._watchdog_stop = None
@@ -439,18 +520,44 @@ class DesktopVoiceController:
         with self._lock:
             self._wake_word_enabled = bool(enabled)
             if not self._wake_word_enabled:
+                self._stop_offline_wake_word_locked()
                 self._awake = True
+                self._awake_event.set()
                 self._last_active_ts = time.monotonic()
-                if self._voice_engine:
+                if self._active and not self._paused and self._voice_engine:
+                    try:
+                        self._voice_engine.start_full_duplex()
+                    except Exception:
+                        pass
                     self._voice_engine.set_listening_mode(True)
-                if self._active and not self._paused and self._state == VoiceState.LISTENING:
-                    self._on_voice_state_change(VoiceState.LISTENING, "Listening...")
+                    if self._state in (VoiceState.LISTENING, VoiceState.IDLE):
+                        self._on_voice_state_change(VoiceState.LISTENING, "Listening...")
+                elif self._voice_engine:
+                    self._voice_engine.set_listening_mode(True)
             else:
                 self._awake = False
-                if self._voice_engine:
-                    self._voice_engine.set_listening_mode(False)
-                if self._active and not self._paused and self._state == VoiceState.LISTENING:
-                    self._on_voice_state_change(VoiceState.LISTENING, 'Listening for "Hey Luck"...')
+                if self._active and not self._paused:
+                    if self._start_offline_wake_word_locked():
+                        if self._voice_engine:
+                            try:
+                                self._voice_engine.set_listening_mode(False)
+                                self._voice_engine.stop_full_duplex()
+                            except Exception:
+                                pass
+                        self._on_voice_state_change(
+                            VoiceState.IDLE, 'Offline wake-word standby ("Hey Luck")'
+                        )
+                    else:
+                        self._awake_event.set()
+                        if self._voice_engine:
+                            self._voice_engine.set_listening_mode(False)
+                        if self._state == VoiceState.LISTENING:
+                            self._on_voice_state_change(
+                                VoiceState.LISTENING, 'Listening for "Hey Luck"...'
+                            )
+                else:
+                    if self._voice_engine:
+                        self._voice_engine.set_listening_mode(False)
             return self.get_status()
 
     def interrupt(self) -> dict[str, Any]:
@@ -519,11 +626,32 @@ class DesktopVoiceController:
                     and self._state == VoiceState.LISTENING
                 ):
                     self._awake = False
-                    if self._voice_engine:
-                        self._voice_engine.set_listening_mode(False)
-                    self._on_voice_state_change(
-                        VoiceState.LISTENING, 'Listening for "Hey Luck"...'
-                    )
+                    if self._start_offline_wake_word_locked():
+                        if self._voice_engine:
+                            try:
+                                self._voice_engine.set_listening_mode(False)
+                                self._voice_engine.stop_full_duplex()
+                            except Exception:
+                                pass
+                        self._on_voice_state_change(
+                            VoiceState.IDLE, 'Offline wake-word standby ("Hey Luck")'
+                        )
+                    else:
+                        if self._voice_engine:
+                            self._voice_engine.set_listening_mode(False)
+                        self._on_voice_state_change(
+                            VoiceState.LISTENING, 'Listening for "Hey Luck"...'
+                        )
+
+                wait_offline = (
+                    self._wake_word_enabled
+                    and not self._awake
+                    and self._using_offline_wake_word
+                )
+
+            if wait_offline:
+                self._awake_event.wait(timeout=0.2)
+                continue
 
             try:
                 tracker = LatencyTracker()
@@ -599,6 +727,16 @@ class DesktopVoiceController:
                             bg=False,
                             language=detected_lang,
                         )
+                        with self._lock:
+                            if self._start_offline_wake_word_locked():
+                                if self._voice_engine:
+                                    try:
+                                        self._voice_engine.stop_full_duplex()
+                                    except Exception:
+                                        pass
+                                self._on_voice_state_change(
+                                    VoiceState.IDLE, 'Offline wake-word standby ("Hey Luck")'
+                                )
                         continue
                     # Strip leading "Hey Luck" prefix if user repeated it while already awake
                     command_text = (
@@ -706,9 +844,15 @@ class DesktopVoiceController:
                     )
                 if should_listen and self._voice_engine:
                     with self._lock:
+                        offline_standby = (
+                            self._wake_word_enabled
+                            and not self._awake
+                            and self._using_offline_wake_word
+                        )
                         wake_waiting = self._wake_word_enabled and not self._awake
-                    listen_msg = 'Listening for "Hey Luck"...' if wake_waiting else "Listening..."
-                    self._voice_engine.set_state(VoiceState.LISTENING, listen_msg)
+                    if not offline_standby:
+                        listen_msg = 'Listening for "Hey Luck"...' if wake_waiting else "Listening..."
+                        self._voice_engine.set_state(VoiceState.LISTENING, listen_msg)
 
 
 _desktop_voice_lock = threading.Lock()

@@ -53,6 +53,7 @@ import {
 interface AppProps {
   client?: DesktopAPIClient;
   disableWebSocket?: boolean;
+  autoStartMic?: boolean;
 }
 
 function nowTimeLabel(): string {
@@ -76,6 +77,7 @@ function makeMessageId(): string {
 export const App: React.FC<AppProps> = ({
   client = apiClient,
   disableWebSocket = false,
+  autoStartMic = true,
 }) => {
   const [connectionState, setConnectionState] = useState<ConnectionState>("connecting");
   const [privacyMode, setPrivacyMode] = useState<PrivacyMode>("NORMAL");
@@ -122,6 +124,7 @@ export const App: React.FC<AppProps> = ({
   const [systemCheckBusy, setSystemCheckBusy] = useState<boolean>(false);
   const [cameraOpen, setCameraOpen] = useState<boolean>(false);
   const [cameraAnalyzing, setCameraAnalyzing] = useState<boolean>(false);
+  const [captureRequestId, setCaptureRequestId] = useState<string | null>(null);
   const [browserState, setBrowserState] = useState<BrowserTaskState | null>(null);
   const [edgeStatus, setEdgeStatus] = useState<EdgeDetectionStatus | null>(null);
   const [browserWorkspaceOpen, setBrowserWorkspaceOpen] = useState<boolean>(false);
@@ -132,11 +135,14 @@ export const App: React.FC<AppProps> = ({
   const streamAbortRef = useRef<AbortController | null>(null);
   const wsRef = useRef<DesktopWsClient | null>(null);
   const micCapturingRef = useRef<boolean>(false);
+  const privacyModeRef = useRef<PrivacyMode>("NORMAL");
+  const autoStartAttemptedRef = useRef<boolean>(false);
   const sessionIdRef = useRef<string | null>(null);
   const lastSeqRef = useRef<number>(0);
   const activeVoiceSessionIdRef = useRef<string | null>(null);
 
   micCapturingRef.current = micCapturing;
+  privacyModeRef.current = privacyMode;
   sessionIdRef.current = sessionId;
 
   const isBlackout = privacyMode === "BLACKOUT";
@@ -295,6 +301,7 @@ export const App: React.FC<AppProps> = ({
       if (!mounted) return;
       setConnectionState("connected");
 
+      let resolvedSessionForVoice: string | null = sessionIdRef.current;
       try {
         let resolvedSid: string | null = null;
         const existing = await client.listSessions(false);
@@ -313,6 +320,7 @@ export const App: React.FC<AppProps> = ({
             resolvedSid = created.session_id;
           }
         }
+        resolvedSessionForVoice = resolvedSid;
         try {
           const br = await client.getBrowserState(resolvedSid);
           if (mounted) {
@@ -342,6 +350,26 @@ export const App: React.FC<AppProps> = ({
         const vStatus = await client.getVoiceStatus();
         if (mounted) {
           applyAuthoritativeVoiceStatus(vStatus);
+          const effectivePrivacy =
+            (health.privacy_mode as PrivacyMode | undefined) ?? privacyModeRef.current;
+          // Auto-start mic once per desktop launch so offline wake-word detection works immediately
+          if (
+            autoStartMic &&
+            !autoStartAttemptedRef.current &&
+            effectivePrivacy !== "BLACKOUT" &&
+            (!vStatus.active || vStatus.paused)
+          ) {
+            autoStartAttemptedRef.current = true;
+            try {
+              const started = await client.startVoice(resolvedSessionForVoice || undefined);
+              if (mounted) {
+                setMicExplicitlyOff(false);
+                applyAuthoritativeVoiceStatus(started);
+              }
+            } catch {
+              // Non-fatal: leave UI in accurate Standby state if mic unavailable or blocked
+            }
+          }
         }
       } catch {
         if (mounted) {
@@ -546,6 +574,23 @@ export const App: React.FC<AppProps> = ({
                 return;
               }
               setPermissionPendingWs(evt.pending !== false);
+            } else if (evt.type === "camera_state") {
+              if (evt.active && privacyModeRef.current !== "BLACKOUT") {
+                setVisualizationOpen(false);
+                setBrowserWorkspaceOpen(false);
+                setCameraOpen(true);
+              } else {
+                setCameraOpen(false);
+                setCameraAnalyzing(false);
+                setCaptureRequestId(null);
+              }
+            } else if (evt.type === "camera_capture_request") {
+              if (privacyModeRef.current !== "BLACKOUT" && evt.request_id) {
+                setVisualizationOpen(false);
+                setBrowserWorkspaceOpen(false);
+                setCameraOpen(true);
+                setCaptureRequestId(evt.request_id);
+              }
             } else if (evt.type === "browser_state") {
               const evtSid = evt.session_id || evt.browser_state?.session_id;
               const curSid = sessionIdRef.current;
@@ -588,6 +633,7 @@ export const App: React.FC<AppProps> = ({
     };
   }, [
     applyAuthoritativeVoiceStatus,
+    autoStartMic,
     client,
     disableWebSocket,
     hydrateSessionDetail,
@@ -1374,7 +1420,11 @@ export const App: React.FC<AppProps> = ({
 
   const handleNewSession = useCallback(async () => {
     try {
-      const created = await client.createSession("Desktop Session");
+      const prevSid = sessionIdRef.current;
+      const created = await client.createSession("Desktop Session", {
+        previousSessionId: prevSid,
+        resetBrowserState: true,
+      });
       sessionIdRef.current = created.session_id;
       setSessionId(created.session_id);
       setSessionTitle(created.title || "Desktop Session");
@@ -1580,15 +1630,15 @@ export const App: React.FC<AppProps> = ({
       <div
         className={
           isMinimized
-            ? "flex h-screen w-screen items-center justify-center overflow-hidden bg-transparent text-slate-50"
-            : "bento-canvas relative flex min-h-screen h-screen w-screen flex-col overflow-hidden text-slate-50"
+            ? "flex h-screen w-screen items-center justify-center overflow-hidden bg-transparent text-[#f0f9ff]"
+            : "bento-canvas relative flex min-h-screen h-screen w-screen flex-col overflow-hidden text-[#f0f9ff]"
         }
       >
         {/* Faint Luminous Dot Grid (dashboard only; hidden when minimized so desktop shows through) */}
         {!isMinimized && (
           <div
             aria-hidden="true"
-            className="bento-dot-grid pointer-events-none fixed inset-0 opacity-[0.045]"
+            className="bento-dot-grid pointer-events-none fixed inset-0 opacity-[0.035]"
           />
         )}
 
@@ -1732,8 +1782,19 @@ export const App: React.FC<AppProps> = ({
                     cameraOpen={cameraOpen}
                     cameraAnalyzing={cameraAnalyzing}
                     onToggleCamera={handleToggleCamera}
-                    onCloseCamera={() => setCameraOpen(false)}
+                    onCloseCamera={() => {
+                      setCameraOpen(false);
+                      setCameraAnalyzing(false);
+                      setCaptureRequestId(null);
+                      void client.releaseBackendCamera?.();
+                    }}
                     onCaptureCameraFrame={(frame, prompt) => void handleCaptureCameraFrame(frame, prompt)}
+                    onRequestCameraRelease={() => client.releaseBackendCamera()}
+                    captureRequestId={captureRequestId}
+                    onFulfillCaptureRequest={(reqId, frameDataUrl) => {
+                      setCaptureRequestId((curr) => (curr === reqId ? null : curr));
+                      void client.submitLiveCameraFrame?.(reqId, frameDataUrl);
+                    }}
                     visualizationOpen={visualizationOpen}
                     visualizationSpec={activeVisualization}
                     visualizationLoading={visualizationLoading}
@@ -1802,17 +1863,17 @@ export const App: React.FC<AppProps> = ({
                         focusComposerWithPrefix("Create a visual diagram of ");
                       }
                     }}
-                    className="glass-panel group flex flex-col items-start gap-1.5 rounded-2xl p-3.5 text-left transition-all duration-200 hover:border-sky-300/35 hover:bg-white/[0.09] disabled:pointer-events-none disabled:opacity-45"
+                    className="glass-panel group flex flex-col items-start gap-1.5 rounded-2xl p-3.5 text-left transition-all duration-200 hover:border-[rgba(125,211,252,0.24)] hover:bg-[rgba(15,41,58,0.58)] focus-visible:border-[rgba(125,211,252,0.32)] focus-visible:outline-none disabled:pointer-events-none disabled:opacity-45"
                   >
                     <div className="flex w-full items-center justify-between">
-                      <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-sky-300/25 bg-sky-400/10 text-sky-200">
+                      <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-[rgba(125,211,252,0.24)] bg-[rgba(14,165,233,0.12)] text-sky-300">
                         <Sparkles className="h-3.5 w-3.5" />
                       </span>
                       <span className="text-[10px] font-medium uppercase tracking-wider text-slate-400 group-hover:text-sky-200">
                         Stage
                       </span>
                     </div>
-                    <span className="text-xs font-semibold text-slate-50">Visualize</span>
+                    <span className="text-xs font-semibold text-[#f0f9ff]">Visualize</span>
                     <span className="text-[11px] leading-snug text-slate-400">
                       Live diagram, chart, or image
                     </span>
@@ -1822,17 +1883,17 @@ export const App: React.FC<AppProps> = ({
                     type="button"
                     disabled={!backendConnected || isBlackout}
                     onClick={() => focusComposerWithPrefix("Search the web for ")}
-                    className="glass-panel group flex flex-col items-start gap-1.5 rounded-2xl p-3.5 text-left transition-all duration-200 hover:border-sky-300/35 hover:bg-white/[0.09] disabled:pointer-events-none disabled:opacity-45"
+                    className="glass-panel group flex flex-col items-start gap-1.5 rounded-2xl p-3.5 text-left transition-all duration-200 hover:border-[rgba(125,211,252,0.24)] hover:bg-[rgba(15,41,58,0.58)] focus-visible:border-[rgba(125,211,252,0.32)] focus-visible:outline-none disabled:pointer-events-none disabled:opacity-45"
                   >
                     <div className="flex w-full items-center justify-between">
-                      <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-indigo-300/25 bg-indigo-400/10 text-indigo-200">
+                      <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-[rgba(125,211,252,0.2)] bg-[rgba(15,41,58,0.55)] text-sky-200">
                         <Globe className="h-3.5 w-3.5" />
                       </span>
-                      <span className="text-[10px] font-medium uppercase tracking-wider text-slate-400 group-hover:text-indigo-200">
+                      <span className="text-[10px] font-medium uppercase tracking-wider text-slate-400 group-hover:text-sky-200">
                         Research
                       </span>
                     </div>
-                    <span className="text-xs font-semibold text-slate-50">Web Search</span>
+                    <span className="text-xs font-semibold text-[#f0f9ff]">Web Search</span>
                     <span className="text-[11px] leading-snug text-slate-400">
                       Live research summary
                     </span>
@@ -1843,7 +1904,7 @@ export const App: React.FC<AppProps> = ({
                     disabled={systemCheckBusy}
                     onClick={() => void handleSystemCheck()}
                     data-testid="system-check-card"
-                    className="glass-panel group flex flex-col items-start gap-1.5 rounded-2xl p-3.5 text-left transition-all duration-200 hover:border-sky-300/35 hover:bg-white/[0.09] disabled:pointer-events-none disabled:opacity-45"
+                    className="glass-panel group flex flex-col items-start gap-1.5 rounded-2xl p-3.5 text-left transition-all duration-200 hover:border-[rgba(125,211,252,0.24)] hover:bg-[rgba(15,41,58,0.58)] focus-visible:border-[rgba(125,211,252,0.32)] focus-visible:outline-none disabled:pointer-events-none disabled:opacity-45"
                   >
                     <div className="flex w-full items-center justify-between">
                       <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-emerald-300/25 bg-emerald-400/10 text-emerald-200">
@@ -1853,7 +1914,7 @@ export const App: React.FC<AppProps> = ({
                         {systemCheckBusy ? "Checking…" : latencyMs !== null ? `${latencyMs}ms` : "Probe"}
                       </span>
                     </div>
-                    <span className="text-xs font-semibold text-slate-50">System Check</span>
+                    <span className="text-xs font-semibold text-[#f0f9ff]">System Check</span>
                     <span className="text-[11px] leading-snug text-slate-400">
                       Health, STT &amp; wake-word RTT
                     </span>

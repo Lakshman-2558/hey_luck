@@ -30,6 +30,14 @@ class Settings(BaseSettings):
         default="gemini-2.5-flash-image",
         validation_alias=AliasChoices("GEMINI_IMAGE_MODEL", "gemini_image_model"),
     )
+    pollinations_api_key: str = Field(
+        default="",
+        validation_alias=AliasChoices("POLLINATIONS_API_KEY", "pollinations_api_key"),
+    )
+    pollinations_timeout_sec: float = Field(
+        default=20.0,
+        validation_alias=AliasChoices("POLLINATIONS_TIMEOUT_SEC", "pollinations_timeout_sec"),
+    )
 
     # AI Engine Configuration: auto | local | cloud | local_only | cloud_only
     ai_mode: str = "auto"
@@ -107,6 +115,18 @@ class Settings(BaseSettings):
     # Wake word ("Hey Luck") gating and idle standby timeout
     wake_word_enabled: bool = True
     wake_word_idle_timeout_sec: float = 30.0
+    wake_word_model_path: str = Field(
+        default="",
+        validation_alias=AliasChoices("WAKE_WORD_MODEL_PATH", "wake_word_model_path"),
+    )
+    wake_word_threshold: float = Field(
+        default=0.5,
+        validation_alias=AliasChoices("WAKE_WORD_THRESHOLD", "wake_word_threshold"),
+    )
+    wake_word_cooldown_sec: float = Field(
+        default=2.0,
+        validation_alias=AliasChoices("WAKE_WORD_COOLDOWN_SEC", "wake_word_cooldown_sec"),
+    )
     # Preferred TTS language hint: auto | en | hi | te | ta | mr
     tts_voice_lang: str = "auto"
     # pyttsx3 (offline) | edge (neural multilingual voices, needs internet) | elevenlabs | gemini

@@ -264,6 +264,69 @@ def analyze_camera_frame(payload: CameraAnalyzeRequest) -> CameraAnalyzeResponse
     )
 
 
+@router.post("/camera/release")
+def release_backend_camera() -> dict[str, Any]:
+    """Release backend OpenCV camera lock so the integrated UI can open Live Vision preview."""
+    try:
+        from backend.tools.execution_context import ExecutionContext
+        from backend.tools.tools.camera_tools import get_camera_service
+
+        svc = get_camera_service()
+        was_active = bool(svc.is_active)
+        if was_active:
+            svc.stop()
+            ExecutionContext.get_instance().set_camera_state(svc.state.value)
+        return {"released": was_active, "state": svc.state.value}
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Backend camera release notice: %s", exc)
+        return {"released": False, "error": str(exc)}
+
+
+class LiveCameraFrameUpload(BaseModel):
+    """Temporary in-memory frame submitted by desktop Live Vision for a pending capture request."""
+
+    request_id: str = Field(..., min_length=4, max_length=128)
+    frame: str = Field(..., min_length=10, description="Base64 encoded JPEG/PNG frame")
+
+
+@router.post("/camera/frame")
+def submit_live_camera_frame(payload: LiveCameraFrameUpload) -> dict[str, Any]:
+    """Deliver a single temporary in-memory webcam frame to a waiting analyze_camera_frame call."""
+    sec = get_security_manager()
+    if sec.privacy_mode == PrivacyMode.BLACKOUT or sec.is_blackout:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Camera frame capture is disabled in BLACKOUT mode.",
+        )
+
+    b64_data = payload.frame.strip()
+    mime = "image/jpeg"
+    if "," in b64_data and b64_data.startswith("data:image/"):
+        header, b64_data = b64_data.split(",", 1)
+        if "png" in header.lower():
+            mime = "image/png"
+
+    try:
+        raw_bytes = base64.b64decode(b64_data)
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid base64 image.") from exc
+
+    if len(raw_bytes) > MAX_FRAME_BYTES:
+        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Frame too large.")
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            img.verify()
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid image payload.") from exc
+
+    from backend.tools.tools.camera_tools import deliver_live_camera_frame
+
+    delivered = deliver_live_camera_frame(payload.request_id, raw_bytes, mime_type=mime)
+    del raw_bytes
+    return {"delivered": delivered, "request_id": payload.request_id}
+
+
 @router.post("/tts")
 async def generate_mobile_tts(payload: MobileTTSRequest):
     """Synthesize speech audio for local playback on mobile phone speaker."""

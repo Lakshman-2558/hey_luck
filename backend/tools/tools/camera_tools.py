@@ -6,9 +6,11 @@ Adheres strictly to Rule 12 and Rule 14 (Camera Privacy & BLACKOUT).
 
 from __future__ import annotations
 
+import threading
+import uuid
 from typing import Any
 
-from backend.camera.models import CameraObservation, CameraState
+from backend.camera.models import CameraFrame, CameraObservation, CameraState
 from backend.camera.service import (
     CameraError,
     CameraPermissionError,
@@ -38,6 +40,119 @@ def set_camera_service(service: CameraService | None) -> None:
     """Sets the CameraService instance (used for tests and dependency injection)."""
     global _DEFAULT_CAMERA_SERVICE
     _DEFAULT_CAMERA_SERVICE = service
+
+
+# In-memory live frame rendezvous for desktop WebView -> backend VisionAnalyzer
+_FRAME_REQ_LOCK = threading.Lock()
+_PENDING_FRAME_REQUESTS: dict[str, dict[str, Any]] = {}
+
+
+def request_live_camera_frame(
+    *,
+    timeout_sec: float = 6.0,
+    session_id: str | None = None,
+) -> CameraFrame | None:
+    """Ask a connected desktop Live Vision UI to capture one temporary in-memory JPEG frame.
+
+    Never persists audio/video/images to disk and respects BLACKOUT privacy mode.
+    Returns None immediately if no WebSocket client is connected or request times out.
+    """
+    from backend.security import get_security_manager
+
+    if get_security_manager().is_blackout:
+        return None
+
+    try:
+        from backend.api.routes.stream import ACTIVE_QUEUES, broadcast_event_sync
+
+        if not ACTIVE_QUEUES:
+            return None
+    except Exception:
+        return None
+
+    req_id = f"camreq_{uuid.uuid4().hex[:12]}"
+    event = threading.Event()
+    slot: dict[str, Any] = {"event": event, "bytes": None, "mime": "image/jpeg"}
+    with _FRAME_REQ_LOCK:
+        _PENDING_FRAME_REQUESTS[req_id] = slot
+
+    try:
+        broadcast_event_sync(
+            "camera_capture_request",
+            {"request_id": req_id, "session_id": session_id},
+        )
+        if not event.wait(timeout=max(0.5, float(timeout_sec))):
+            logger.info("[CAMERA_TOOLS] Timed out waiting %.1fs for live UI frame (req=%s).", timeout_sec, req_id)
+            return None
+        raw_bytes = slot.get("bytes")
+        if not raw_bytes:
+            return None
+        mime = str(slot.get("mime") or "image/jpeg").lower()
+        fmt = "PNG" if "png" in mime else "JPEG"
+        img_w, img_h = 0, 0
+        try:
+            import io
+            from PIL import Image
+
+            with Image.open(io.BytesIO(raw_bytes)) as pil_img:
+                img_w, img_h = pil_img.size
+                if pil_img.format:
+                    fmt = pil_img.format.upper()
+        except Exception as img_exc:
+            logger.warning("[CAMERA_TOOLS] Could not decode live frame dimensions: %s", img_exc)
+            return None
+        if img_w <= 0 or img_h <= 0:
+            return None
+        logger.info("[CAMERA_TOOLS] Received live UI frame %dx%d %s (%d bytes, req=%s).", img_w, img_h, fmt, len(raw_bytes), req_id)
+        return CameraFrame(
+            width=img_w,
+            height=img_h,
+            format=fmt,
+            image_bytes=raw_bytes,
+            is_temporary=True,
+        )
+    finally:
+        with _FRAME_REQ_LOCK:
+            _PENDING_FRAME_REQUESTS.pop(req_id, None)
+
+
+def deliver_live_camera_frame(request_id: str, image_bytes: bytes, mime_type: str = "image/jpeg") -> bool:
+    """Deliver temporary in-memory JPEG/PNG bytes from the desktop UI to a waiting request."""
+    req_id = (request_id or "").strip()
+    if not req_id or not image_bytes:
+        return False
+    with _FRAME_REQ_LOCK:
+        slot = _PENDING_FRAME_REQUESTS.get(req_id)
+        if slot is None:
+            return False
+        slot["bytes"] = bytes(image_bytes)
+        slot["mime"] = mime_type or "image/jpeg"
+        slot["event"].set()
+        return True
+
+
+def _broadcast_camera_state(
+    state: str,
+    active: bool,
+    device: dict[str, Any] | None = None,
+    *,
+    source: str = "tool",
+) -> None:
+    """Notify connected desktop/mobile clients about verified camera state changes."""
+    try:
+        from backend.api.routes.stream import broadcast_event_sync
+
+        broadcast_event_sync(
+            "camera_state",
+            {
+                "state": state,
+                "active": bool(active),
+                "device": device,
+                "source": source,
+            },
+        )
+    except Exception as exc:
+        logger.debug("[CAMERA_TOOLS] WebSocket camera_state broadcast skipped: %s", exc)
 
 
 # -----------------------------------------------------------------------------
@@ -143,13 +258,21 @@ def handle_start_camera(device_id: Any = None) -> ToolResult:
             action="start_camera",
         )
 
+        device_info = (
+            service.current_device.device_info.model_dump()
+            if service.current_device
+            else None
+        )
+        if success and verifier_result.verified:
+            _broadcast_camera_state(current_state, True, device=device_info, source="tool")
+
         return ToolResult(
             success=success and verifier_result.verified,
             tool_name="start_camera",
             result={
                 "state": current_state,
                 "active": service.is_active,
-                "device": service.current_device.device_info.model_dump() if service.current_device else None,
+                "device": device_info,
             },
             verified=verifier_result.verified,
             metadata={"verification": verifier_result.to_dict()},
@@ -189,6 +312,9 @@ def handle_stop_camera() -> ToolResult:
             actual_state=current_state,
             action="stop_camera",
         )
+
+        if verifier_result.verified:
+            _broadcast_camera_state(current_state, False, source="tool")
 
         return ToolResult(
             success=verifier_result.verified,
@@ -237,23 +363,99 @@ def handle_capture_camera_frame() -> ToolResult:
 
 
 def handle_analyze_camera_frame(prompt: str = "") -> ToolResult:
-    """Perceives camera frame and runs visual analysis."""
+    """Perceives a camera frame (backend OpenCV or live desktop UI WebView) and runs visual analysis."""
+    from backend.security import get_security_manager
+
+    if get_security_manager().is_blackout:
+        return ToolResult(
+            success=False,
+            tool_name="analyze_camera_frame",
+            error="Camera analysis is prohibited in BLACKOUT mode.",
+            verified=False,
+        )
+
     service = get_camera_service()
     ctx = ExecutionContext.get_instance()
+    user_prompt = prompt.strip() if prompt else "Identify the main object/product in view, including brand, model, or category if visible."
 
     try:
-        user_prompt = prompt.strip() if prompt else None
-        observation = service.observe_and_analyze(prompt=user_prompt)
+        observation: CameraObservation | None = None
+
+        # 1. If backend CameraService hardware is open and active, capture directly
+        if service.is_active:
+            observation = service.observe_and_analyze(prompt=user_prompt)
+
+        # 2. Otherwise (or if backend OpenCV failed because desktop Live Vision owns the webcam),
+        #    pull one fresh temporary frame straight from the desktop Live Vision preview
+        if observation is None or observation.status != "success":
+            live_frame = request_live_camera_frame(
+                timeout_sec=6.0,
+                session_id=getattr(ctx, "session_id", None),
+            )
+            if live_frame is not None and live_frame.has_content():
+                from backend.ai import get_ai_manager
+                from backend.vision.analyzer import VisionAnalyzer
+
+                analyzer = service.vision_analyzer or VisionAnalyzer(provider=get_ai_manager())
+                analysis = analyzer.analyze_camera_frame(live_frame, prompt=user_prompt)
+                observation = CameraObservation(
+                    status="success",
+                    frame_metadata={
+                        "format": live_frame.format,
+                        "frame_id": live_frame.frame_id,
+                        "source": "desktop_live_vision",
+                    },
+                    analysis=analysis,
+                    privacy_mode=service.privacy_mode,
+                )
+
+        # 3. Fallback to any existing in-memory observation stored in this session's ExecutionContext
+        if (observation is None or observation.status != "success") and (
+            ctx.get_last_camera_description() or ""
+        ).strip():
+            cached_desc = (ctx.get_last_camera_description() or "").strip()
+            cached_ocr = (ctx.get_last_camera_extracted_text() or "").strip()
+            return ToolResult(
+                success=True,
+                tool_name="analyze_camera_frame",
+                result={
+                    "status": "success",
+                    "source": "cached_session_observation",
+                    "analysis": {
+                        "description": cached_desc,
+                        "ocr_text": cached_ocr,
+                    },
+                    "privacy_mode": service.privacy_mode,
+                },
+                verified=True,
+            )
+
+        if observation is None:
+            return ToolResult(
+                success=False,
+                tool_name="analyze_camera_frame",
+                error="Camera is not active and no live preview frame was available. Ask the user to enable the camera or click Capture & Analyze.",
+                verified=False,
+            )
 
         ctx.set_camera_observation(observation)
         success = observation.status == "success"
 
         analysis_dict = None
+        desc_text = ""
+        ocr_text = ""
         if observation.analysis is not None:
             if hasattr(observation.analysis, "model_dump"):
                 analysis_dict = observation.analysis.model_dump()
             elif isinstance(observation.analysis, dict):
                 analysis_dict = observation.analysis
+            desc_text = str(getattr(observation.analysis, "description", "") or (analysis_dict or {}).get("description") or "").strip()
+            ocr_text = str(getattr(observation.analysis, "ocr_text", "") or (analysis_dict or {}).get("ocr_text") or "").strip()
+            if analysis_dict is None and (desc_text or ocr_text):
+                analysis_dict = {"description": desc_text, "ocr_text": ocr_text}
+
+        if success and desc_text:
+            ctx.set_camera_frame(None, desc_text, ocr_text, ocr_success=bool(ocr_text))
 
         return ToolResult(
             success=success,

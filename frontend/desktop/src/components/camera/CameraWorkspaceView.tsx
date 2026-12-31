@@ -5,6 +5,9 @@ interface CameraWorkspaceViewProps {
   analyzing: boolean;
   isBlackout: boolean;
   onCapture: (frameDataUrl: string, prompt?: string) => void;
+  onRequestHardwareRelease?: () => Promise<void> | void;
+  captureRequestId?: string | null;
+  onFulfillCaptureRequest?: (requestId: string, frameDataUrl: string) => void;
   onError?: (message: string) => void;
 }
 
@@ -15,11 +18,17 @@ export const CameraWorkspaceView: React.FC<CameraWorkspaceViewProps> = ({
   analyzing,
   isBlackout,
   onCapture,
+  onRequestHardwareRelease,
+  captureRequestId = null,
+  onFulfillCaptureRequest,
   onError,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const releaseRef = useRef(onRequestHardwareRelease);
+  releaseRef.current = onRequestHardwareRelease;
+  const fulfilledReqRef = useRef<string | null>(null);
 
   const [cameraReady, setCameraReady] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -64,8 +73,24 @@ export const CameraWorkspaceView: React.FC<CameraWorkspaceViewProps> = ({
     }
 
     void (async () => {
+      const acquireStream = async (): Promise<MediaStream> => {
+        try {
+          return await navigator.mediaDevices.getUserMedia({ video: true });
+        } catch (firstErr) {
+          const errName = firstErr instanceof Error ? firstErr.name : "";
+          const isLocked =
+            errName === "NotReadableError" || errName === "TrackStartError";
+          if (isLocked && releaseRef.current) {
+            // Release backend OpenCV camera lock so integrated Live Vision can take over on Windows
+            await releaseRef.current();
+            return await navigator.mediaDevices.getUserMedia({ video: true });
+          }
+          throw firstErr;
+        }
+      };
+
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+        const stream = await acquireStream();
         if (cancelled) {
           stream.getTracks().forEach((t) => t.stop());
           return;
@@ -73,6 +98,16 @@ export const CameraWorkspaceView: React.FC<CameraWorkspaceViewProps> = ({
         streamRef.current = stream;
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
+          if (typeof videoRef.current.play === "function") {
+            try {
+              const playPromise = videoRef.current.play();
+              if (playPromise && typeof playPromise.catch === "function") {
+                void playPromise.catch(() => undefined);
+              }
+            } catch {
+              // Ignore unimplemented media play() in headless/test DOM environments
+            }
+          }
         }
         setCameraReady(true);
       } catch (err) {
@@ -113,6 +148,43 @@ export const CameraWorkspaceView: React.FC<CameraWorkspaceViewProps> = ({
     },
     [analyzing, cameraReady, isBlackout, onCapture]
   );
+
+  // Fulfill backend analyze_camera_frame requests directly from Live Vision (zero OpenCV lock conflict)
+  useEffect(() => {
+    if (!captureRequestId || isBlackout || !cameraReady || !onFulfillCaptureRequest) return;
+    if (fulfilledReqRef.current === captureRequestId) return;
+
+    let cancelled = false;
+    let attempts = 0;
+    const tryCapture = () => {
+      if (cancelled || fulfilledReqRef.current === captureRequestId) return;
+      const video = videoRef.current;
+      const canvas = canvasRef.current;
+      if (video && canvas && (video.videoWidth > 0 || attempts >= 6)) {
+        const width = video.videoWidth || 640;
+        const height = video.videoHeight || 480;
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.drawImage(video, 0, 0, width, height);
+          const dataUrl = canvas.toDataURL("image/jpeg", 0.8);
+          fulfilledReqRef.current = captureRequestId;
+          onFulfillCaptureRequest(captureRequestId, dataUrl);
+          return;
+        }
+      }
+      attempts += 1;
+      if (attempts < 40) {
+        window.setTimeout(tryCapture, 100);
+      }
+    };
+    tryCapture();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [cameraReady, captureRequestId, isBlackout, onFulfillCaptureRequest]);
 
   return (
     <div
@@ -179,12 +251,12 @@ export const CameraWorkspaceView: React.FC<CameraWorkspaceViewProps> = ({
               data-testid="camera-capture-btn"
               disabled={!cameraReady || analyzing || isBlackout}
               onClick={() => handleCapture(DEFAULT_PROMPT)}
-              className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-full border border-sky-200/40 bg-sky-200 px-4 py-2 text-xs font-semibold text-slate-950 shadow-lg transition-all hover:bg-white active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-full border border-[rgba(125,211,252,0.34)] bg-[rgba(10,26,38,0.88)] px-4 py-2 text-xs font-semibold text-[#f0f9ff] shadow-[0_10px_28px_rgba(2,132,199,0.22)] backdrop-blur-xl transition-all hover:border-sky-300/60 hover:bg-[#14374e] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50"
             >
               {analyzing ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-300" />
               ) : (
-                <Camera className="h-3.5 w-3.5" />
+                <Camera className="h-3.5 w-3.5 text-sky-300" />
               )}
               <span>Capture &amp; Analyze</span>
             </button>
@@ -194,7 +266,7 @@ export const CameraWorkspaceView: React.FC<CameraWorkspaceViewProps> = ({
               data-testid="camera-quick-prompt-btn"
               disabled={!cameraReady || analyzing || isBlackout}
               onClick={() => handleCapture(QUICK_PROMPT)}
-              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-white/[0.18] bg-[#0b1120]/75 px-3.5 py-2 text-xs font-medium text-slate-100 backdrop-blur-xl transition-all hover:border-sky-300/40 hover:bg-white/[0.14] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-[rgba(125,211,252,0.18)] bg-[rgba(7,19,29,0.78)] px-3.5 py-2 text-xs font-medium text-[#f0f9ff] backdrop-blur-xl transition-all hover:border-[rgba(125,211,252,0.32)] hover:bg-[rgba(15,41,58,0.72)] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Sparkles className="h-3.5 w-3.5 text-sky-300" />
               <span>{QUICK_PROMPT}</span>

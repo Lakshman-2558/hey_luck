@@ -563,17 +563,101 @@ class ChatOrchestrator:
         # Attach authoritative per-utterance language policy (Roman Telugu default for Telugu)
         memory_brief += "\n\n" + build_turn_language_directive(cleaned, language)
 
-        # Attach in-memory camera observation if available
+        # Attach in-memory camera observation if available, or auto-capture on visual questions
+        cam_desc = ""
         try:
             from backend.tools.execution_context import ExecutionContext
             exec_ctx = ExecutionContext.get_instance()
-            cam_desc = exec_ctx.get_last_camera_description()
-            if cam_desc and cam_desc.strip():
-                cam_text = exec_ctx.get_last_camera_extracted_text()
+            cam_desc = (exec_ctx.get_last_camera_description() or "").strip()
+            cam_text = exec_ctx.get_last_camera_extracted_text()
+
+            if self._is_visual_camera_question(cleaned) and not getattr(sec_mgr, "is_blackout", False):
+                from backend.tools.tools.camera_tools import _broadcast_camera_state, get_camera_service
+
+                cam_svc = get_camera_service()
+                if not cam_svc.is_active and not cam_desc and cam_svc.has_permission():
+                    # Prefer pulling a fresh frame from the connected desktop Live Vision UI first
+                    # (avoids OpenCV/NumPy & Windows webcam exclusive-lock conflicts)
+                    try:
+                        from backend.tools.tools.camera_tools import request_live_camera_frame
+
+                        live_frame = request_live_camera_frame(timeout_sec=5.0, session_id=session_id)
+                        if live_frame is not None and live_frame.has_content():
+                            from backend.ai import get_ai_manager
+                            from backend.vision.analyzer import VisionAnalyzer
+
+                            analyzer = cam_svc.vision_analyzer or VisionAnalyzer(provider=get_ai_manager())
+                            analysis = analyzer.analyze_camera_frame(live_frame, prompt=cleaned)
+                            obs_desc = (getattr(analysis, "description", "") or "").strip()
+                            obs_ocr = (getattr(analysis, "ocr_text", "") or "").strip()
+                            if obs_desc:
+                                cam_desc = obs_desc
+                                cam_text = obs_ocr or cam_text
+                                exec_ctx.set_camera_frame(None, obs_desc, obs_ocr, ocr_success=bool(obs_ocr))
+                    except Exception as live_exc:
+                        logger.debug("Live UI camera frame pull skipped: %s", live_exc)
+
+                    if not cam_desc:
+                        try:
+                            if cam_svc.start():
+                                _broadcast_camera_state(
+                                    cam_svc.state.value,
+                                    True,
+                                    device=(
+                                        cam_svc.current_device.device_info.model_dump()
+                                        if cam_svc.current_device
+                                        else None
+                                    ),
+                                    source="auto_visual_question",
+                                )
+                        except Exception as start_exc:
+                            logger.debug("Auto-start permitted camera skipped: %s", start_exc)
+
+                if cam_svc.is_active:
+                    try:
+                        obs = cam_svc.observe_and_analyze(prompt=cleaned)
+                        if obs.status == "success" and obs.analysis is not None:
+                            obs_desc = (getattr(obs.analysis, "description", "") or "").strip()
+                            obs_ocr = (getattr(obs.analysis, "ocr_text", "") or "").strip()
+                            if obs_desc:
+                                cam_desc = obs_desc
+                                cam_text = obs_ocr or cam_text
+                                exec_ctx.set_camera_frame(
+                                    None,
+                                    obs_desc,
+                                    obs_ocr,
+                                    ocr_success=bool(obs_ocr),
+                                )
+                    except Exception as obs_exc:
+                        logger.debug("Auto camera observation capture failed: %s", obs_exc)
+                elif not cam_desc:
+                    memory_brief += (
+                        "\n\nCAMERA STATUS: Integrated camera is available via the start_camera / "
+                        "analyze_camera_frame tools, but is currently OFF pending user permission. "
+                        "Do NOT claim you lack camera access; offer to turn on the camera or call start_camera."
+                    )
+
+            if cam_desc:
                 text_info = f"\nExtracted Text: {cam_text}" if cam_text else ""
                 memory_brief += f"\n\nCURRENT IN-MEMORY CAMERA IMAGE OBSERVATION:\n{cam_desc}{text_info}"
         except Exception as cam_exc:
             logger.debug("Failed attaching camera observation to memory brief: %s", cam_exc)
+
+        # Guard ambiguous Amazon search requests before invoking the LLM or reusing stale queries
+        if self._is_ambiguous_amazon_search(cleaned) and not self._has_resolved_product_context(
+            recent_history, cam_desc
+        ):
+            clarify_q = "What would you like me to search for on Amazon?"
+            self._task_mgr.mark_waiting_for_input(task_rec.task_id, clarify_q)
+            self._set_tools_executed(session_id, [])
+            self._record_assistant_turn(
+                session_id,
+                clarify_q,
+                owner_id=owner_id,
+                client_message_id=client_message_id,
+                clarification_pending=True,
+            )
+            return clarify_q
 
         browser_brief = ""
         active_browser = False
@@ -711,7 +795,10 @@ class ChatOrchestrator:
         )
 
         # Clarify missing user preferences before invoking tools or inventing assumptions
-        if turn_route.needs_clarification:
+        # (unless an active camera observation already resolves vague 'search it on Amazon')
+        if turn_route.needs_clarification and not (
+            cam_desc and self._is_ambiguous_amazon_search(cleaned)
+        ):
             question = (turn_route.clarification_prompt or "Could you share a few more details before I proceed?").strip()
             if turn_route.transactional_context is not None:
                 self._sync_transactional_context(
@@ -1502,12 +1589,149 @@ class ChatOrchestrator:
         return parse_text_tool_calls(text, allowed if allowed else None)
 
     @staticmethod
+    def _is_visual_camera_question(text: str) -> bool:
+        """Detect turns asking Hey Luck to look through the integrated camera right now."""
+        lower = (text or "").strip().lower()
+        if not lower:
+            return False
+        # Normalize common STT mishearings ("in hand" -> "in and" / "in end")
+        normalized = (
+            lower.replace(" in my and", " in my hand")
+            .replace(" in and ", " in hand ")
+            .replace(" product in and", " product in hand")
+            .replace(" item in and", " item in hand")
+            .replace(" in my end", " in my hand")
+            .replace(" product in end", " product in hand")
+        )
+        patterns = (
+            "can you see me",
+            "do you see me",
+            "see me",
+            "what am i holding",
+            "what's in my hand",
+            "what is in my hand",
+            "in my hand",
+            "in hand",
+            "product in hand",
+            "product in my hand",
+            "item in my hand",
+            "this product",
+            "search this",
+            "buy this",
+            "what am i showing",
+            "what am i wearing",
+            "what is this",
+            "what's this",
+            "whats this",
+            "look at this",
+            "look at me",
+            "what do you see",
+            "tell me what you see",
+            "check my camera",
+            "use the camera",
+            "from my camera",
+            "on camera",
+            "దిస్ ప్రోడక్ట్",
+            "ఈ ప్రోడక్ట్",
+            "నా చేతిలో",
+            "ఇది ఏమిటి",
+            "నేను ఏమి పట్టుకున్నాను",
+            "కనిపిస్తుందా",
+            "यह क्या है",
+            "मेरे हाथ में",
+            "क्या दिख रहा है",
+            "क्या देख सकते हो",
+        )
+        return any(p in normalized for p in patterns)
+
+    @staticmethod
+    def _is_generic_product_query(query: str) -> bool:
+        """Return True for placeholder queries like 'product', 'item', 'it', or 'this product'."""
+        import re as _re
+
+        norm = _re.sub(r"\s+", " ", (query or "").strip().lower()).strip(" .!?,:;'\"")
+        return norm in {
+            "",
+            "product", "products", "item", "items", "thing", "things",
+            "this", "that", "it", "one", "something", "anything", "object", "stuff",
+            "this product", "that product", "this item", "that item", "my product",
+            "product in hand", "product in my hand", "product in and", "item in hand",
+        }
+
+    @staticmethod
+    def _is_ambiguous_amazon_search(text: str) -> bool:
+        """Detect vague Amazon search commands that omit an explicit product name."""
+        import re as _re
+
+        cleaned = _re.sub(r"\s+", " ", (text or "").strip().lower()).strip(" .!?,:;")
+        if not cleaned or "amazon" not in cleaned:
+            return False
+
+        explicit_vague = (
+            r"^(?:please\s+|can\s+you\s+|hey\s+luck[\s,]+)?(?:search|find|look\s*up|check|buy|order|get|open)"
+            r"(?:\s+(?:for|up))?(?:\s+(?:it|this|that|this\s+one|that\s+one|something|anything))?"
+            r"\s+(?:in|on|at|from)\s+amazon(?:\.in|\.com)?$"
+        )
+        bare_amazon = (
+            r"^(?:please\s+|can\s+you\s+)?(?:open\s+amazon\s+and\s+)?search(?:\s+(?:for\s+)?(?:it|this|that))?"
+            r"\s+(?:in|on|at)\s+amazon(?:\.in|\.com)?$"
+        )
+        search_amazon_only = r"^(?:please\s+)?search\s+amazon(?:\.in|\.com)?(?:\s+for\s+(?:it|this|that|something))?$"
+        return bool(
+            _re.match(explicit_vague, cleaned)
+            or _re.match(bare_amazon, cleaned)
+            or _re.match(search_amazon_only, cleaned)
+        )
+
+    @staticmethod
+    def _has_resolved_product_context(
+        recent_history: list[dict[str, str]] | None,
+        camera_desc: str | None,
+    ) -> bool:
+        """True only when active camera observation or immediately preceding turn names a product."""
+        if (camera_desc or "").strip():
+            return True
+        if not recent_history:
+            return False
+        # Inspect ONLY the immediately preceding turn pair (never older sessions)
+        tail = recent_history[-2:]
+        for turn in reversed(tail):
+            content = (turn.get("content") or "").strip()
+            low = content.lower()
+            if not content:
+                continue
+            if "what would you like me to search for on amazon" in low:
+                continue
+            if ChatOrchestrator._is_ambiguous_amazon_search(content):
+                continue
+            if len(content) >= 4:
+                return True
+        return False
+
+    @staticmethod
+    def _is_amazon_search_tool_call(tool_name: str, args: dict[str, Any]) -> bool:
+        n = str(tool_name or "").strip().lower()
+        if n == "search_amazon":
+            return True
+        if n in ("browser_open", "open_website", "open_browser", "navigate_browser"):
+            url_val = str(args.get("url") or "").lower()
+            if "amazon." in url_val and ("/s?" in url_val or "k=" in url_val or "search" in url_val):
+                return True
+        return False
+
+    @staticmethod
     def _is_affirmative_text(lower_msg: str) -> bool:
         affirmative_tokens = (
             "yes", "yeah", "yep", "sure", "proceed", "continue", "ok", "okay",
             "confirm", "do it", "go ahead", "start", "allow",
-            "అవును", "సరే", "చెయ్యి", "ముందుకు సాగండి", "హా",
-            "हाँ", "हां", "ठीक है", "शुरू करो", "आगे बढ़ो", "करो",
+            # Telugu native + English transliterations heard by multilingual STT
+            "అవును", "సరే", "చెయ్యి", "చేయి", "ముందుకు సాగండి", "ముందుకు", "హా", "హాం",
+            "కంటిన్యూ", "ఓకే", "ఓకె", "ఎస్", "యస్", "ష్యూర్", "కన్ఫర్మ్", "ప్రొసీడ్", "స్టార్ట్", "అలో", "అనుమతించు",
+            # Hindi native + English transliterations heard by multilingual STT
+            "हाँ", "हां", "ठीक है", "ठीक", "शुरू करो", "आगे बढ़ो", "करो", "जारी रखो", "जारी",
+            "कंटिन्यू", "ओके", "यस", "कन्फर्म", "प्रोसीड", "स्टार्ट", "अलाउ",
+            # Tamil native + English transliterations
+            "ஆமாம்", "சரி", "தொடரவும்", "கன்டினியூ", "ஓகே",
         )
         return any(
             tok == lower_msg
@@ -1520,8 +1744,12 @@ class ChatOrchestrator:
     def _is_negative_text(lower_msg: str) -> bool:
         negative_tokens = (
             "no", "nope", "cancel", "stop", "dont", "don't", "deny",
-            "వద్దు", "ఆపు", "రద్దు",
-            "नहीं", "रोको", "रद्द करो", "मत करो",
+            # Telugu native + English transliterations
+            "వద్దు", "ఆపు", "రద్దు", "కాదు", "నో", "క్యాన్సిల్", "స్టాప్", "బంద్",
+            # Hindi native + English transliterations
+            "नहीं", "रोको", "रद्द करो", "रद्द", "मत करो", "नो", "कैंसल", "स्टॉप",
+            # Tamil native + English transliterations
+            "இல்லை", "வேண்டாம்", "நிறுத்து", "ரத்து",
         )
         return any(
             tok == lower_msg
@@ -2191,6 +2419,7 @@ class ChatOrchestrator:
         unrecovered_issue: str | None = None
         last_issue_is_blocker = False
         failed_call_sigs: set[str] = set()
+        failed_camera_calls: set[str] = set()
         recovery_turns = 0
         max_recovery_turns = 2
         while function_calls and iteration < max_tool_iterations:
@@ -2228,6 +2457,30 @@ class ChatOrchestrator:
 
                 tool_name = fc.get("name", "")
                 args = fc.get("args", {})
+                if self._is_amazon_search_tool_call(tool_name, args):
+                    import urllib.parse as _urlparse
+
+                    raw_q = str(args.get("query") or "").strip()
+                    if not raw_q and args.get("url"):
+                        parsed_qs = _urlparse.parse_qs(_urlparse.urlsplit(str(args.get("url"))).query)
+                        raw_q = str((parsed_qs.get("k") or parsed_qs.get("q") or [""])[0]).strip()
+                    is_generic_q = self._is_generic_product_query(raw_q)
+                    if is_generic_q or self._is_ambiguous_amazon_search(user_request):
+                        from backend.tools.execution_context import ExecutionContext
+
+                        cam_now = ExecutionContext.get_instance().get_last_camera_description()
+                        if is_generic_q or not self._has_resolved_product_context(recent_history, cam_now):
+                            clarify_q = "What would you like me to search for on Amazon?"
+                            self._task_mgr.mark_waiting_for_input(task_rec.task_id, clarify_q)
+                            self._set_tools_executed(sid, all_tools_executed)
+                            self._record_assistant_turn(
+                                sid,
+                                clarify_q,
+                                owner_id=owner_id,
+                                client_message_id=client_message_id,
+                                clarification_pending=True,
+                            )
+                            return clarify_q
                 if _is_browser_tool(tool_name) and not has_browser_activity:
                     has_browser_activity = True
                     max_tool_iterations = 20
@@ -2248,14 +2501,17 @@ class ChatOrchestrator:
                 except Exception:
                     call_sig = f"{tool_name}:{str(args)}"
 
-                if call_sig in failed_call_sigs and tool_name.startswith("browser_"):
+                if (
+                    (call_sig in failed_call_sigs and tool_name.startswith("browser_"))
+                    or (tool_name in failed_camera_calls)
+                ):
                     from backend.tools.tool_schema import ToolResult
                     tool_res = ToolResult(
                         success=False,
                         tool_name=tool_name,
                         error=(
                             f"Refused blind repeat of previously failing action '{tool_name}' "
-                            f"with identical arguments {args}. Try inspecting the page or using a different selector/container."
+                            f"with identical arguments {args}. Stop retrying and ask the user or try an alternative."
                         ),
                         verified=False,
                     )
@@ -2344,6 +2600,8 @@ class ChatOrchestrator:
                 else:
                     any_tool_failed = True
                     failed_call_sigs.add(call_sig)
+                    if tool_name in ("analyze_camera_frame", "capture_camera_frame", "start_camera"):
+                        failed_camera_calls.add(tool_name)
                     err_txt = str(tool_res.error or f"Tool '{tool_name}' failed.")
                     unrecovered_issue = err_txt
                     err_low = err_txt.lower()
@@ -2651,12 +2909,28 @@ class ChatOrchestrator:
         )
 
     def clear_session(self, session_id: str | None = None, *, owner_id: str | None = None) -> None:
-        """Clear active conversation history without deleting SQLite long-term memories."""
+        """Clear active conversation history and cached browser/goal state without deleting long-term memories."""
         sid = (session_id or "").strip() or "default"
+        resolved_owner = owner_id or "local"
         try:
-            self._set_pending_confirmation(sid, None, owner_id=owner_id or "local")
+            self._set_pending_confirmation(sid, None, owner_id=resolved_owner)
         except PermissionError:
             raise
+        except Exception:
+            pass
+        self._transactional_by_session.pop(sid, None)
+        self._routes_by_session.pop(sid, None)
+        try:
+            from backend.tools.execution_context import ExecutionContext
+
+            ExecutionContext.for_session(sid).set_metadata("transactional_context", None)
+            ExecutionContext.get_instance().clear_camera_frame()
+        except Exception:
+            pass
+        try:
+            from backend.browser.session_manager import get_browser_session_manager
+
+            get_browser_session_manager().reset_goal_state(session_id=sid, owner_id=resolved_owner)
         except Exception:
             pass
         self._session_mgr.clear_session(sid)

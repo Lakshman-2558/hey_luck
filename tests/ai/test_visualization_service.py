@@ -25,8 +25,10 @@ from backend.security import (
 )
 from backend.services.visualization_service import (
     VisualizationService,
+    _fetch_pollinations_image,
     _sanitize_mermaid,
     detect_visualization_intent,
+    strip_visual_code_blocks,
 )
 
 
@@ -198,7 +200,76 @@ class TestVisualizationGeneration:
         assert spec.image_url == f"data:image/png;base64,{expected_b64}"
         assert len(provider.image_calls) == 1
 
-    def test_falls_back_to_svg_when_image_model_quota_exhausted(self) -> None:
+    def test_falls_back_to_pollinations_before_svg_when_provider_fails(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        jpeg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIFfake_jpeg"
+        captured: list[str] = []
+
+        def _fake_pollinations(prompt: str, **kwargs: Any) -> tuple[bytes, str]:
+            captured.append(prompt)
+            return jpeg_bytes, "image/jpeg"
+
+        monkeypatch.setattr(
+            "backend.services.visualization_service._fetch_pollinations_image",
+            _fake_pollinations,
+        )
+        provider = _DummyVisualProvider(
+            image_error=ProviderQuotaExceededError("429 RESOURCE_EXHAUSTED"),
+        )
+        svc = VisualizationService(ai_provider=provider)
+
+        spec = svc.generate("Generate an image of a cybernetic owl")
+
+        assert spec.type == "image"
+        assert spec.kind == "image"
+        assert spec.source == "pollinations"
+        expected_b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+        assert spec.image_url == f"data:image/jpeg;base64,{expected_b64}"
+        assert captured == ["Generate an image of a cybernetic owl"]
+        assert len(provider.structured_calls) == 0
+
+    def test_fetch_pollinations_uses_authenticated_gateway_then_public_url(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[tuple[str, dict[str, str], float]] = []
+        jpeg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIFmock"
+
+        class _FakeResp:
+            def __init__(self, status_code: int, content: bytes, content_type: str) -> None:
+                self.status_code = status_code
+                self.content = content
+                self.headers = {"content-type": content_type}
+
+        def _fake_get(url: str, headers: dict[str, str], timeout: float, follow_redirects: bool) -> _FakeResp:
+            calls.append((url, headers, timeout))
+            if "gen.pollinations.ai" in url:
+                return _FakeResp(503, b"unavailable", "text/plain")
+            return _FakeResp(200, jpeg_bytes, "image/jpeg")
+
+        monkeypatch.setattr("backend.services.visualization_service.httpx.get", _fake_get)
+        body, mime = _fetch_pollinations_image(
+            "a futuristic watch", timeout_sec=20.0, api_key="sk_test_dummy"
+        )
+        assert body == jpeg_bytes
+        assert mime == "image/jpeg"
+        assert len(calls) == 2
+        assert calls[0][0].startswith("https://gen.pollinations.ai/image/a%20futuristic%20watch?width=1024&height=1024&nologo=true")
+        assert calls[0][1] == {"Authorization": "Bearer sk_test_dummy"}
+        assert calls[0][2] == 20.0
+        assert calls[1][0] == "https://image.pollinations.ai/prompt/a%20futuristic%20watch?width=1024&height=1024&nologo=true"
+        assert calls[1][1] == {}
+
+    def test_falls_back_to_svg_when_image_model_and_pollinations_unavailable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _fail_pollinations(*_args: Any, **_kwargs: Any) -> tuple[bytes, str]:
+            raise RuntimeError("Pollinations unreachable")
+
+        monkeypatch.setattr(
+            "backend.services.visualization_service._fetch_pollinations_image",
+            _fail_pollinations,
+        )
         svg_payload = """
         {
           "title": "Cybernetic Owl",
@@ -225,6 +296,21 @@ class TestVisualizationGeneration:
         assert "<script" not in spec.svg_markup.lower()
         assert len(provider.image_calls) == 1
         assert len(provider.structured_calls) == 1
+
+    def test_strip_visual_code_blocks_removes_svg_and_mermaid_fences(self) -> None:
+        raw = (
+            "Here is your diagram:\n\n"
+            "```mermaid\nflowchart TD\nA --> B\n```\n\n"
+            "And a vector sketch:\n"
+            "```svg\n<svg viewBox='0 0 10 10'><circle r='5'/></svg>\n```\n\n"
+            "Let me know if you want changes."
+        )
+        cleaned = strip_visual_code_blocks(raw)
+        assert "```mermaid" not in cleaned
+        assert "```svg" not in cleaned
+        assert "<svg" not in cleaned
+        assert "Here is your diagram:" in cleaned
+        assert "Let me know if you want changes." in cleaned
 
     def test_blackout_blocks_generation_instead_of_falling_back(self) -> None:
         sec = get_security_manager()

@@ -4,25 +4,37 @@
 
 @layer base {
   :root {
-    --background: 222 47% 8%;
-    --foreground: 210 40% 98%;
-    --card: 222 40% 11%;
-    --card-foreground: 210 40% 98%;
-    --popover: 222 42% 10%;
-    --popover-foreground: 210 40% 98%;
-    --primary: 199 95% 84%;
-    --primary-foreground: 222 47% 11%;
-    --secondary: 217 33% 17%;
-    --secondary-foreground: 210 40% 96%;
-    --muted: 217 32% 16%;
-    --muted-foreground: 215 20% 65%;
-    --accent: 199 89% 70%;
-    --accent-foreground: 222 47% 11%;
+    --hl-bg-void: #03070b;
+    --hl-bg-base: #07131d;
+    --hl-surface-glass: rgba(10, 26, 38, 0.72);
+    --hl-surface-elevated: rgba(15, 41, 58, 0.45);
+    --hl-border-rim: rgba(125, 211, 252, 0.24);
+    --hl-border-subtle: rgba(125, 211, 252, 0.12);
+    --hl-glow-cyan: #0ea5e9;
+    --hl-accent-cyan: #38bdf8;
+    --hl-glow-ice: #e0f7ff;
+    --hl-text-primary: #f0f9ff;
+    --hl-text-secondary: #94a3b8;
+
+    --background: 207 61% 7%;
+    --foreground: 204 100% 97%;
+    --card: 205 58% 9%;
+    --card-foreground: 204 100% 97%;
+    --popover: 205 60% 8%;
+    --popover-foreground: 204 100% 97%;
+    --primary: 199 95% 60%;
+    --primary-foreground: 204 100% 97%;
+    --secondary: 204 59% 14%;
+    --secondary-foreground: 204 100% 97%;
+    --muted: 205 46% 12%;
+    --muted-foreground: 215 16% 65%;
+    --accent: 199 95% 60%;
+    --accent-foreground: 204 100% 97%;
     --destructive: 0 72% 51%;
-    --destructive-foreground: 210 40% 98%;
-    --border: 215 28% 24%;
-    --input: 215 28% 20%;
-    --ring: 199 89% 70%;
+    --destructive-foreground: 204 100% 97%;
+    --border: 200 45% 22%;
+    --input: 203 50% 15%;
+    --ring: 199 95% 60%;
     --radius: 1rem;
   }
 }
@@ -40,39 +52,65 @@
     margin: 0;
     padding: 0;
     background-color: transparent;
-    color: #f8fafc;
+    color: var(--hl-text-primary);
     font-family: "Inter", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
   }
 }
 
-/* Luminous frosted-glass bento shell background */
+/* Deep midnight-teal and ice-cyan obsidian-glass shell background */
 .bento-canvas {
-  background-color: #0b1120;
-  background-image:
-    radial-gradient(circle at 20% 20%, rgba(56, 189, 248, 0.12), transparent 45%),
-    radial-gradient(circle at 80% 75%, rgba(129, 140, 248, 0.10), transparent 45%);
+  background-color: var(--hl-bg-void);
+  background:
+    radial-gradient(ellipse 62% 52% at 50% 42%, rgba(14, 165, 233, 0.18) 0%, rgba(15, 41, 58, 0.45) 48%, rgba(3, 7, 11, 0.96) 100%),
+    linear-gradient(180deg, #050d14 0%, #071520 52%, #03070b 100%);
 }
 
 .bento-dot-grid {
-  background-image: radial-gradient(circle at 1px 1px, #ffffff 1px, transparent 0);
+  background-image: radial-gradient(circle at 1px 1px, rgba(224, 247, 255, 0.85) 1px, transparent 0);
   background-size: 28px 28px;
 }
 
 .glass-panel {
-  background: rgba(255, 255, 255, 0.06);
-  backdrop-filter: blur(28px);
-  -webkit-backdrop-filter: blur(28px);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: var(--hl-surface-glass);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid var(--hl-border-subtle);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.22),
-    0 20px 50px -20px rgba(0, 0, 0, 0.65);
+    inset 0 1px 0 rgba(224, 247, 255, 0.08),
+    0 18px 48px rgba(2, 132, 199, 0.14);
+}
+
+.glass-panel:focus-within {
+  border-color: var(--hl-border-rim);
 }
 
 .glass-subtle {
-  background: rgba(255, 255, 255, 0.06);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: var(--hl-surface-elevated);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid var(--hl-border-subtle);
+}
+
+/* Acoustic Core ambient bloom & bottom specular sweep */
+.orb-core-bloom {
+  background: radial-gradient(
+    circle at 50% 56%,
+    rgba(224, 247, 255, 0.45) 0%,
+    rgba(56, 189, 248, 0.25) 26%,
+    rgba(2, 132, 199, 0.12) 56%,
+    transparent 78%
+  );
+}
+
+.stage-bottom-sweep {
+  background: linear-gradient(
+    90deg,
+    transparent 10%,
+    rgba(56, 189, 248, 0.18) 38%,
+    rgba(224, 247, 255, 0.42) 50%,
+    rgba(56, 189, 248, 0.18) 62%,
+    transparent 90%
+  );
 }
 
 /* Slim frosted scrollbar */
@@ -86,10 +124,10 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.28);
+  background: rgba(125, 211, 252, 0.18);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(125, 211, 252, 0.48);
+  background: rgba(56, 189, 248, 0.42);
 }

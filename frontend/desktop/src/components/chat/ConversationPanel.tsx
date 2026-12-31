@@ -48,6 +48,14 @@ interface ConversationPanelProps {
   composerRef?: React.RefObject<HTMLTextAreaElement | null>;
 }
 
+const VISUAL_CODE_FENCE_RE =
+  /```(?:svg|mermaid)\b[^\n]*\n[\s\S]*?```|```xml\b[^\n]*\n\s*(?:<\?xml[^>]*>\s*)?<svg\b[\s\S]*?```/gi;
+
+function stripVisualCodeBlocks(content: string): string {
+  const cleaned = content.replace(VISUAL_CODE_FENCE_RE, "").replace(/\n{3,}/g, "\n\n").trim();
+  return cleaned;
+}
+
 function renderFormattedContent(content: string): React.ReactNode {
   const parts = content.split(/(```[\s\S]*?```)/g);
   return parts.map((segment, idx) => {
@@ -170,9 +178,9 @@ export const ConversationPanel: React.FC<ConversationPanelProps> = ({
       className="glass-panel flex h-full w-full min-h-[460px] flex-col overflow-hidden rounded-3xl"
     >
       {/* Session Chat Header */}
-      <div className="flex items-center justify-between gap-2 border-b border-white/[0.12] px-4 py-3">
+      <div className="flex items-center justify-between gap-2 border-b border-[rgba(125,211,252,0.12)] px-4 py-3">
         <div className="min-w-0">
-          <p className="truncate text-sm font-semibold text-slate-50">
+          <p className="truncate text-sm font-semibold text-[#f0f9ff]">
             {sessionTitle && sessionTitle !== "Today" ? sessionTitle : "Session Chat"}
           </p>
           <p
@@ -266,8 +274,8 @@ export const ConversationPanel: React.FC<ConversationPanelProps> = ({
                 <div
                   className={
                     isUser
-                      ? "max-w-[88%] rounded-2xl rounded-tr-sm border border-white/[0.16] bg-white/[0.12] px-3.5 py-2.5 text-[13px] leading-relaxed text-slate-50 backdrop-blur-md"
-                      : "max-w-[92%] rounded-2xl rounded-tl-sm border border-white/[0.12] bg-white/[0.06] px-3.5 py-2.5 text-[13px] leading-relaxed text-slate-100 backdrop-blur-md"
+                      ? "max-w-[88%] rounded-2xl rounded-tr-sm border border-[rgba(125,211,252,0.24)] bg-[rgba(15,41,58,0.62)] px-3.5 py-2.5 text-[13px] leading-relaxed text-[#f0f9ff] backdrop-blur-md"
+                      : "max-w-[92%] rounded-2xl rounded-tl-sm border border-[rgba(125,211,252,0.12)] bg-[rgba(10,26,38,0.58)] px-3.5 py-2.5 text-[13px] leading-relaxed text-[#f0f9ff] backdrop-blur-md"
                   }
                 >
                   {msg.imageDataUrl && (
@@ -278,15 +286,22 @@ export const ConversationPanel: React.FC<ConversationPanelProps> = ({
                       className="mb-2 max-h-40 w-full rounded-xl border border-white/[0.14] object-cover"
                     />
                   )}
-                  {msg.content ? (
-                    renderFormattedContent(msg.content)
-                  ) : (
-                    <span className="inline-flex items-center gap-1.5 text-xs text-slate-300">
-                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-sky-300" />
-                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-indigo-300 [animation-delay:120ms]" />
-                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-teal-300 [animation-delay:240ms]" />
-                    </span>
-                  )}
+                  {(() => {
+                    const displayContent =
+                      !isUser && attachedViz
+                        ? stripVisualCodeBlocks(msg.content) ||
+                          (msg.content.trim() ? "Visual displayed in the Visualization Stage." : "")
+                        : msg.content;
+                    return displayContent ? (
+                      renderFormattedContent(displayContent)
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 text-xs text-slate-300">
+                        <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-sky-300" />
+                        <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-indigo-300 [animation-delay:120ms]" />
+                        <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-teal-300 [animation-delay:240ms]" />
+                      </span>
+                    );
+                  })()}
                   {msg.streaming && msg.content && (
                     <span className="ml-1 inline-block h-3.5 w-1.5 animate-pulse rounded-sm bg-sky-300 align-middle" />
                   )}
@@ -364,14 +379,14 @@ export const ConversationPanel: React.FC<ConversationPanelProps> = ({
       </div>
 
       {/* Bottom Chat Input Dock */}
-      <div className="border-t border-white/[0.1] bg-white/[0.03] p-3">
+      <div className="border-t border-[rgba(125,211,252,0.12)] bg-[rgba(7,19,29,0.5)] p-3">
         {isBlackout && (
           <div className="mb-2 rounded-xl border border-rose-400/25 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-200">
             BLACKOUT privacy mode is active — microphone, camera, and cloud AI are disabled.
           </div>
         )}
 
-        <div className="flex items-end gap-2 rounded-2xl border border-white/[0.14] bg-white/[0.06] p-2 backdrop-blur-xl transition-colors focus-within:border-sky-300/40 focus-within:ring-1 focus-within:ring-sky-300/20">
+        <div className="flex items-end gap-2 rounded-2xl border border-[rgba(125,211,252,0.14)] bg-[rgba(10,26,38,0.72)] p-2 backdrop-blur-xl transition-colors focus-within:border-[rgba(125,211,252,0.32)] focus-within:ring-1 focus-within:ring-sky-400/20">
           <Button
             type="button"
             variant="secondary"
@@ -461,7 +476,7 @@ export const ConversationPanel: React.FC<ConversationPanelProps> = ({
               onClick={onSend}
               title="Send message"
               aria-label="Send message"
-              className="shrink-0 bg-sky-200 text-slate-950 hover:bg-white"
+              className="shrink-0 border border-[rgba(125,211,252,0.32)] bg-[#0f293a]/90 text-[#e0f7ff] shadow-[0_4px_14px_rgba(2,132,199,0.2)] hover:border-sky-300/60 hover:bg-[#14374e]"
             >
               <Send className="h-4 w-4" />
             </Button>

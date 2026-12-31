@@ -38,6 +38,8 @@ class CreateSessionRequest(BaseModel):
 
     session_id: str | None = Field(default=None, min_length=1, max_length=128)
     title: str | None = Field(default=None, max_length=120)
+    previous_session_id: str | None = Field(default=None, min_length=1, max_length=128)
+    reset_browser_state: bool = False
 
 
 class RenameSessionRequest(BaseModel):
@@ -183,6 +185,32 @@ def create_session(
         )
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
+    if req.reset_browser_state or req.previous_session_id:
+        try:
+            ExecutionContext.get_instance().clear_camera_frame()
+        except Exception:
+            pass
+        prev_sid = (req.previous_session_id or "").strip() or None
+        for sid_to_clear in [s for s in (prev_sid, record.session_id) if s]:
+            try:
+                orchestrator._transactional_by_session.pop(sid_to_clear, None)
+                orchestrator._routes_by_session.pop(sid_to_clear, None)
+                sid_ctx = ExecutionContext.for_session(sid_to_clear)
+                sid_ctx.set_metadata("transactional_context", None)
+                sid_ctx.clear_camera_frame()
+                orchestrator._set_pending_confirmation(sid_to_clear, None, owner_id=owner_id)
+            except Exception:
+                pass
+            try:
+                from backend.browser.session_manager import get_browser_session_manager
+
+                get_browser_session_manager().reset_goal_state(
+                    session_id=sid_to_clear,
+                    owner_id=owner_id,
+                )
+            except Exception:
+                pass
     return SessionSummaryResponse.from_record(record)
 
 

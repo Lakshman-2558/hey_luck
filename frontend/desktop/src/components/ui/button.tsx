@@ -3,20 +3,20 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "@/lib/utils";
 
 const buttonVariants = cva(
-  "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-xl text-sm font-medium transition-all duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/60 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0b1120] disabled:pointer-events-none disabled:opacity-45 active:scale-[0.98]",
+  "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-xl text-sm font-medium transition-all duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/50 focus-visible:ring-offset-2 focus-visible:ring-offset-[#03070b] disabled:pointer-events-none disabled:opacity-45 active:scale-[0.98]",
   {
     variants: {
       variant: {
         default:
-          "bg-sky-200 text-slate-950 shadow-sm hover:bg-white",
+          "border border-[rgba(125,211,252,0.28)] bg-[#0f293a]/90 text-[#f0f9ff] shadow-[0_6px_18px_rgba(2,132,199,0.16)] hover:border-[rgba(125,211,252,0.48)] hover:bg-[#14374e]",
         secondary:
-          "bg-white/[0.07] text-slate-100 border border-white/[0.14] hover:bg-white/[0.12] hover:border-sky-300/35",
+          "bg-[rgba(15,41,58,0.45)] text-[#f0f9ff] border border-[rgba(125,211,252,0.12)] hover:bg-[rgba(15,41,58,0.7)] hover:border-[rgba(125,211,252,0.24)]",
         ghost:
-          "text-slate-300 hover:bg-white/[0.08] hover:text-white",
+          "text-slate-300 hover:bg-[rgba(15,41,58,0.45)] hover:text-[#f0f9ff]",
         outline:
-          "border border-white/[0.14] bg-white/[0.04] text-slate-100 hover:bg-white/[0.09] hover:border-sky-300/35",
+          "border border-[rgba(125,211,252,0.18)] bg-[rgba(10,26,38,0.45)] text-[#f0f9ff] hover:bg-[rgba(15,41,58,0.6)] hover:border-[rgba(125,211,252,0.3)]",
         destructive:
-          "bg-rose-500/85 text-white hover:bg-rose-400 shadow-sm shadow-rose-950/40",
+          "bg-rose-500/80 text-white hover:bg-rose-500 shadow-sm shadow-rose-950/40",
       },
       size: {
         default: "h-9 px-4 py-2",

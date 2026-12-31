@@ -10,12 +10,15 @@ from __future__ import annotations
 import base64
 import json
 import re
+import urllib.parse
 import uuid
 from typing import Any, Literal
 
+import httpx
 from pydantic import BaseModel, Field
 
 from backend.ai import AIProviderError, ModelProfileName, build_routing_kwargs, get_ai_manager
+from backend.core.config import get_settings
 from backend.core.logging import get_logger
 from backend.security import PrivacyBlackoutError, get_security_manager
 
@@ -146,6 +149,10 @@ class _GeneratedVisualizationPayload(BaseModel):
 
 
 _MERMAID_FENCE_RE = re.compile(r"```mermaid\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_VISUAL_CODE_FENCE_RE = re.compile(
+    r"```(?:svg|mermaid)\b[^\n]*\n.*?```|```xml\b[^\n]*\n\s*(?:<\?xml[^>]*>\s*)?<svg\b.*?```",
+    re.DOTALL | re.IGNORECASE,
+)
 _SVG_SCRIPT_RE = re.compile(r"<\s*(script|foreignObject|iframe|object|embed)\b[^>]*>.*?<\s*/\s*\1\s*>", re.DOTALL | re.IGNORECASE)
 _SVG_SELF_CLOSE_DANGEROUS_RE = re.compile(r"<\s*(script|foreignObject|iframe|object|embed)\b[^>]*/\s*>", re.IGNORECASE)
 _SVG_EVENT_ATTR_RE = re.compile(r"\s+on[a-z]+\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)", re.IGNORECASE)
@@ -253,6 +260,109 @@ def _sanitize_mermaid(raw_code: str) -> str:
     return code
 
 
+def strip_visual_code_blocks(text: str) -> str:
+    """Remove raw fenced SVG and Mermaid code blocks already shown in the Visualization Stage."""
+    raw = text or ""
+    if not raw.strip():
+        return ""
+    cleaned = _VISUAL_CODE_FENCE_RE.sub("", raw)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned
+
+
+def _extract_image_title(prompt: str) -> str:
+    """Derive a concise human-readable title from an image generation prompt."""
+    short_title = re.sub(
+        r"^(?:please\s+|can\s+you\s+)?(?:generate|create|make|draw|paint|sketch|render|show)\s+(?:me\s+)?(?:an?\s+)?(?:image|picture|photo|artwork|illustration|portrait|wallpaper|logo|poster)\s+(?:of\s+)?",
+        "",
+        (prompt or "").strip(),
+        flags=re.I,
+    ).strip(" .!?")
+    return (short_title or prompt or "Generated Image")[:64].strip().capitalize() or "Generated Image"
+
+
+def _sniff_image_mime(data: bytes, header_content_type: str = "") -> str | None:
+    """Validate and infer a safe raster image MIME type from response headers or magic bytes."""
+    ctype = (header_content_type or "").split(";", 1)[0].strip().lower()
+    if ctype.startswith("image/") and ctype != "image/svg+xml":
+        return ctype
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"RIFF") and len(data) >= 12 and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    return None
+
+
+def _fetch_pollinations_image(
+    prompt: str,
+    *,
+    width: int = 1024,
+    height: int = 1024,
+    timeout_sec: float | None = None,
+    api_key: str | None = None,
+) -> tuple[bytes, str]:
+    """Fetch a raster image from Pollinations.ai and return (bytes, mime_type).
+
+    Tries the authenticated gateway (gen.pollinations.ai) first when POLLINATIONS_API_KEY
+    is configured, then falls back to the classic public image.pollinations.ai endpoint.
+    """
+    settings = get_settings()
+    resolved_key = (
+        api_key if api_key is not None else getattr(settings, "pollinations_api_key", "")
+    ).strip()
+    resolved_timeout = float(
+        timeout_sec if timeout_sec is not None else getattr(settings, "pollinations_timeout_sec", 20.0)
+    )
+    resolved_timeout = max(2.0, min(resolved_timeout, 60.0))
+
+    encoded = urllib.parse.quote(prompt.strip(), safe="")
+    candidates: list[tuple[str, dict[str, str]]] = []
+    if resolved_key:
+        candidates.append(
+            (
+                f"https://gen.pollinations.ai/image/{encoded}?width={width}&height={height}&nologo=true",
+                {"Authorization": f"Bearer {resolved_key}"},
+            )
+        )
+    candidates.append(
+        (
+            f"https://image.pollinations.ai/prompt/{encoded}?width={width}&height={height}&nologo=true",
+            {},
+        )
+    )
+
+    last_err: Exception | None = None
+    for url, headers in candidates:
+        host = urllib.parse.urlsplit(url).netloc
+        try:
+            resp = httpx.get(
+                url,
+                headers=headers,
+                timeout=resolved_timeout,
+                follow_redirects=True,
+            )
+            if resp.status_code != 200:
+                last_err = AIProviderError(f"Pollinations ({host}) returned HTTP {resp.status_code}.")
+                logger.info("Pollinations image attempt on %s returned HTTP %d", host, resp.status_code)
+                continue
+            body = resp.content or b""
+            mime = _sniff_image_mime(body, resp.headers.get("content-type", ""))
+            if not body or not mime:
+                last_err = AIProviderError(f"Pollinations ({host}) did not return valid raster image bytes.")
+                logger.info("Pollinations image attempt on %s returned non-image payload.", host)
+                continue
+            return body, mime
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            logger.info("Pollinations image attempt on %s failed: %s", host, type(exc).__name__)
+
+    raise AIProviderError(f"Pollinations image generation failed: {last_err}")
+
+
 def extract_visualization_from_reply(reply: str, title_hint: str = "") -> VisualizationSpec | None:
     """Extract an embedded Mermaid diagram block directly from an assistant reply if present."""
     match = _MERMAID_FENCE_RE.search(reply or "")
@@ -320,7 +430,7 @@ class VisualizationService:
         target_kind = preferred_kind or (intent.kind if intent.requested else "visual_explanation")
         provider = self._get_provider()
 
-        # 2. For explicit image requests, try real raster image generation first, then SVG fallback
+        # 2. For explicit image requests: primary AI raster provider -> Pollinations.ai -> SVG fallback
         svg_fallback_reason = ""
         if target_kind == "image":
             can_gen_img = callable(getattr(provider, "generate_image", None)) and (
@@ -332,13 +442,7 @@ class VisualizationService:
                     if isinstance(img_res, tuple) and len(img_res) == 2 and img_res[0]:
                         img_bytes, mime_type = img_res
                         b64 = base64.b64encode(img_bytes).decode("ascii")
-                        short_title = re.sub(
-                            r"^(?:please\s+|can\s+you\s+)?(?:generate|create|make|draw|paint|sketch|render|show)\s+(?:me\s+)?(?:an?\s+)?(?:image|picture|photo|artwork|illustration|portrait|wallpaper|logo|poster)\s+(?:of\s+)?",
-                            "",
-                            cleaned_msg,
-                            flags=re.I,
-                        ).strip(" .!?")
-                        title = (short_title or cleaned_msg)[:64].strip().capitalize() or "Generated Image"
+                        title = _extract_image_title(cleaned_msg)
                         return VisualizationSpec(
                             title=title,
                             subtitle="Generated in Hey Luck Visualization Workspace",
@@ -351,13 +455,38 @@ class VisualizationService:
                 except PrivacyBlackoutError:
                     raise
                 except (NotImplementedError, AIProviderError) as img_exc:
-                    logger.info("Raster image generation unavailable (%s); falling back to structured SVG visual.", img_exc)
+                    logger.info("Raster image generation unavailable (%s); trying Pollinations.ai.", img_exc)
                     svg_fallback_reason = "Vector illustration (raster image quota or model unavailable)"
                 except Exception as img_exc:
-                    logger.info("Raster image generation fallback triggered (%s).", img_exc)
+                    logger.info("Raster image generation fallback triggered (%s); trying Pollinations.ai.", img_exc)
                     svg_fallback_reason = "Vector illustration fallback"
             else:
                 svg_fallback_reason = "Vector illustration (active provider has no raster image model)"
+
+            # Primary free raster fallback: Pollinations.ai (respects BLACKOUT checked above)
+            try:
+                if sec.is_blackout:
+                    raise PrivacyBlackoutError("Visualization generation is blocked in BLACKOUT mode.")
+                poll_bytes, poll_mime = _fetch_pollinations_image(cleaned_msg)
+                poll_b64 = base64.b64encode(poll_bytes).decode("ascii")
+                title = _extract_image_title(cleaned_msg)
+                return VisualizationSpec(
+                    title=title,
+                    subtitle="Generated via Pollinations.ai",
+                    summary=(
+                        strip_visual_code_blocks(assistant_reply)[:280].strip()
+                        if assistant_reply
+                        else f"Visual render for: {cleaned_msg[:120]}"
+                    ),
+                    type="image",
+                    kind="image",
+                    image_url=f"data:{poll_mime or 'image/jpeg'};base64,{poll_b64}",
+                    source="pollinations",
+                )
+            except PrivacyBlackoutError:
+                raise
+            except Exception as poll_exc:
+                logger.info("Pollinations.ai fallback unavailable (%s); falling back to structured SVG visual.", poll_exc)
 
         svg_directive = (
             "- IMPORTANT: The user requested a visual image/illustration and raster generation is unavailable, "

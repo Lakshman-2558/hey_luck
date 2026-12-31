@@ -18,6 +18,8 @@ SpeechRecognition>=3.10.0
 pyttsx3>=2.90
 edge-tts>=6.1.0
 pygame>=2.5.0
+openwakeword>=0.6.0
+sounddevice>=0.4.6
 # PyAudio: on Windows, install a wheel matching your Python version if pip build fails
 PyAudio>=0.2.14
 

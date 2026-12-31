@@ -381,6 +381,14 @@ def open_google_maps_directions_handler(
         )
 
 
+_GENERIC_AMAZON_QUERIES = frozenset({
+    "product", "products", "item", "items", "thing", "things",
+    "this", "that", "it", "one", "something", "anything", "object", "stuff",
+    "this product", "that product", "this item", "that item", "my product",
+    "product in hand", "product in my hand", "product in and", "item in hand",
+})
+
+
 def search_amazon_handler(query: str, domain: str = "amazon.in") -> ToolResult:
     """Searches Amazon for a product or gadget directly, bypassing external search engines."""
     cleaned = (query or "").strip()
@@ -389,6 +397,14 @@ def search_amazon_handler(query: str, domain: str = "amazon.in") -> ToolResult:
             success=False,
             tool_name="search_amazon",
             error="Product query cannot be empty for Amazon search.",
+            verified=False,
+        )
+    normalized_q = re.sub(r"\s+", " ", cleaned.lower()).strip(" .!?,:;'\"")
+    if normalized_q in _GENERIC_AMAZON_QUERIES:
+        return ToolResult(
+            success=False,
+            tool_name="search_amazon",
+            error="Refused generic placeholder Amazon search query. Identify the exact product name (e.g. from the camera observation) or ask the user: 'What would you like me to search for on Amazon?'",
             verified=False,
         )
 
